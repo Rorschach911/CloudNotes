@@ -1,0 +1,32 @@
+# Build outputs
+/target
+**/target/
+**/dist/
+**/build/
+**/.vite/
+node_modules/
+**/node_modules/
+
+# Logs & temp
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+temp_external/
+
+# Local encrypted vaults / test fixtures
+*.db
+*.db-wal
+*.db-shm
+*.cnblob
+*.cnpack
+*.cnsnap
+*.cnote-vault
+.env
+.env.local
+
+# IDE
+.vscode/*
+!.vscode/extensions.json
+.idea/

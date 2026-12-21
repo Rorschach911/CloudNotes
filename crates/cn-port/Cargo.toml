@@ -1,0 +1,21 @@
+[package]
+name = "cn-port"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cn-core.workspace = true
+cn-crypto.workspace = true
+cn-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zip.workspace = true
+pulldown-cmark.workspace = true
+csv.workspace = true
+walkdir.workspace = true
+zstd.workspace = true
+mime_guess.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

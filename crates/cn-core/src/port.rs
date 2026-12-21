@@ -1,0 +1,39 @@
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ExportMarkdownInput {
+    pub workspace_id: String,
+    pub root_page_id: Option<String>,
+    pub output_dir: String,
+    pub use_wikilinks: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ExportVaultBackupInput {
+    pub workspace_id: String,
+    pub output_file_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ExportResult {
+    pub output_path: String,
+    pub pages_exported: u32,
+    pub attachments_exported: u32,
+    pub bytes_written: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ImportInput {
+    pub workspace_id: String,
+    pub target_parent_id: Option<String>,
+    pub source_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ImportResult {
+    pub pages_imported: u32,
+    pub blocks_imported: u32,
+    pub attachments_imported: u32,
+    pub warnings: Vec<String>,
+}

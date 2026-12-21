@@ -1,0 +1,99 @@
+:root,
+[data-theme="light"] {
+  --cn-bg-app: #ffffff;
+  --cn-bg-sidebar: #f7f7f5;
+  --cn-bg-surface: #ffffff;
+  --cn-bg-elevated: #f3f3f0;
+  --cn-bg-hover: #ecece8;
+  --cn-bg-active: #e4e4df;
+  --cn-border: #e6e5e0;
+  --cn-border-strong: #d1d0c9;
+  --cn-text-primary: #1f2328;
+  --cn-text-secondary: #5c6370;
+  --cn-text-muted: #8b919c;
+  --cn-accent: #2563eb;
+  --cn-accent-soft: rgba(37, 99, 235, 0.12);
+  --cn-danger: #dc2626;
+  --cn-warning: #d97706;
+  --cn-success: #16a34a;
+
+  /* Wolai-inspired 10 soft highlight colors */
+  --cn-hl-gray: #f1f1ef;
+  --cn-hl-brown: #f4eeee;
+  --cn-hl-orange: #fbecdd;
+  --cn-hl-yellow: #fbf3db;
+  --cn-hl-green: #edf3ec;
+  --cn-hl-blue: #e7f3f8;
+  --cn-hl-purple: #f6f3f9;
+  --cn-hl-pink: #faf1f5;
+  --cn-hl-red: #fdebec;
+  --cn-hl-teal: #e6f5f2;
+}
+
+[data-theme="warm"] {
+  --cn-bg-app: #faf6ee;
+  --cn-bg-sidebar: #f3ede1;
+  --cn-bg-surface: #fcf9f2;
+  --cn-bg-elevated: #eee6d6;
+  --cn-bg-hover: #e7decb;
+  --cn-bg-active: #ded3bc;
+  --cn-border: #e3d9c6;
+  --cn-border-strong: #cec0a7;
+  --cn-text-primary: #2d261e;
+  --cn-text-secondary: #685c4e;
+  --cn-text-muted: #938573;
+  --cn-accent: #b45309;
+  --cn-accent-soft: rgba(180, 83, 9, 0.14);
+  --cn-danger: #b91c1c;
+  --cn-warning: #b45309;
+  --cn-success: #15803d;
+
+  --cn-hl-gray: #ebe4d5;
+  --cn-hl-brown: #ede2d6;
+  --cn-hl-orange: #f7e4cd;
+  --cn-hl-yellow: #f7ecc7;
+  --cn-hl-green: #e3ecdd;
+  --cn-hl-blue: #ddeaf0;
+  --cn-hl-purple: #ece5f0;
+  --cn-hl-pink: #f3e4ea;
+  --cn-hl-red: #f6dfde;
+  --cn-hl-teal: #dcece8;
+}
+
+[data-theme="dark"] {
+  --cn-bg-app: #16181d;
+  --cn-bg-sidebar: #1c1f26;
+  --cn-bg-surface: #1f232b;
+  --cn-bg-elevated: #272c36;
+  --cn-bg-hover: #2d333f;
+  --cn-bg-active: #353c4a;
+  --cn-border: #2e3440;
+  --cn-border-strong: #3e4656;
+  --cn-text-primary: #e6e9ef;
+  --cn-text-secondary: #a1a9b8;
+  --cn-text-muted: #707887;
+  --cn-accent: #60a5fa;
+  --cn-accent-soft: rgba(96, 165, 250, 0.16);
+  --cn-danger: #f87171;
+  --cn-warning: #fbbf24;
+  --cn-success: #4ade80;
+
+  --cn-hl-gray: #2b2f38;
+  --cn-hl-brown: #372d29;
+  --cn-hl-orange: #42301f;
+  --cn-hl-yellow: #41381f;
+  --cn-hl-green: #223729;
+  --cn-hl-blue: #1f3344;
+  --cn-hl-purple: #332944;
+  --cn-hl-pink: #3f2634;
+  --cn-hl-red: #442426;
+  --cn-hl-teal: #1d3936;
+}
+
+:root {
+  --cn-font-sans: "Inter", "PingFang SC", "Microsoft YaHei UI", "Noto Sans SC", system-ui, sans-serif;
+  --cn-font-serif: "Noto Serif SC", "Songti SC", Georgia, serif;
+  --cn-font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+  --cn-editor-line-height: 1.7;
+  --cn-editor-max-width: 740px;
+}

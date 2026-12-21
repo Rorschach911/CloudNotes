@@ -1,0 +1,18 @@
+{
+  "name": "cloudnotes-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "CloudNotes - Local-First Encrypted Cross-Platform Personal Cloud Notes",
+  "packageManager": "pnpm@10.6.5",
+  "scripts": {
+    "dev": "pnpm --filter @cloudnotes/app dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "tauri:dev": "pnpm --filter @cloudnotes/app tauri dev",
+    "tauri:build": "pnpm --filter @cloudnotes/app tauri build"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
+  }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "cn-storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cn-core.workspace = true
+cn-crypto.workspace = true
+cn-search.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zstd.workspace = true
+sha2.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+zeroize.workspace = true
+image.workspace = true
+mime_guess.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

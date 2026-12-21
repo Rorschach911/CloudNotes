@@ -1,0 +1,33 @@
+[package]
+name = "cn-security"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cn-core.workspace = true
+cn-crypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+parking_lot.workspace = true
+keyring.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+base64.workspace = true
+hex.workspace = true
+rand.workspace = true
+subtle.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_RemoteDesktop",
+    "Security_Credentials_UI",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
