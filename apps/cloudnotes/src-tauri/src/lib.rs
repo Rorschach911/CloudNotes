@@ -1,9 +1,8 @@
 use cn_core::{AppResult, LockState, PinFormat, SecurityPolicy, SecurityStatus};
-use specta_typescript::{BigIntExportBehavior, Typescript};
+use specta_typescript::Typescript;
 use tauri_specta::{collect_commands, Builder};
 
 #[tauri::command]
-#[specta::specta]
 fn get_security_status() -> AppResult<SecurityStatus> {
     Ok(SecurityStatus {
         initialized: false,
@@ -29,8 +28,7 @@ pub fn run() {
 
     #[cfg(debug_assertions)]
     {
-        let ts = Typescript::default().bigint(BigIntExportBehavior::Number);
-        let _ = builder.export(ts, "../src/lib/bindings.ts");
+        let _ = builder.export(Typescript::default(), "../src/lib/bindings.ts");
     }
 
     tauri::Builder::default()
@@ -39,7 +37,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
-            builder.mount_events(app);
+            builder.mount_events(app)?;
             Ok(())
         })
         .run(tauri::generate_context!())

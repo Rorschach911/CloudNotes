@@ -14,8 +14,6 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-authors = ["CloudNotes"]
-license = "MIT"
 
 [workspace.dependencies]
 # Internal crates
@@ -35,15 +33,14 @@ bytes = "1.9"
 async-trait = "0.1"
 ulid = { version = "1.1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
 tracing = "0.1"
 tokio = { version = "1.42", features = ["full"] }
 tempfile = "3.14"
 
 # Specta / Tauri v2
-specta = { version = "=2.0.0-rc.29", features = ["derive", "function", "serde_json"] }
+specta = { version = "=2.0.0-rc.29", features = ["derive", "function"] }
 specta-typescript = "0.0.16"
-tauri = { version = "2.13", features = ["protocol-asset", "tray-icon"] }
+tauri = { version = "2.13", features = ["tray-icon"] }
 tauri-build = { version = "2.5", features = [] }
 tauri-specta = { version = "=2.0.0-rc.30", features = ["derive", "typescript"] }
 
