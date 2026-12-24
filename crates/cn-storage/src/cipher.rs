@@ -1,8 +1,74 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cn_core::{AppError, AppResult};
+use cn_crypto::{decrypt_blob_all, decrypt_blob_range, encrypt_blob_bytes, read_blob_header_from_file, secure_wipe_file, BlobHeader, VaultKeys};
+
+/// Production `BlobCipher` implementation backed by `cn-crypto`'s 64 KiB streaming AEAD `.cnblob` format.
+#[derive(Clone)]
+pub struct CnCryptoBlobCipher {
+    keys: Arc<VaultKeys>,
+}
+
+impl CnCryptoBlobCipher {
+    pub fn new(keys: Arc<VaultKeys>) -> Self {
+        Self { keys }
+    }
+
+    pub fn decrypt_file_range(
+        &self,
+        workspace_dir: &Path,
+        workspace_id: &str,
+        blob_id: &str,
+        start: u64,
+        end_exclusive: u64,
+    ) -> AppResult<Vec<u8>> {
+        let path = blob_file_path(workspace_dir, blob_id)?;
+        if !path.exists() {
+            return Err(AppError::NotFound(format!("blob '{blob_id}' not found")));
+        }
+        decrypt_blob_range(
+            &path,
+            workspace_id,
+            blob_id,
+            &self.keys.blob_master_key,
+            start,
+            end_exclusive,
+        )
+        .map(|z| z.to_vec())
+    }
+
+    pub fn read_file_header(&self, workspace_dir: &Path, blob_id: &str) -> AppResult<BlobHeader> {
+        let path = blob_file_path(workspace_dir, blob_id)?;
+        if !path.exists() {
+            return Err(AppError::NotFound(format!("blob '{blob_id}' not found")));
+        }
+        read_blob_header_from_file(&path)
+    }
+}
+
+impl BlobCipher for CnCryptoBlobCipher {
+    fn encrypt_blob(
+        &self,
+        workspace_id: &str,
+        blob_id: &str,
+        plaintext: &[u8],
+    ) -> AppResult<Vec<u8>> {
+        encrypt_blob_bytes(plaintext, workspace_id, blob_id, &self.keys.blob_master_key)
+    }
+
+    fn decrypt_blob(
+        &self,
+        workspace_id: &str,
+        blob_id: &str,
+        ciphertext: &[u8],
+    ) -> AppResult<Vec<u8>> {
+        decrypt_blob_all(ciphertext, workspace_id, blob_id, &self.keys.blob_master_key)
+            .map(|z| z.to_vec())
+    }
+}
 
 /// Injectable encryption boundary for `.cnblob` encrypted attachments.
 ///
@@ -104,7 +170,7 @@ pub fn read_encrypted_blob(
     cipher.decrypt_blob(workspace_id, blob_id, &ciphertext)
 }
 
-/// Best-effort overwrite & remove orphaned `.cnblob` files from disk.
+/// Best-effort overwrite & remove orphaned `.cnblob` files from disk using `cn-crypto::secure_wipe_file`.
 pub fn shred_blob_files(workspace_dir: &Path, blob_ids: &[String]) -> AppResult<u32> {
     let mut removed = 0u32;
     for blob_id in blob_ids {
@@ -114,24 +180,7 @@ pub fn shred_blob_files(workspace_dir: &Path, blob_ids: &[String]) -> AppResult<
         if !path.exists() {
             continue;
         }
-        if let Ok(meta) = fs::metadata(&path) {
-            let len = meta.len() as usize;
-            if len > 0 {
-                if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&path) {
-                    let zeros = vec![0u8; len.min(65536)];
-                    let mut remaining = len;
-                    while remaining > 0 {
-                        let chunk = remaining.min(zeros.len());
-                        if f.write_all(&zeros[..chunk]).is_err() {
-                            break;
-                        }
-                        remaining -= chunk;
-                    }
-                    let _ = f.sync_all();
-                }
-            }
-        }
-        fs::remove_file(&path)?;
+        secure_wipe_file(&path)?;
         removed += 1;
     }
     Ok(removed)

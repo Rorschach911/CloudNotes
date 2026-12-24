@@ -21,7 +21,7 @@ pub mod tags;
 pub use attachments::{generate_webp_thumbnail, GeneratedThumbnail, DEFAULT_THUMB_MAX_DIM};
 pub use cipher::{
     blob_file_path, read_encrypted_blob, shred_blob_files, validate_blob_id, write_encrypted_blob,
-    BlobCipher,
+    BlobCipher, CnCryptoBlobCipher,
 };
 pub use cn_core::{AppError, AppResult};
 pub use db::{VaultDb, WorkspaceProfile, KV_WORKSPACE_PROFILE};
