@@ -581,44 +581,50 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
             </div>
           )}
 
-          {editor && !isMobile && !effectiveReadOnly && (
-            <BlockHandle
-              editor={editor}
-              containerRef={canvasRef}
-              pageId={pageId}
-              onCopyBlockLink={onCopyBlockLink}
-              onZoomBlock={setZoomedBlockId}
-            />
-          )}
+          <div className="cn-block-handle-host">
+            {editor && !isMobile && !effectiveReadOnly && (
+              <BlockHandle
+                editor={editor}
+                containerRef={canvasRef}
+                pageId={pageId}
+                onCopyBlockLink={onCopyBlockLink}
+                onZoomBlock={setZoomedBlockId}
+              />
+            )}
+          </div>
 
-          {editor && !effectiveReadOnly && (
-            <FloatingBubbleMenu
-              editor={editor}
-              onConvertSelectionToPageLink={handleConvertSelectionToPageLink}
-            />
-          )}
+          <div className="cn-bubble-menu-host">
+            {editor && !effectiveReadOnly && (
+              <FloatingBubbleMenu
+                editor={editor}
+                onConvertSelectionToPageLink={handleConvertSelectionToPageLink}
+              />
+            )}
+          </div>
 
           <EditorContent editor={editor} />
 
-          {editor && slashTrigger && (
-            <SlashCommandMenu
-              editor={editor}
-              trigger={slashTrigger}
-              onClose={() => setSlashTrigger(null)}
-            />
-          )}
+          <div className="cn-editor-popups-host">
+            {editor && slashTrigger && (
+              <SlashCommandMenu
+                editor={editor}
+                trigger={slashTrigger}
+                onClose={() => setSlashTrigger(null)}
+              />
+            )}
 
-          {editor && linkTrigger && (
-            <LinkAutocompletePopup
-              editor={editor}
-              pageId={pageId}
-              pages={pages}
-              trigger={linkTrigger}
-              onCreateLinkedPage={onCreateLinkedPage}
-              onSearchBlocks={onSearchBlocks}
-              onClose={() => setLinkTrigger(null)}
-            />
-          )}
+            {editor && linkTrigger && (
+              <LinkAutocompletePopup
+                editor={editor}
+                pageId={pageId}
+                pages={pages}
+                trigger={linkTrigger}
+                onCreateLinkedPage={onCreateLinkedPage}
+                onSearchBlocks={onSearchBlocks}
+                onClose={() => setLinkTrigger(null)}
+              />
+            )}
+          </div>
         </div>
 
         {isMobile && showMobileToolbar && !effectiveReadOnly && (

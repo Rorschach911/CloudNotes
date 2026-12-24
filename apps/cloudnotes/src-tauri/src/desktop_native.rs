@@ -6,8 +6,24 @@
 //! - Clipboard clearing on lock (`clear_clipboard_on_lock`)
 //! - System tray (Show/Hide, Quick Capture, Lock Now, Quit) & global shortcuts (`Ctrl+Shift+L`, `Ctrl+Shift+N`)
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static LAST_UNLOCK_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Record that the user actively unlocked or initialized the vault so the idle monitor
+/// never immediately relocks on stale OS idle counters.
+pub fn mark_user_active_unlock() {
+    LAST_UNLOCK_EPOCH_SECS.store(now_epoch_secs(), Ordering::SeqCst);
+}
 
 use cn_core::{LockState, SecurityLockChangedEvent, EVENT_SECURITY_LOCK_CHANGED};
 use cn_security::{get_system_idle_secs, SystemLockEvent};
@@ -87,8 +103,12 @@ pub fn start_security_monitors(app: AppHandle, core: Arc<AppCoreService>) {
                 && status.lock_state == LockState::Unlocked
                 && status.policy.auto_lock_idle_secs > 0
             {
+                let since_unlock = now_epoch_secs()
+                    .saturating_sub(LAST_UNLOCK_EPOCH_SECS.load(Ordering::SeqCst));
                 let idle_secs = get_system_idle_secs();
-                if idle_secs >= status.policy.auto_lock_idle_secs {
+                if since_unlock >= status.policy.auto_lock_idle_secs
+                    && idle_secs >= status.policy.auto_lock_idle_secs
+                {
                     if let Some(ev) = core_idle.handle_system_lock_event(SystemLockEvent::IdleTimeout)
                     {
                         apply_lock_side_effects(&app_idle, &core_idle, &ev);

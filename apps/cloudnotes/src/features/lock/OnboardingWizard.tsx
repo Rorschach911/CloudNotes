@@ -278,7 +278,7 @@ export function OnboardingWizard() {
                   初始化 CloudNotes 加密保险库
                 </h1>
                 <p className="mt-0.5 text-xs text-[var(--cn-text-secondary)]">
-                  全平台默认零知识加密 · SQLCipher + XChaCha20-Poly1305
+                  全平台默认零知识加密 · SQLCipher + AES-256-GCM
                 </p>
               </div>
             </div>

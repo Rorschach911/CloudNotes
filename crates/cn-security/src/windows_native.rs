@@ -130,14 +130,19 @@ mod imp {
         };
         // SAFETY: `cbSize` is properly initialized for `LASTINPUTINFO`.
         let ok = unsafe { GetLastInputInfo(&mut lii) }.as_bool();
-        if !ok {
+        if !ok || lii.dwTime == 0 {
             return 0;
         }
         // SAFETY: `GetTickCount64` has no preconditions.
         let now_ms = unsafe { GetTickCount64() };
         let now_u32 = (now_ms & 0xFFFF_FFFF) as u32;
-        let idle_ms = now_u32.wrapping_sub(lii.dwTime) as u64;
-        idle_ms / 1000
+        // Guard against tick skew where `lii.dwTime` is slightly ahead of `now_u32`
+        // (which would otherwise wrap around to ~49 days!).
+        let signed_diff = now_u32.wrapping_sub(lii.dwTime) as i32;
+        if signed_diff <= 0 {
+            return 0;
+        }
+        (signed_diff as u64) / 1000
     }
 
     /// Enable or disable Windows anti-screen-capture affinity (`WDA_EXCLUDEFROMCAPTURE`) for `hwnd`.

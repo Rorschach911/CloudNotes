@@ -7,7 +7,9 @@ use cn_core::{
 };
 use tauri::{AppHandle, Emitter, State};
 
-use crate::desktop_native::{apply_lock_side_effects, sync_window_privacy};
+use crate::desktop_native::{
+    apply_lock_side_effects, mark_user_active_unlock, sync_window_privacy,
+};
 use crate::state::AppCoreService;
 
 #[tauri::command]
@@ -21,7 +23,9 @@ pub fn init_master_security(
     core: State<'_, Arc<AppCoreService>>,
     input: InitMasterSecurityInput,
 ) -> AppResult<InitMasterSecurityResult> {
+    mark_user_active_unlock();
     let result = core.init_master_security(input)?;
+    mark_user_active_unlock();
     sync_window_privacy(&app, &core);
     let _ = app.emit(
         EVENT_SECURITY_LOCK_CHANGED,
@@ -51,7 +55,9 @@ pub fn unlock_with_pin(
     core: State<'_, Arc<AppCoreService>>,
     pin: String,
 ) -> AppResult<SecurityStatus> {
+    mark_user_active_unlock();
     let status = core.unlock_with_pin(&pin)?;
+    mark_user_active_unlock();
     sync_window_privacy(&app, &core);
     let _ = app.emit(
         EVENT_SECURITY_LOCK_CHANGED,
@@ -70,7 +76,9 @@ pub fn unlock_with_password(
     core: State<'_, Arc<AppCoreService>>,
     master_password: String,
 ) -> AppResult<SecurityStatus> {
+    mark_user_active_unlock();
     let status = core.unlock_with_password(&master_password)?;
+    mark_user_active_unlock();
     sync_window_privacy(&app, &core);
     let _ = app.emit(
         EVENT_SECURITY_LOCK_CHANGED,
@@ -89,11 +97,13 @@ pub fn unlock_with_biometric(
     core: State<'_, Arc<AppCoreService>>,
     reason: Option<String>,
 ) -> AppResult<SecurityStatus> {
+    mark_user_active_unlock();
     let prompt = reason
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("解锁 CloudNotes 加密笔记库");
     let status = core.unlock_with_biometric(prompt)?;
+    mark_user_active_unlock();
     sync_window_privacy(&app, &core);
     let _ = app.emit(
         EVENT_SECURITY_LOCK_CHANGED,
@@ -112,7 +122,9 @@ pub fn unlock_with_recovery_kit(
     core: State<'_, Arc<AppCoreService>>,
     input: UnlockRecoveryInput,
 ) -> AppResult<SecurityStatus> {
+    mark_user_active_unlock();
     let status = core.unlock_with_recovery_kit(input)?;
+    mark_user_active_unlock();
     sync_window_privacy(&app, &core);
     let _ = app.emit(
         EVENT_SECURITY_LOCK_CHANGED,
