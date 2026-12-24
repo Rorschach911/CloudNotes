@@ -1,28 +1,220 @@
-import { BlockEditor } from "@cloudnotes/editor";
-import { applyTheme } from "@cloudnotes/ui";
-import { useEffect } from "react";
+import { ToastProvider, useToast } from "@cloudnotes/ui";
+import { Loader2 } from "lucide-react";
+import React, { useEffect } from "react";
+import { LockScreen } from "@/features/lock/LockScreen";
+import { OnboardingWizard } from "@/features/lock/OnboardingWizard";
+import { CommandPalette } from "@/features/modals/CommandPalette";
+import { QuickCaptureModal } from "@/features/modals/QuickCaptureModal";
+import { SettingsModal } from "@/features/modals/SettingsModal";
+import { TrashModal } from "@/features/modals/TrashModal";
+import { WorkspaceModals } from "@/features/modals/WorkspaceModals";
+import { DesktopShell } from "@/layouts/desktop/DesktopShell";
+import { MobileShell } from "@/layouts/mobile/MobileShell";
+import { emitPageBlocksSynced, flushAllEditors } from "@/lib/editorRegistry";
+import { useGlobalShortcuts, useResponsiveMobile, useThemeSync } from "@/lib/hooks";
+import {
+  formatAppError,
+  onOpenQuickCapture,
+  onPageBlocksSynced,
+  onPageTreeChanged,
+  onSecurityLockChanged,
+  onSyncProgress,
+  onWorkspaceSwitched,
+} from "@/lib/ipc";
+import { useSecurityStore } from "@/stores/securityStore";
+import { useTabsStore } from "@/stores/tabsStore";
+import { useUiStore } from "@/stores/uiStore";
+import { useWorkspaceStore } from "@/stores/workspaceStore";
 
-export default function App() {
+function CloudNotesAppInner() {
+  const { pushToast } = useToast();
+  const isMobile = useResponsiveMobile();
+  useThemeSync();
+
+  const status = useSecurityStore((s) => s.status);
+  const initializedOnce = useSecurityStore((s) => s.initializedOnce);
+  const onboardingActive = useSecurityStore((s) => s.onboardingActive);
+  const refreshStatus = useSecurityStore((s) => s.refreshStatus);
+  const handleLockEvent = useSecurityStore((s) => s.handleLockEvent);
+
+  const loadWorkspaces = useWorkspaceStore((s) => s.loadWorkspaces);
+  const loadPageTree = useWorkspaceStore((s) => s.loadPageTree);
+  const handleSyncProgressEvent = useWorkspaceStore((s) => s.handleSyncProgressEvent);
+  const clearAllDecryptedState = useWorkspaceStore((s) => s.clearAllDecryptedState);
+
+  const clearAllTabs = useTabsStore((s) => s.clearAll);
+  const resetForWorkspace = useTabsStore((s) => s.resetForWorkspace);
+  const closeAllModals = useUiStore((s) => s.closeAllModals);
+  const setQuickCaptureOpen = useUiStore((s) => s.setQuickCaptureOpen);
+
+  const isUnlockedWorkspaceReady = Boolean(
+    status && status.initialized && !onboardingActive && status.lock_state === "unlocked",
+  );
+
+  // Register global keyboard shortcuts only when unlocked
+  useGlobalShortcuts(isUnlockedWorkspaceReady);
+
+  // Initial security status bootstrap
   useEffect(() => {
-    applyTheme("light");
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  // Flush mounted editors on window blur / beforeunload
+  useEffect(() => {
+    const handleBlur = () => {
+      void flushAllEditors();
+    };
+    window.addEventListener("blur", handleBlur);
+    return () => window.removeEventListener("blur", handleBlur);
   }, []);
 
-  return (
-    <main className="flex h-full w-full flex-col items-center justify-center p-6">
-      <div className="max-w-md rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-6 shadow-sm">
-        <h1 className="text-xl font-semibold">CloudNotes</h1>
-        <p className="mt-2 text-sm text-[var(--cn-text-secondary)]">
-          全平台默认全库加密个人云笔记底座初始化就绪。
-        </p>
-        <div className="mt-4">
-          <BlockEditor
-            workspaceId="bootstrap"
-            pageId="welcome"
-            blocks={[]}
-            onMutations={() => {}}
-          />
+  // Subscribe to all Rust Tauri backend events
+  useEffect(() => {
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+
+    const setup = async () => {
+      const fns = await Promise.all([
+        onSecurityLockChanged((ev) => {
+          handleLockEvent(ev);
+          if (ev.lock_state !== "unlocked") {
+            clearAllDecryptedState();
+            clearAllTabs();
+            closeAllModals();
+          }
+        }),
+        onPageBlocksSynced((ev) => {
+          emitPageBlocksSynced(ev);
+        }),
+        onPageTreeChanged((ev) => {
+          const curWs = useWorkspaceStore.getState().activeWorkspaceId;
+          if (curWs && curWs === ev.workspace_id) {
+            void loadPageTree(curWs);
+          }
+        }),
+        onSyncProgress((ev) => {
+          handleSyncProgressEvent(ev);
+        }),
+        onWorkspaceSwitched((ev) => {
+          if (useSecurityStore.getState().status?.lock_state === "unlocked") {
+            void loadWorkspaces(ev.workspace_id);
+            resetForWorkspace(ev.workspace_id);
+          }
+        }),
+        onOpenQuickCapture(() => {
+          if (useSecurityStore.getState().status?.lock_state === "unlocked") {
+            setQuickCaptureOpen(true);
+          }
+        }),
+      ]);
+
+      if (!active) {
+        fns.forEach((fn) => fn());
+      } else {
+        unlisteners.push(...fns);
+      }
+    };
+
+    void setup();
+    return () => {
+      active = false;
+      unlisteners.forEach((fn) => fn());
+    };
+  }, [
+    handleLockEvent,
+    clearAllDecryptedState,
+    clearAllTabs,
+    closeAllModals,
+    loadPageTree,
+    handleSyncProgressEvent,
+    loadWorkspaces,
+    resetForWorkspace,
+    setQuickCaptureOpen,
+  ]);
+
+  // Load workspaces when unlocked; wipe decrypted state immediately when locked!
+  useEffect(() => {
+    if (!isUnlockedWorkspaceReady) {
+      clearAllDecryptedState();
+      clearAllTabs();
+      closeAllModals();
+      return;
+    }
+
+    void loadWorkspaces(status?.active_workspace_id ?? null)
+      .then((list) => {
+        const wsId = status?.active_workspace_id ?? list[0]?.id ?? null;
+        if (!wsId) return;
+        const tree = useWorkspaceStore.getState().pageTree;
+        const tabsState = useTabsStore.getState();
+        if (tabsState.tabs.length === 0 && tree.length > 0) {
+          const firstDoc = tree.find((n) => !n.is_deleted && n.node_type === "document") ?? tree[0];
+          if (firstDoc) {
+            tabsState.openPage({
+              workspaceId: wsId,
+              pageId: firstDoc.id,
+              title: firstDoc.title,
+              icon: firstDoc.icon,
+            });
+          }
+        }
+      })
+      .catch((err) => {
+        pushToast({
+          title: "加载加密工作空间失败",
+          description: formatAppError(err),
+          variant: "error",
+        });
+      });
+  }, [
+    isUnlockedWorkspaceReady,
+    status?.active_workspace_id,
+    loadWorkspaces,
+    clearAllDecryptedState,
+    clearAllTabs,
+    closeAllModals,
+    pushToast,
+  ]);
+
+  // Boot splash while fetching initial SecurityStatus
+  if (!initializedOnce || !status) {
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-[var(--cn-bg-app)]">
+        <Loader2 size={26} className="animate-spin text-[var(--cn-accent)]" />
+        <div className="text-sm text-[var(--cn-text-secondary)]">
+          正在连接 CloudNotes 本地零知识加密引擎...
         </div>
       </div>
-    </main>
+    );
+  }
+
+  // SECURITY BOUNDARY 1: Uninitialized or Onboarding active -> render ONLY OnboardingWizard
+  if (!status.initialized || onboardingActive) {
+    return <OnboardingWizard />;
+  }
+
+  // SECURITY BOUNDARY 2: Locked -> COMPLETELY UNMOUNT workspace/editor DOM tree; render ONLY LockScreen!
+  if (status.lock_state !== "unlocked") {
+    return <LockScreen />;
+  }
+
+  // Unlocked Workspace Shell (Desktop / Mobile Adaptive) + Feature Modals
+  return (
+    <>
+      {isMobile ? <MobileShell /> : <DesktopShell />}
+      <CommandPalette />
+      <QuickCaptureModal />
+      <TrashModal />
+      <WorkspaceModals />
+      <SettingsModal />
+    </>
+  );
+}
+
+export default function App() {
+  return (
+    <ToastProvider>
+      <CloudNotesAppInner />
+    </ToastProvider>
   );
 }
