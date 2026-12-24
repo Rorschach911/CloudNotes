@@ -1,0 +1,630 @@
+import React, {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import type {
+  BlockMutation,
+  BlockPreview,
+  BlockRecord,
+  EditorUploadResult,
+  PageNode,
+  PageProps,
+  TocHeadingItem,
+} from "@cloudnotes/shared-types";
+import { EditorContent, useEditor, type Editor } from "@tiptap/react";
+import StarterKit from "@tiptap/starter-kit";
+import Color from "@tiptap/extension-color";
+import Highlight from "@tiptap/extension-highlight";
+import Link from "@tiptap/extension-link";
+import Placeholder from "@tiptap/extension-placeholder";
+import TaskItem from "@tiptap/extension-task-item";
+import TaskList from "@tiptap/extension-task-list";
+import TextAlign from "@tiptap/extension-text-align";
+import TextStyle from "@tiptap/extension-text-style";
+import Underline from "@tiptap/extension-underline";
+import { ArrowLeft } from "lucide-react";
+import { ulid } from "ulid";
+
+import { blocksToTiptapDoc, extractTocHeadings } from "./codec/blockCodec";
+import { MutationFlushQueue } from "./codec/mutationTracker";
+import { EditorRuntimeContext } from "./context/EditorContext";
+import { UniqueBlockId } from "./extensions/UniqueBlockId";
+import { BlockAttributes } from "./extensions/BlockAttributes";
+import { ToggleBlock } from "./extensions/ToggleBlock";
+import { CalloutBlock } from "./extensions/CalloutBlock";
+import { CodeBlockEnhanced } from "./extensions/CodeBlockEnhanced";
+import { InlineMath, MathBlock } from "./extensions/MathExtensions";
+import { MermaidBlock } from "./extensions/MermaidBlock";
+import { Column, ColumnList } from "./extensions/ColumnLayout";
+import {
+  EnhancedTable,
+  EnhancedTableCell,
+  EnhancedTableHeader,
+  EnhancedTableRow,
+} from "./extensions/EnhancedTable";
+import {
+  AudioBlock,
+  BookmarkBlock,
+  DatabaseRefBlock,
+  FileBlock,
+  ImageBlock,
+  PdfBlock,
+  SubpageRefBlock,
+  SyncedBlock,
+  TocBlock,
+  VideoBlock,
+} from "./extensions/MediaBlocks";
+import { BlockRefNode, PageLinkNode } from "./extensions/LinkNodes";
+import {
+  SlashCommandMenu,
+  type SlashTriggerState,
+} from "./components/SlashCommandMenu";
+import {
+  LinkAutocompletePopup,
+  type BlockCandidate,
+  type LinkTriggerState,
+} from "./components/LinkAutocompletePopup";
+import { FloatingBubbleMenu } from "./components/FloatingBubbleMenu";
+import { BlockHandle } from "./components/BlockHandle";
+import { MobileEditorToolbar } from "./components/MobileEditorToolbar";
+
+export interface BlockEditorHandle {
+  /** Synchronously flushes any pending debounced mutations immediately (e.g., before tab switch or PIN lock). */
+  flushNow: () => Promise<void>;
+  /** Returns the underlying TipTap Editor instance. */
+  getEditor: () => Editor | null;
+  /** Returns current H1-H3 headings for the right-side TOC inspector. */
+  getTocHeadings: () => TocHeadingItem[];
+  /** Scrolls to and highlights a specific block by its ULID. */
+  focusBlock: (blockId: string) => void;
+}
+
+export interface BlockEditorProps {
+  workspaceId: string;
+  pageId: string;
+  blocks: BlockRecord[];
+  pages?: PageNode[];
+  pageProps?: Partial<PageProps>;
+  readOnly?: boolean;
+  isMobile?: boolean;
+  /** Render the built-in MobileEditorToolbar inside BlockEditor when `isMobile` is true (default: true). */
+  showMobileToolbar?: boolean;
+  debounceMs?: number;
+  onMutations: (mutations: BlockMutation[]) => Promise<void> | void;
+  onNavigatePage?: (pageId: string, blockId?: string) => void;
+  onCreateLinkedPage?: (title: string) => Promise<string | null>;
+  onUploadFile?: (file: File) => Promise<EditorUploadResult | null>;
+  onFetchBlockPreview?: (targetPageId: string, targetBlockId: string) => Promise<BlockPreview | null>;
+  onSearchBlocks?: (query: string) => Promise<BlockCandidate[]>;
+  onOpenLightbox?: (src: string, caption?: string) => void;
+  onCopyBlockLink?: (pageId: string, blockId: string) => void;
+  onTocChange?: (headings: TocHeadingItem[]) => void;
+  onEditorReady?: (editor: Editor | null) => void;
+}
+
+function detectTriggers(editor: Editor): {
+  slash: SlashTriggerState | null;
+  link: LinkTriggerState | null;
+} {
+  const { selection } = editor.state;
+  if (!selection.empty || !editor.isEditable || editor.isActive("codeBlock")) {
+    return { slash: null, link: null };
+  }
+
+  const { $from } = selection;
+  const textBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, "\ufffc");
+
+  const getCoords = () => {
+    try {
+      const c = editor.view.coordsAtPos($from.pos);
+      return {
+        top: Math.min(c.bottom + 6, Math.max(16, window.innerHeight - 350)),
+        left: Math.min(c.left, Math.max(16, window.innerWidth - 344)),
+      };
+    } catch {
+      return { top: 100, left: 100 };
+    }
+  };
+
+  // 1. Check `[[` page link trigger
+  const pageLinkMatch = textBefore.match(/\[\[([^\[\]\n]*)$/);
+  if (pageLinkMatch) {
+    const query = pageLinkMatch[1];
+    return {
+      slash: null,
+      link: {
+        mode: "pageLink",
+        query,
+        range: { from: $from.pos - pageLinkMatch[0].length, to: $from.pos },
+        coords: getCoords(),
+      },
+    };
+  }
+
+  // 2. Check `((` block ref trigger
+  const blockRefMatch = textBefore.match(/\(\(([^()\n]*)$/);
+  if (blockRefMatch) {
+    const query = blockRefMatch[1];
+    return {
+      slash: null,
+      link: {
+        mode: "blockRef",
+        query,
+        range: { from: $from.pos - blockRefMatch[0].length, to: $from.pos },
+        coords: getCoords(),
+      },
+    };
+  }
+
+  // 3. Check `/` slash menu trigger (at start of block or after whitespace)
+  const slashMatch = textBefore.match(/(?:^|\s)\/([^\s/]*)$/);
+  if (slashMatch) {
+    const query = slashMatch[1];
+    const slashLength = query.length + 1;
+    return {
+      slash: {
+        active: true,
+        query,
+        range: { from: $from.pos - slashLength, to: $from.pos },
+        coords: getCoords(),
+      },
+      link: null,
+    };
+  }
+
+  return { slash: null, link: null };
+}
+
+export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(function BlockEditor(
+  {
+    workspaceId,
+    pageId,
+    blocks,
+    pages = [],
+    pageProps,
+    readOnly = false,
+    isMobile = false,
+    showMobileToolbar = true,
+    debounceMs = 300,
+    onMutations,
+    onNavigatePage,
+    onCreateLinkedPage,
+    onUploadFile,
+    onFetchBlockPreview,
+    onSearchBlocks,
+    onOpenLightbox,
+    onCopyBlockLink,
+    onTocChange,
+    onEditorReady,
+  },
+  ref,
+) {
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const [slashTrigger, setSlashTrigger] = useState<SlashTriggerState | null>(null);
+  const [linkTrigger, setLinkTrigger] = useState<LinkTriggerState | null>(null);
+  const [zoomedBlockId, setZoomedBlockId] = useState<string | null>(null);
+
+  const effectiveReadOnly = readOnly || Boolean(pageProps?.read_only_lock);
+
+  const initialDoc = useMemo(() => blocksToTiptapDoc(blocks), [pageId]);
+
+  const queueRef = useRef<MutationFlushQueue | null>(null);
+  if (!queueRef.current) {
+    queueRef.current = new MutationFlushQueue(blocks, {
+      debounceMs,
+      onMutations,
+    });
+  }
+
+  useEffect(() => {
+    queueRef.current?.setCallback(onMutations);
+  }, [onMutations]);
+
+  const onUploadRef = useRef(onUploadFile);
+  onUploadRef.current = onUploadFile;
+
+  const onTocChangeRef = useRef(onTocChange);
+  onTocChangeRef.current = onTocChange;
+
+  const editor = useEditor(
+    {
+      extensions: [
+        StarterKit.configure({
+          heading: { levels: [1, 2, 3] },
+          codeBlock: false,
+        }),
+        UniqueBlockId,
+        BlockAttributes,
+        Underline,
+        TextStyle,
+        Color,
+        Highlight.configure({ multicolor: true }),
+        TextAlign.configure({ types: ["heading", "paragraph"] }),
+        Link.configure({
+          openOnClick: false,
+          autolink: true,
+          HTMLAttributes: { rel: "noopener noreferrer", target: "_blank" },
+        }),
+        Placeholder.configure({
+          placeholder: ({ node }) => {
+            if (node.type.name === "heading") {
+              return `标题 ${node.attrs.level}`;
+            }
+            return "输入内容，按 / 唤起块菜单，[[ 链接页面，(( 引用块...";
+          },
+        }),
+        TaskList,
+        TaskItem.configure({ nested: true }),
+        ToggleBlock,
+        CalloutBlock,
+        CodeBlockEnhanced,
+        MathBlock,
+        InlineMath,
+        MermaidBlock,
+        ColumnList,
+        Column,
+        EnhancedTable,
+        EnhancedTableRow,
+        EnhancedTableHeader,
+        EnhancedTableCell,
+        ImageBlock,
+        AudioBlock,
+        VideoBlock,
+        PdfBlock,
+        FileBlock,
+        BookmarkBlock,
+        TocBlock,
+        SyncedBlock,
+        SubpageRefBlock,
+        DatabaseRefBlock,
+        PageLinkNode,
+        BlockRefNode,
+      ],
+      content: initialDoc,
+      editable: !effectiveReadOnly,
+      editorProps: {
+        handleDrop(view, event) {
+          const files = event.dataTransfer?.files;
+          if (!files || files.length === 0 || !view.editable) return false;
+          const file = files[0];
+          const uploadFn = onUploadRef.current;
+          if (!uploadFn) return false;
+
+          event.preventDefault();
+          void uploadFn(file).then((res) => {
+            if (!res) return;
+            const isImage = res.mimeType.startsWith("image/");
+            const isAudio = res.mimeType.startsWith("audio/");
+            const isVideo = res.mimeType.startsWith("video/");
+            const isPdf = res.mimeType === "application/pdf";
+
+            const nodeJson = isImage
+              ? {
+                  type: "imageBlock",
+                  attrs: {
+                    blockId: ulid(),
+                    attachmentId: res.attachmentId,
+                    src: res.blobUri,
+                    align: "center",
+                    caption: res.originalName,
+                  },
+                }
+              : isAudio
+                ? {
+                    type: "audioBlock",
+                    attrs: {
+                      blockId: ulid(),
+                      attachmentId: res.attachmentId,
+                      src: res.blobUri,
+                      title: res.originalName,
+                    },
+                  }
+                : isVideo
+                  ? {
+                      type: "videoBlock",
+                      attrs: {
+                        blockId: ulid(),
+                        attachmentId: res.attachmentId,
+                        src: res.blobUri,
+                        title: res.originalName,
+                      },
+                    }
+                  : isPdf
+                    ? {
+                        type: "pdfBlock",
+                        attrs: {
+                          blockId: ulid(),
+                          attachmentId: res.attachmentId,
+                          src: res.blobUri,
+                          title: res.originalName,
+                        },
+                      }
+                    : {
+                        type: "fileBlock",
+                        attrs: {
+                          blockId: ulid(),
+                          attachmentId: res.attachmentId,
+                          src: res.blobUri,
+                          originalName: res.originalName,
+                          mimeType: res.mimeType,
+                          sizeBytes: res.sizeBytes ?? file.size,
+                        },
+                      };
+
+            editor?.chain().focus().insertContent(nodeJson).run();
+          });
+          return true;
+        },
+      },
+      onUpdate({ editor: ed }) {
+        const json = ed.getJSON();
+        queueRef.current?.schedule(json);
+        onTocChangeRef.current?.(extractTocHeadings(json));
+        const { slash, link } = detectTriggers(ed);
+        setSlashTrigger(slash);
+        setLinkTrigger(link);
+      },
+      onSelectionUpdate({ editor: ed }) {
+        const { slash, link } = detectTriggers(ed);
+        setSlashTrigger(slash);
+        setLinkTrigger(link);
+      },
+    },
+    [pageId],
+  );
+
+  // Notify parent when editor instance changes
+  useEffect(() => {
+    onEditorReady?.(editor);
+    if (editor) {
+      onTocChangeRef.current?.(extractTocHeadings(editor.getJSON()));
+    }
+    return () => {
+      onEditorReady?.(null);
+    };
+  }, [editor, onEditorReady]);
+
+  // Keep editable synced with readOnly / pageProps.read_only_lock
+  useEffect(() => {
+    if (editor && editor.isEditable === effectiveReadOnly) {
+      editor.setEditable(!effectiveReadOnly);
+    }
+  }, [editor, effectiveReadOnly]);
+
+  // Reset baseline & content when switching pageId
+  const lastPageIdRef = useRef(pageId);
+  useEffect(() => {
+    if (lastPageIdRef.current !== pageId) {
+      void queueRef.current?.flushNow();
+      lastPageIdRef.current = pageId;
+      setZoomedBlockId(null);
+      setSlashTrigger(null);
+      setLinkTrigger(null);
+      const nextDoc = blocksToTiptapDoc(blocks);
+      queueRef.current?.reset(blocks, nextDoc);
+      if (editor) {
+        editor.commands.setContent(nextDoc, false);
+        onTocChangeRef.current?.(extractTocHeadings(editor.getJSON()));
+      }
+    }
+  }, [pageId, blocks, editor]);
+
+  // Flush synchronously on visibilitychange, window blur, and component unmount (critical before PIN lock!)
+  useEffect(() => {
+    const flushPending = () => {
+      if (queueRef.current?.hasPending()) {
+        void queueRef.current.flushNow();
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        flushPending();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("blur", flushPending);
+    window.addEventListener("beforeunload", flushPending);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("blur", flushPending);
+      window.removeEventListener("beforeunload", flushPending);
+      flushPending();
+      queueRef.current?.dispose();
+    };
+  }, []);
+
+  // Apply Zoom-in Focus styling cleanly on DOM
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const pm = canvas.querySelector(".ProseMirror");
+    if (!pm) return;
+    Array.from(pm.children).forEach((child) => {
+      const el = child as HTMLElement;
+      if (!zoomedBlockId) {
+        el.style.display = "";
+      } else {
+        const bid = el.getAttribute("data-block-id") || el.querySelector("[data-block-id]")?.getAttribute("data-block-id");
+        el.style.display = bid === zoomedBlockId ? "" : "none";
+      }
+    });
+  }, [zoomedBlockId, editor?.state.doc]);
+
+  const flushNow = useCallback(async () => {
+    if (!queueRef.current) return;
+    if (editor && queueRef.current.hasPending()) {
+      await queueRef.current.flushNow(editor.getJSON());
+    } else {
+      await queueRef.current.flushNow();
+    }
+  }, [editor]);
+
+  const focusBlock = useCallback((blockId: string) => {
+    const el = canvasRef.current?.querySelector(`[data-block-id="${blockId}"]`) as HTMLElement | null;
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.classList.remove("cn-block-flash");
+    void el.offsetWidth;
+    el.classList.add("cn-block-flash");
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      flushNow,
+      getEditor: () => editor,
+      getTocHeadings: () => (editor ? extractTocHeadings(editor.getJSON()) : []),
+      focusBlock,
+    }),
+    [flushNow, editor, focusBlock],
+  );
+
+  const handleConvertSelectionToPageLink = useCallback(
+    async (selectedText: string) => {
+      if (!editor) return;
+      const existing = pages.find(
+        (p) => !p.is_deleted && p.title.toLowerCase() === selectedText.toLowerCase(),
+      );
+      let targetId = existing?.id ?? null;
+      if (!targetId && onCreateLinkedPage) {
+        targetId = await onCreateLinkedPage(selectedText);
+      }
+      if (!targetId) return;
+
+      editor
+        .chain()
+        .focus()
+        .deleteSelection()
+        .insertContent({
+          type: "pageLink",
+          attrs: { targetPageId: targetId, label: selectedText },
+        })
+        .run();
+    },
+    [editor, pages, onCreateLinkedPage],
+  );
+
+  const runtimeValue = useMemo(
+    () => ({
+      workspaceId,
+      pageId,
+      pages,
+      readOnly: effectiveReadOnly,
+      isMobile,
+      onNavigatePage,
+      onCreateLinkedPage,
+      onUploadFile,
+      onFetchBlockPreview,
+      onOpenLightbox,
+      onCopyBlockLink,
+      onZoomBlock: setZoomedBlockId,
+      zoomedBlockId,
+    }),
+    [
+      workspaceId,
+      pageId,
+      pages,
+      effectiveReadOnly,
+      isMobile,
+      onNavigatePage,
+      onCreateLinkedPage,
+      onUploadFile,
+      onFetchBlockPreview,
+      onOpenLightbox,
+      onCopyBlockLink,
+      zoomedBlockId,
+    ],
+  );
+
+  const fontClass =
+    pageProps?.font_family === "serif"
+      ? "cn-editor-shell--serif"
+      : pageProps?.font_family === "mono"
+        ? "cn-editor-shell--mono"
+        : "";
+
+  const shellClasses = [
+    "cn-editor-shell",
+    fontClass,
+    pageProps?.full_width ? "cn-editor-shell--full-width" : "",
+    pageProps?.small_text ? "cn-editor-shell--small" : "",
+    isMobile ? "cn-editor-shell--mobile" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return (
+    <EditorRuntimeContext.Provider value={runtimeValue}>
+      <div className={shellClasses} data-page-id={pageId} data-workspace-id={workspaceId}>
+        <div
+          ref={canvasRef}
+          className="cn-editor-canvas"
+          data-zoom-block={zoomedBlockId ?? undefined}
+        >
+          {zoomedBlockId && (
+            <div className="cn-zoom-banner">
+              <span>当前处于块聚焦模式 (Zoom-in)</span>
+              <button
+                type="button"
+                className="cn-code-action-btn"
+                onClick={() => setZoomedBlockId(null)}
+              >
+                <ArrowLeft size={13} /> 返回完整页面
+              </button>
+            </div>
+          )}
+
+          {editor && !isMobile && !effectiveReadOnly && (
+            <BlockHandle
+              editor={editor}
+              containerRef={canvasRef}
+              pageId={pageId}
+              onCopyBlockLink={onCopyBlockLink}
+              onZoomBlock={setZoomedBlockId}
+            />
+          )}
+
+          {editor && !effectiveReadOnly && (
+            <FloatingBubbleMenu
+              editor={editor}
+              onConvertSelectionToPageLink={handleConvertSelectionToPageLink}
+            />
+          )}
+
+          <EditorContent editor={editor} />
+
+          {editor && slashTrigger && (
+            <SlashCommandMenu
+              editor={editor}
+              trigger={slashTrigger}
+              onClose={() => setSlashTrigger(null)}
+            />
+          )}
+
+          {editor && linkTrigger && (
+            <LinkAutocompletePopup
+              editor={editor}
+              pageId={pageId}
+              pages={pages}
+              trigger={linkTrigger}
+              onCreateLinkedPage={onCreateLinkedPage}
+              onSearchBlocks={onSearchBlocks}
+              onClose={() => setLinkTrigger(null)}
+            />
+          )}
+        </div>
+
+        {isMobile && showMobileToolbar && !effectiveReadOnly && (
+          <MobileEditorToolbar editor={editor} onUploadFile={onUploadFile} />
+        )}
+      </div>
+    </EditorRuntimeContext.Provider>
+  );
+});

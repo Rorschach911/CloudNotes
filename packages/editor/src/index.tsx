@@ -1,24 +1,69 @@
-import type { BlockMutation, BlockRecord, PageNode } from "@cloudnotes/shared-types";
+import "katex/dist/katex.min.css";
+import "./styles/editor.css";
 
-export interface BlockEditorProps {
-  workspaceId: string;
-  pageId: string;
-  blocks: BlockRecord[];
-  pages?: PageNode[];
-  readOnly?: boolean;
-  isMobile?: boolean;
-  onMutations: (mutations: BlockMutation[]) => Promise<void> | void;
-  onNavigatePage?: (pageId: string, blockId?: string) => void;
-  onCreateLinkedPage?: (title: string) => Promise<string | null>;
-  onUploadFile?: (file: File) => Promise<{ attachmentId: string; blobUri: string; originalName: string; mimeType: string } | null>;
-}
+export {
+  BlockEditor,
+  type BlockEditorProps,
+  type BlockEditorHandle,
+} from "./BlockEditor";
 
-export function BlockEditor(props: BlockEditorProps) {
-  return (
-    <div className="cn-editor-placeholder" data-page-id={props.pageId}>
-      <p style={{ color: "var(--cn-text-muted)" }}>
-        CloudNotes Block Editor ready ({props.blocks.length} blocks)
-      </p>
-    </div>
-  );
-}
+export {
+  MobileEditorToolbar,
+  type MobileEditorToolbarProps,
+} from "./components/MobileEditorToolbar";
+
+export {
+  SLASH_MENU_ITEMS,
+  filterSlashMenuItems,
+  type SlashMenuItem,
+  type SlashItemCategory,
+} from "./components/slashMenuItems";
+
+export {
+  type BlockCandidate,
+} from "./components/LinkAutocompletePopup";
+
+export {
+  blocksToTiptapDoc,
+  tiptapDocToSnapshots,
+  blockRecordsToSnapshotMap,
+  extractPlainText,
+  extractTocHeadings,
+  type BlockSnapshot,
+} from "./codec/blockCodec";
+
+export {
+  diffBlockSnapshots,
+  MutationFlushQueue,
+  type MutationFlushQueueOptions,
+} from "./codec/mutationTracker";
+
+export {
+  BASE62_DIGITS,
+  compareOrderKeys,
+  generateOrderKeyBetween,
+  generateInitialOrderKeys,
+} from "./utils/fractionalIndex";
+
+export {
+  toPinyinTokens,
+  scoreChinesePinyinMatch,
+  matchChineseOrPinyin,
+} from "./utils/pinyin";
+
+export {
+  parseTsvToTableData,
+  parseHtmlTableToTableData,
+  parseClipboardToTableData,
+  tableDataToTiptapNode,
+  tiptapNodeToTableData,
+  createEmptyTableData,
+} from "./utils/tableClipboard";
+
+export { UniqueBlockId, BLOCK_ID_NODE_TYPES } from "./extensions/UniqueBlockId";
+export {
+  EnhancedTable,
+  EnhancedTableRow,
+  EnhancedTableHeader,
+  EnhancedTableCell,
+} from "./extensions/EnhancedTable";

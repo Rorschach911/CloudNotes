@@ -429,3 +429,30 @@ export interface EnhancedTableData {
   colWidths: number[];
   rows: EnhancedTableCell[][];
 }
+
+export type BlockColorKey =
+  | "default"
+  | "gray"
+  | "brown"
+  | "orange"
+  | "yellow"
+  | "green"
+  | "blue"
+  | "purple"
+  | "pink"
+  | "red"
+  | "teal";
+
+export interface TocHeadingItem {
+  blockId: string;
+  level: 1 | 2 | 3;
+  text: string;
+}
+
+export interface EditorUploadResult {
+  attachmentId: string;
+  blobUri: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes?: number;
+}
