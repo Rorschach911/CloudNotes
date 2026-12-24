@@ -13,9 +13,10 @@ zip.workspace = true
 pulldown-cmark.workspace = true
 csv.workspace = true
 walkdir.workspace = true
-zstd.workspace = true
 mime_guess.workspace = true
+percent-encoding.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+image.workspace = true
