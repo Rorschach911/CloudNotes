@@ -1,0 +1,888 @@
+import {
+  BlockEditor,
+  type BlockCandidate,
+  type BlockEditorHandle,
+} from "@cloudnotes/editor";
+import type {
+  BlockMutation,
+  BlockPreview,
+  BlockRecord,
+  EditorUploadResult,
+  PageMeta,
+  PageProps,
+  TocHeadingItem,
+} from "@cloudnotes/shared-types";
+import { Badge, Button, IconButton, Popover, useToast } from "@cloudnotes/ui";
+import {
+  Camera,
+  Columns2,
+  Hash,
+  Image as ImageIcon,
+  Loader2,
+  Lock,
+  Maximize2,
+  Minimize2,
+  Plus,
+  Smile,
+  Star,
+  Type,
+  Unlock,
+} from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  COVER_GRADIENT_PRESETS,
+  EMOJI_PRESETS,
+  WORKSPACE_ACCENT_PRESETS,
+} from "@/lib/format";
+import {
+  registerEditor,
+  subscribePageBlocksSynced,
+} from "@/lib/editorRegistry";
+import {
+  applyBlockMutations,
+  createPageSnapshot,
+  formatAppError,
+  getBlockPreview,
+  getPageBlocks,
+  ingestAttachmentBytes,
+  resolveBlobUrl,
+  searchWorkspace,
+} from "@/lib/ipc";
+import { SecureMediaPreviewModal } from "@/features/media/SecureMediaPreviewModal";
+import { useTabsStore } from "@/stores/tabsStore";
+import { useUiStore } from "@/stores/uiStore";
+import { useWorkspaceStore } from "@/stores/workspaceStore";
+
+export interface DocumentViewProps {
+  workspaceId: string;
+  pageId: string;
+  pane: "left" | "right";
+  isMobile?: boolean;
+}
+
+const DEFAULT_PAGE_PROPS: PageProps = {
+  full_width: false,
+  font_family: "sans",
+  small_text: false,
+  read_only_lock: false,
+  show_toc: true,
+};
+
+function parseCoverCss(coverJson: string | null): string | null {
+  if (!coverJson) return null;
+  try {
+    const parsed = JSON.parse(coverJson) as { css?: string; gradient?: string };
+    return parsed.css ?? parsed.gradient ?? null;
+  } catch {
+    return coverJson.startsWith("linear-gradient") ? coverJson : null;
+  }
+}
+
+function computeWordStats(blocks: BlockRecord[]) {
+  const joined = blocks.map((b) => b.plain_text || "").join("\n");
+  const chars = joined.replace(/\s+/g, "").length;
+  const cjk = (joined.match(/[\u4e00-\u9fff]/g) || []).length;
+  const latinWords = (joined.replace(/[\u4e00-\u9fff]/g, " ").match(/[A-Za-z0-9_]+/g) || []).length;
+  return {
+    words: cjk + latinWords,
+    chars,
+    blocks: blocks.length,
+  };
+}
+
+export function DocumentView({
+  workspaceId,
+  pageId,
+  pane,
+  isMobile = false,
+}: DocumentViewProps) {
+  const { pushToast } = useToast();
+  const editorRef = useRef<BlockEditorHandle | null>(null);
+
+  const pageTree = useWorkspaceStore((s) => s.pageTree);
+  const tags = useWorkspaceStore((s) => s.tags);
+  const pageTagsMap = useWorkspaceStore((s) => s.pageTagsMap);
+  const createPage = useWorkspaceStore((s) => s.createPage);
+  const updatePageMeta = useWorkspaceStore((s) => s.updatePageMeta);
+  const upsertTag = useWorkspaceStore((s) => s.upsertTag);
+  const setPageTags = useWorkspaceStore((s) => s.setPageTags);
+
+  const activePane = useTabsStore((s) => s.activePane);
+  const openPage = useTabsStore((s) => s.openPage);
+  const openInSplit = useTabsStore((s) => s.openInSplit);
+  const syncTabMeta = useTabsStore((s) => s.syncTabMeta);
+  const pendingFocusBlockId = useTabsStore((s) => s.pendingFocusBlockId);
+  const setPendingFocusBlockId = useTabsStore((s) => s.setPendingFocusBlockId);
+
+  const setActiveTocHeadings = useUiStore((s) => s.setActiveTocHeadings);
+  const setActiveWordStats = useUiStore((s) => s.setActiveWordStats);
+
+  const [pageMeta, setPageMeta] = useState<PageMeta | null>(null);
+  const [blocks, setBlocks] = useState<BlockRecord[]>([]);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [savingSnapshot, setSavingSnapshot] = useState(false);
+
+  // New tag creation inside popover
+  const [newTagName, setNewTagName] = useState("");
+
+  // Image lightbox state
+  const [lightbox, setLightbox] = useState<{ src: string; caption?: string } | null>(null);
+
+  const lastLocalHlcRef = useRef<string | null>(null);
+  const isActivePane = activePane === pane;
+
+  const loadDocument = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setLoading(true);
+        setLoadError(null);
+      }
+      try {
+        const res = await getPageBlocks(workspaceId, pageId);
+        setPageMeta(res.page);
+        setTitleDraft(res.page.title);
+        setBlocks(res.blocks);
+        lastLocalHlcRef.current = res.hlc;
+        syncTabMeta(pageId, { title: res.page.title, icon: res.page.icon });
+        if (isActivePane) {
+          setActiveWordStats(computeWordStats(res.blocks));
+        }
+      } catch (err) {
+        if (!silent) {
+          setLoadError(formatAppError(err));
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [workspaceId, pageId, isActivePane, syncTabMeta, setActiveWordStats],
+  );
+
+  useEffect(() => {
+    void loadDocument(false);
+  }, [loadDocument]);
+
+  // Register BlockEditorHandle in global editor registry for flushNow() on tab switch / blur / lock
+  useEffect(() => {
+    if (!editorRef.current) return;
+    return registerEditor({
+      key: `${pane}:${workspaceId}:${pageId}`,
+      pane,
+      workspaceId,
+      pageId,
+      handle: editorRef.current,
+    });
+  }, [pane, workspaceId, pageId, loading]);
+
+  // Live reload when `page:blocks_synced` arrives for this page from another pane or cloud sync
+  useEffect(() => {
+    return subscribePageBlocksSynced((ev) => {
+      if (ev.workspace_id !== workspaceId || ev.page_id !== pageId) return;
+      if (ev.hlc && ev.hlc === lastLocalHlcRef.current) return;
+      void loadDocument(true);
+    });
+  }, [workspaceId, pageId, loadDocument]);
+
+  // Consume pendingFocusBlockId (from backlinks, TOC, or command palette)
+  useEffect(() => {
+    if (!pendingFocusBlockId || loading || !isActivePane) return;
+    const target = pendingFocusBlockId;
+    const timer = window.setTimeout(() => {
+      editorRef.current?.focusBlock(target);
+      setPendingFocusBlockId(null);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [pendingFocusBlockId, loading, isActivePane, setPendingFocusBlockId]);
+
+  const handleMutations = useCallback(
+    async (mutations: BlockMutation[]) => {
+      if (mutations.length === 0) return;
+      try {
+        const res = await applyBlockMutations({
+          workspace_id: workspaceId,
+          page_id: pageId,
+          mutations,
+        });
+        lastLocalHlcRef.current = res.latest_hlc;
+      } catch (err) {
+        pushToast({
+          title: "保存块变更失败",
+          description: formatAppError(err),
+          variant: "error",
+        });
+      }
+    },
+    [workspaceId, pageId, pushToast],
+  );
+
+  const commitTitle = async () => {
+    if (!pageMeta) return;
+    const trimmed = titleDraft.trim() || "无标题文档";
+    if (trimmed === pageMeta.title) return;
+    try {
+      const updated = await updatePageMeta({
+        workspace_id: workspaceId,
+        page_id: pageId,
+        title: trimmed,
+      });
+      setPageMeta(updated);
+      setTitleDraft(updated.title);
+      syncTabMeta(pageId, { title: updated.title });
+    } catch (err) {
+      pushToast({ title: "重命名失败", description: formatAppError(err), variant: "error" });
+    }
+  };
+
+  const patchPageProps = async (partial: Partial<PageProps>) => {
+    if (!pageMeta) return;
+    const nextProps: PageProps = {
+      ...(pageMeta.page_props ?? DEFAULT_PAGE_PROPS),
+      ...partial,
+    };
+    setPageMeta({ ...pageMeta, page_props: nextProps });
+    try {
+      const updated = await updatePageMeta({
+        workspace_id: workspaceId,
+        page_id: pageId,
+        page_props: nextProps,
+      });
+      setPageMeta(updated);
+    } catch (err) {
+      pushToast({ title: "更新页面属性失败", description: formatAppError(err), variant: "error" });
+    }
+  };
+
+  const handleSetIcon = async (icon: string | null) => {
+    if (!pageMeta) return;
+    try {
+      const updated = await updatePageMeta({
+        workspace_id: workspaceId,
+        page_id: pageId,
+        icon,
+      });
+      setPageMeta(updated);
+      syncTabMeta(pageId, { icon: updated.icon });
+    } catch (err) {
+      pushToast({ title: "更新图标失败", description: formatAppError(err), variant: "error" });
+    }
+  };
+
+  const handleSetCover = async (css: string | null) => {
+    if (!pageMeta) return;
+    try {
+      const updated = await updatePageMeta({
+        workspace_id: workspaceId,
+        page_id: pageId,
+        cover_json: css ? JSON.stringify({ css }) : null,
+      });
+      setPageMeta(updated);
+    } catch (err) {
+      pushToast({ title: "更新封面失败", description: formatAppError(err), variant: "error" });
+    }
+  };
+
+  const handleToggleFavorite = async () => {
+    if (!pageMeta) return;
+    try {
+      const updated = await updatePageMeta({
+        workspace_id: workspaceId,
+        page_id: pageId,
+        is_favorite: !pageMeta.is_favorite,
+      });
+      setPageMeta(updated);
+    } catch (err) {
+      pushToast({ title: "收藏操作失败", description: formatAppError(err), variant: "error" });
+    }
+  };
+
+  const handleCreateSnapshot = async () => {
+    setSavingSnapshot(true);
+    try {
+      await editorRef.current?.flushNow();
+      await createPageSnapshot(workspaceId, pageId, "手动创建快照");
+      pushToast({
+        title: "已创建 Zstd 加密历史快照",
+        description: "可在右侧检查器“信息与快照”中随时回溯恢复。",
+        variant: "success",
+      });
+    } catch (err) {
+      pushToast({ title: "创建快照失败", description: formatAppError(err), variant: "error" });
+    } finally {
+      setSavingSnapshot(false);
+    }
+  };
+
+  const handleUploadFile = useCallback(
+    async (file: File): Promise<EditorUploadResult | null> => {
+      try {
+        const buffer = await file.arrayBuffer();
+        const bytes = Array.from(new Uint8Array(buffer));
+        const meta = await ingestAttachmentBytes({
+          workspace_id: workspaceId,
+          page_id: pageId,
+          block_id: null,
+          original_name: file.name,
+          mime_type: file.type || null,
+          bytes,
+        });
+        return {
+          attachmentId: meta.id,
+          blobUri: resolveBlobUrl(meta.blob_uri),
+          originalName: meta.original_name,
+          mimeType: meta.mime_type,
+          sizeBytes: meta.size_bytes,
+        };
+      } catch (err) {
+        pushToast({
+          title: "附件加密上传失败",
+          description: formatAppError(err),
+          variant: "error",
+        });
+        return null;
+      }
+    },
+    [workspaceId, pageId, pushToast],
+  );
+
+  const handleCreateLinkedPage = useCallback(
+    async (title: string): Promise<string | null> => {
+      try {
+        const created = await createPage({
+          workspace_id: workspaceId,
+          parent_id: pageMeta?.parent_id ?? null,
+          node_type: "document",
+          title: title.trim() || "无标题文档",
+        });
+        return created.id;
+      } catch (err) {
+        pushToast({ title: "创建双链页面失败", description: formatAppError(err), variant: "error" });
+        return null;
+      }
+    },
+    [workspaceId, pageMeta?.parent_id, createPage, pushToast],
+  );
+
+  const handleFetchBlockPreview = useCallback(
+    async (_targetPageId: string, targetBlockId: string): Promise<BlockPreview | null> => {
+      try {
+        return await getBlockPreview(workspaceId, targetBlockId);
+      } catch {
+        return null;
+      }
+    },
+    [workspaceId],
+  );
+
+  const handleSearchBlocks = useCallback(
+    async (query: string): Promise<BlockCandidate[]> => {
+      if (!query.trim()) return [];
+      try {
+        const hits = await searchWorkspace({
+          query: query.trim(),
+          workspace_ids: [workspaceId],
+          scope: "content_only",
+          limit: 12,
+        });
+        return hits
+          .filter((h) => Boolean(h.block_id))
+          .map((h) => ({
+            blockId: h.block_id as string,
+            pageId: h.page_id,
+            pageTitle: h.title,
+            text: h.snippet,
+          }));
+      } catch {
+        return [];
+      }
+    },
+    [workspaceId],
+  );
+
+  const handleNavigatePage = useCallback(
+    (targetPageId: string, blockId?: string) => {
+      const node = pageTree.find((n) => n.id === targetPageId);
+      openPage({
+        workspaceId,
+        pageId: targetPageId,
+        title: node?.title ?? "文档",
+        icon: node?.icon ?? null,
+        blockId: blockId ?? null,
+        pane,
+      });
+    },
+    [pageTree, openPage, workspaceId, pane],
+  );
+
+  const handleTocChange = useCallback(
+    (headings: TocHeadingItem[]) => {
+      if (isActivePane) {
+        setActiveTocHeadings(headings);
+      }
+    },
+    [isActivePane, setActiveTocHeadings],
+  );
+
+  const assignedTags = useMemo(() => pageTagsMap[pageId] ?? [], [pageTagsMap, pageId]);
+  const assignedTagIds = useMemo(() => new Set(assignedTags.map((t) => t.id)), [assignedTags]);
+
+  const togglePageTag = async (tagId: string) => {
+    const nextIds = assignedTagIds.has(tagId)
+      ? Array.from(assignedTagIds).filter((id) => id !== tagId)
+      : [...Array.from(assignedTagIds), tagId];
+    try {
+      await setPageTags(workspaceId, pageId, nextIds);
+    } catch (err) {
+      pushToast({ title: "更新标签失败", description: formatAppError(err), variant: "error" });
+    }
+  };
+
+  const handleCreateAndAttachTag = async () => {
+    const name = newTagName.trim();
+    if (!name) return;
+    try {
+      const color =
+        WORKSPACE_ACCENT_PRESETS[tags.length % WORKSPACE_ACCENT_PRESETS.length];
+      const created = await upsertTag(workspaceId, name, color);
+      setNewTagName("");
+      await setPageTags(workspaceId, pageId, [...Array.from(assignedTagIds), created.id]);
+    } catch (err) {
+      pushToast({ title: "新建标签失败", description: formatAppError(err), variant: "error" });
+    }
+  };
+
+  const pageProps = pageMeta?.page_props ?? DEFAULT_PAGE_PROPS;
+  const coverCss = parseCoverCss(pageMeta?.cover_json ?? null);
+
+  if (loading) {
+    return (
+      <div className="flex h-full items-center justify-center gap-2 text-sm text-[var(--cn-text-secondary)]">
+        <Loader2 size={18} className="animate-spin text-[var(--cn-accent)]" />
+        <span>正在解密文档内容...</span>
+      </div>
+    );
+  }
+
+  if (loadError || !pageMeta) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+        <div className="text-sm font-medium text-[var(--cn-danger)]">
+          {loadError || "未能加载文档内容"}
+        </div>
+        <Button variant="secondary" size="sm" onClick={() => void loadDocument(false)}>
+          重试加载
+        </Button>
+      </div>
+    );
+  }
+
+  const fontClass =
+    pageProps.font_family === "serif"
+      ? "[font-family:var(--cn-font-serif)]"
+      : pageProps.font_family === "mono"
+        ? "[font-family:var(--cn-font-mono)]"
+        : "[font-family:var(--cn-font-sans)]";
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden bg-[var(--cn-bg-app)]">
+      {/* Compact Page Properties Bar */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--cn-border)] bg-[var(--cn-bg-app)] px-3 py-1.5">
+        <div className="flex flex-wrap items-center gap-1">
+          <IconButton
+            label={pageMeta.is_favorite ? "取消收藏" : "收藏页面"}
+            size="sm"
+            active={pageMeta.is_favorite}
+            onClick={() => void handleToggleFavorite()}
+          >
+            <Star size={14} fill={pageMeta.is_favorite ? "currentColor" : "none"} />
+          </IconButton>
+
+          <Popover
+            trigger={
+              <button
+                type="button"
+                className="flex h-7 items-center gap-1 rounded px-2 text-xs text-[var(--cn-text-secondary)] hover:bg-[var(--cn-bg-hover)] hover:text-[var(--cn-text-primary)]"
+              >
+                <Hash size={13} />
+                <span>标签{assignedTags.length > 0 ? ` (${assignedTags.length})` : ""}</span>
+              </button>
+            }
+            content={() => (
+              <div className="w-56 space-y-2 p-1.5">
+                <div className="text-[11px] font-semibold text-[var(--cn-text-muted)]">
+                  页面标签
+                </div>
+                <div className="max-h-36 space-y-1 overflow-y-auto">
+                  {tags.length === 0 ? (
+                    <div className="py-2 text-center text-xs text-[var(--cn-text-muted)]">
+                      暂无工作空间标签
+                    </div>
+                  ) : (
+                    tags.map((tag) => {
+                      const checked = assignedTagIds.has(tag.id);
+                      return (
+                        <button
+                          key={tag.id}
+                          type="button"
+                          onClick={() => void togglePageTag(tag.id)}
+                          className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-xs hover:bg-[var(--cn-bg-hover)]"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <span
+                              className="h-2.5 w-2.5 rounded-full"
+                              style={{ background: tag.color }}
+                            />
+                            <span className="text-[var(--cn-text-primary)]">{tag.name}</span>
+                          </span>
+                          {checked && (
+                            <span className="text-[11px] font-semibold text-[var(--cn-accent)]">
+                              ✓
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+                <div className="flex items-center gap-1 border-t border-[var(--cn-border)] pt-2">
+                  <input
+                    type="text"
+                    value={newTagName}
+                    onChange={(e) => setNewTagName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleCreateAndAttachTag();
+                      }
+                    }}
+                    placeholder="新建标签..."
+                    className="h-7 flex-1 rounded border border-[var(--cn-border-strong)] bg-[var(--cn-bg-elevated)] px-2 text-xs text-[var(--cn-text-primary)] outline-none"
+                  />
+                  <IconButton
+                    label="添加标签"
+                    size="xs"
+                    onClick={() => void handleCreateAndAttachTag()}
+                  >
+                    <Plus size={14} />
+                  </IconButton>
+                </div>
+              </div>
+            )}
+          />
+
+          <Popover
+            trigger={
+              <button
+                type="button"
+                className="flex h-7 items-center gap-1 rounded px-2 text-xs text-[var(--cn-text-secondary)] hover:bg-[var(--cn-bg-hover)] hover:text-[var(--cn-text-primary)]"
+              >
+                <Type size={13} />
+                <span>
+                  {pageProps.font_family === "serif"
+                    ? "衬线"
+                    : pageProps.font_family === "mono"
+                      ? "等宽"
+                      : "无衬线"}
+                </span>
+              </button>
+            }
+            content={(close) => (
+              <div className="w-40 space-y-1 p-1">
+                {(
+                  [
+                    { id: "sans", label: "无衬线 Sans" },
+                    { id: "serif", label: "衬线体 Serif" },
+                    { id: "mono", label: "等宽体 Mono" },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      void patchPageProps({ font_family: f.id });
+                      close();
+                    }}
+                    className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-xs ${
+                      pageProps.font_family === f.id
+                        ? "bg-[var(--cn-accent-soft)] text-[var(--cn-accent)] font-medium"
+                        : "text-[var(--cn-text-primary)] hover:bg-[var(--cn-bg-hover)]"
+                    }`}
+                  >
+                    <span>{f.label}</span>
+                  </button>
+                ))}
+                <div className="my-1 border-t border-[var(--cn-border)]" />
+                <button
+                  type="button"
+                  onClick={() => void patchPageProps({ small_text: !pageProps.small_text })}
+                  className="flex w-full items-center justify-between rounded px-2.5 py-1.5 text-xs text-[var(--cn-text-primary)] hover:bg-[var(--cn-bg-hover)]"
+                >
+                  <span>小字号模式</span>
+                  <span>{pageProps.small_text ? "开" : "关"}</span>
+                </button>
+              </div>
+            )}
+          />
+
+          {!isMobile && (
+            <IconButton
+              label={pageProps.full_width ? "切换标准页宽" : "切换宽屏模式"}
+              size="sm"
+              active={pageProps.full_width}
+              onClick={() => void patchPageProps({ full_width: !pageProps.full_width })}
+            >
+              {pageProps.full_width ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+            </IconButton>
+          )}
+
+          <IconButton
+            label={pageProps.read_only_lock ? "解除只读锁定" : "锁定页面为只读"}
+            size="sm"
+            active={pageProps.read_only_lock}
+            onClick={() => void patchPageProps({ read_only_lock: !pageProps.read_only_lock })}
+          >
+            {pageProps.read_only_lock ? <Lock size={14} /> : <Unlock size={14} />}
+          </IconButton>
+        </div>
+
+        <div className="flex items-center gap-1">
+          {pageProps.read_only_lock && (
+            <Badge variant="warning" size="sm">
+              只读锁定
+            </Badge>
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            loading={savingSnapshot}
+            leftIcon={<Camera size={13} />}
+            onClick={() => void handleCreateSnapshot()}
+          >
+            {!isMobile && "创建快照"}
+          </Button>
+          {!isMobile && pane === "left" && (
+            <IconButton
+              label="在右侧分屏打开此页"
+              size="sm"
+              onClick={() => openInSplit(pageId)}
+            >
+              <Columns2 size={14} />
+            </IconButton>
+          )}
+        </div>
+      </div>
+
+      {/* Scrollable Document Canvas */}
+      <div className="flex-1 overflow-y-auto">
+        {/* Optional Cover Banner */}
+        {coverCss && (
+          <div
+            className="group relative h-32 w-full sm:h-40"
+            style={{ background: coverCss }}
+          >
+            <div className="absolute right-3 bottom-2.5 flex items-center gap-1.5 opacity-0 transition-opacity group-hover:opacity-100">
+              <Popover
+                placement="bottom-end"
+                trigger={
+                  <Button variant="secondary" size="sm">
+                    更换封面
+                  </Button>
+                }
+                content={(close) => (
+                  <div className="w-48 space-y-1.5 p-1.5">
+                    {COVER_GRADIENT_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => {
+                          void handleSetCover(preset.css);
+                          close();
+                        }}
+                        className="flex w-full items-center gap-2 rounded px-2 py-1 text-xs hover:bg-[var(--cn-bg-hover)]"
+                      >
+                        <span
+                          className="h-4 w-8 rounded"
+                          style={{ background: preset.css }}
+                        />
+                        <span className="text-[var(--cn-text-primary)]">{preset.label}</span>
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleSetCover(null);
+                        close();
+                      }}
+                      className="w-full rounded px-2 py-1 text-left text-xs text-[var(--cn-danger)] hover:bg-[var(--cn-danger-soft)]"
+                    >
+                      移除封面
+                    </button>
+                  </div>
+                )}
+              />
+            </div>
+          </div>
+        )}
+
+        <div
+          className={`mx-auto w-full px-5 pb-24 pt-6 sm:px-10 ${fontClass}`}
+          style={{
+            maxWidth: pageProps.full_width ? "100%" : "var(--cn-editor-max-width)",
+          }}
+        >
+          {/* Hover helper actions: Add Icon / Add Cover */}
+          <div className="mb-2 flex items-center gap-2 text-xs text-[var(--cn-text-muted)]">
+            <Popover
+              trigger={
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--cn-bg-hover)] hover:text-[var(--cn-text-primary)]"
+                >
+                  <Smile size={13} />
+                  <span>{pageMeta.icon ? "更换图标" : "添加图标"}</span>
+                </button>
+              }
+              content={(close) => (
+                <div className="w-56 p-1.5">
+                  <div className="grid grid-cols-5 gap-1">
+                    {EMOJI_PRESETS.map((emoji) => (
+                      <button
+                        key={emoji}
+                        type="button"
+                        onClick={() => {
+                          void handleSetIcon(emoji);
+                          close();
+                        }}
+                        className="flex h-9 w-9 items-center justify-center rounded text-lg hover:bg-[var(--cn-bg-hover)]"
+                      >
+                        {emoji}
+                      </button>
+                    ))}
+                  </div>
+                  {pageMeta.icon && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleSetIcon(null);
+                        close();
+                      }}
+                      className="mt-1.5 w-full rounded px-2 py-1 text-center text-xs text-[var(--cn-text-muted)] hover:bg-[var(--cn-bg-hover)]"
+                    >
+                      移除图标
+                    </button>
+                  )}
+                </div>
+              )}
+            />
+
+            {!coverCss && (
+              <Popover
+                trigger={
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--cn-bg-hover)] hover:text-[var(--cn-text-primary)]"
+                  >
+                    <ImageIcon size={13} />
+                    <span>添加封面</span>
+                  </button>
+                }
+                content={(close) => (
+                  <div className="w-48 space-y-1.5 p-1.5">
+                    {COVER_GRADIENT_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => {
+                          void handleSetCover(preset.css);
+                          close();
+                        }}
+                        className="flex w-full items-center gap-2 rounded px-2 py-1 text-xs hover:bg-[var(--cn-bg-hover)]"
+                      >
+                        <span className="h-4 w-8 rounded" style={{ background: preset.css }} />
+                        <span className="text-[var(--cn-text-primary)]">{preset.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              />
+            )}
+          </div>
+
+          {/* Icon + Editable Title */}
+          <div className="mb-3 flex items-center gap-3">
+            {pageMeta.icon && <span className="text-3xl leading-none">{pageMeta.icon}</span>}
+            <input
+              type="text"
+              value={titleDraft}
+              disabled={pageProps.read_only_lock}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onBlur={() => void commitTitle()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void commitTitle();
+                  editorRef.current?.getEditor()?.commands.focus("start");
+                }
+              }}
+              placeholder="输入页面标题..."
+              className="w-full border-0 bg-transparent text-3xl font-bold tracking-tight text-[var(--cn-text-primary)] outline-none placeholder:text-[var(--cn-text-muted)]"
+            />
+          </div>
+
+          {/* Assigned Tags Pills */}
+          {assignedTags.length > 0 && (
+            <div className="mb-4 flex flex-wrap items-center gap-1.5">
+              {assignedTags.map((tag) => (
+                <span
+                  key={tag.id}
+                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium"
+                  style={{
+                    background: `${tag.color}20`,
+                    color: tag.color,
+                  }}
+                >
+                  # {tag.name}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* @cloudnotes/editor BlockEditor */}
+          <BlockEditor
+            ref={editorRef}
+            key={`${workspaceId}:${pageId}`}
+            workspaceId={workspaceId}
+            pageId={pageId}
+            blocks={blocks}
+            pages={pageTree}
+            pageProps={pageProps}
+            readOnly={pageProps.read_only_lock}
+            isMobile={isMobile}
+            showMobileToolbar={isMobile}
+            onMutations={handleMutations}
+            onNavigatePage={handleNavigatePage}
+            onCreateLinkedPage={handleCreateLinkedPage}
+            onUploadFile={handleUploadFile}
+            onFetchBlockPreview={handleFetchBlockPreview}
+            onSearchBlocks={handleSearchBlocks}
+            onOpenLightbox={(src, caption) => setLightbox({ src, caption })}
+            onCopyBlockLink={(_pid, blockId) => {
+              void navigator.clipboard.writeText(`((${blockId}))`).catch(() => {});
+              pushToast({ title: "已复制块引用链接", variant: "success" });
+            }}
+            onTocChange={handleTocChange}
+          />
+        </div>
+      </div>
+
+      {/* Standalone Image Lightbox Modal */}
+      <SecureMediaPreviewModal
+        open={Boolean(lightbox)}
+        onClose={() => setLightbox(null)}
+        workspaceId={workspaceId}
+        standaloneImage={lightbox}
+      />
+    </div>
+  );
+}

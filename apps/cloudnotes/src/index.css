@@ -8,8 +8,99 @@ body,
   padding: 0;
   width: 100%;
   height: 100%;
+  overflow: hidden;
   background: var(--cn-bg-app);
   color: var(--cn-text-primary);
   font-family: var(--cn-font-sans);
   -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--cn-border-strong);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--cn-text-muted);
+}
+
+/* PIN error shake animation */
+@keyframes cn-shake {
+  0%, 100% { transform: translateX(0); }
+  15%, 55% { transform: translateX(-7px); }
+  35%, 75% { transform: translateX(7px); }
+}
+
+.cn-animate-shake {
+  animation: cn-shake 360ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+/* Search highlight mark */
+.cn-mark {
+  background: var(--cn-hl-yellow);
+  color: var(--cn-text-primary);
+  border-radius: 3px;
+  padding: 0 2px;
+  font-weight: 600;
+}
+
+/* Tree drop indicators */
+.cn-tree-drop-before {
+  box-shadow: inset 0 2px 0 0 var(--cn-accent);
+}
+
+.cn-tree-drop-after {
+  box-shadow: inset 0 -2px 0 0 var(--cn-accent);
+}
+
+.cn-tree-drop-inside {
+  background: var(--cn-accent-soft) !important;
+  outline: 1.5px dashed var(--cn-accent);
+}
+
+/* Printable 24-word Recovery Card */
+.cn-print-only {
+  display: none;
+}
+
+@media print {
+  html,
+  body,
+  #root {
+    overflow: visible !important;
+    height: auto !important;
+    background: #ffffff !important;
+    color: #111827 !important;
+  }
+
+  .cn-screen-only {
+    display: none !important;
+  }
+
+  .cn-print-only {
+    display: block !important;
+  }
+
+  .cn-recovery-print-card {
+    border: 2px solid #111827;
+    border-radius: 12px;
+    padding: 28px;
+    max-width: 720px;
+    margin: 0 auto;
+    page-break-inside: avoid;
+  }
 }

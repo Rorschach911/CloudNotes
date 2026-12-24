@@ -1,0 +1,1387 @@
+//! Central backend application state (`AppCoreService`) and controlled `ExternalTempManager`.
+//!
+//! Decoupled from `tauri::AppHandle` so all security guards, multi-workspace SQLCipher vaults,
+//! `.cnblob` streaming encryption, and business logic can be verified directly in Rust tests.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::Local;
+use cn_core::{
+    new_id, now_ms, AppError, AppResult, ApplyBlockMutationsInput, ApplyBlockMutationsResult,
+    AttachmentMeta, BacklinkItem, BlockMutation, BlockPreview, CreatePageInput,
+    CreateWorkspaceInput, FolderItemsResponse, HlcClock, IngestAttachmentBytesInput,
+    IngestAttachmentPathInput, InitMasterSecurityInput, InitMasterSecurityResult, KeyMode,
+    LockState, MovePageCrossWorkspaceInput, MovePageInput, NodeType, PageBlocksResponse, PageMeta,
+    PageNode, PageSnapshotMeta, PinFormat, QuickCaptureInput, QuickCaptureResult,
+    QuickCaptureTarget, RotateMasterPasswordInput, RotateMasterPasswordResult, SearchHit,
+    SearchQuery, SecurityLockChangedEvent, SecurityStatus, SyncStateKind, TagItem,
+    UnlockRecoveryInput, UpdatePageMetaInput, UpdateSecurityPolicyInput, UpdateWorkspaceInput,
+    WorkspaceSummary,
+};
+use cn_crypto::{
+    derive_kek_password, secure_wipe_dir, secure_wipe_file, unwrap_secret_bytes, wrap_secret_bytes,
+    write_bytes_atomic, KdfParams, VaultKeys, VaultMeta, WrappedKey,
+};
+use cn_security::{
+    BiometricVerifier, Clock, CredentialStore, SecurityGuard, SecurityManager, SystemLockEvent,
+};
+use cn_storage::{
+    compute_workspace_disk_usage, key_between, shred_blob_files, CnCryptoBlobCipher, VaultDb,
+    WorkspaceProfile, WorkspaceRegistry, WorkspaceRegistryEntry,
+};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+const RECOVERY_ENVELOPE_FILENAME: &str = "recovery_envelope.meta";
+const RECOVERY_ENVELOPE_AAD: &[u8] = b"cn-v1-recovery-envelope";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecoveryEnvelopeFile {
+    version: u32,
+    kdf: KdfParams,
+    wrapped_words: WrappedKey,
+}
+
+/// Manages temporary decrypted files when the user explicitly confirms "Open with External App"
+/// (DESIGN-03 §4). Automatically wiped on startup, lock, and exit.
+pub struct ExternalTempManager {
+    base_dir: PathBuf,
+    session_dir: PathBuf,
+    tracked_files: Mutex<Vec<PathBuf>>,
+}
+
+impl ExternalTempManager {
+    pub fn new(data_dir: &Path) -> Self {
+        let base_dir = data_dir.join("temp_external");
+        // Startup fallback sweep: securely wipe any stale files from previous crashed sessions.
+        if base_dir.exists() {
+            let _ = secure_wipe_dir(&base_dir);
+        }
+        let session_dir = base_dir.join(new_id());
+        Self {
+            base_dir,
+            session_dir,
+            tracked_files: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn write_temp_file(
+        &self,
+        attachment_id: &str,
+        original_name: &str,
+        plaintext: &[u8],
+    ) -> AppResult<PathBuf> {
+        let sanitized = sanitize_filename(original_name);
+        let dir = self.session_dir.join(sanitize_filename(attachment_id));
+        fs::create_dir_all(&dir)?;
+        let target = dir.join(sanitized);
+        fs::write(&target, plaintext)?;
+        self.tracked_files.lock().push(target.clone());
+        Ok(target)
+    }
+
+    pub fn wipe_all(&self) {
+        let files: Vec<PathBuf> = {
+            let mut guard = self.tracked_files.lock();
+            std::mem::take(&mut *guard)
+        };
+        for f in files {
+            let _ = secure_wipe_file(&f);
+        }
+        if self.session_dir.exists() {
+            let _ = secure_wipe_dir(&self.session_dir);
+        }
+        if self.base_dir.exists() {
+            let _ = secure_wipe_dir(&self.base_dir);
+        }
+    }
+}
+
+impl Drop for ExternalTempManager {
+    fn drop(&mut self) {
+        self.wipe_all();
+    }
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+/// Core CloudNotes application state shared across IPC commands, `cn-blob://`, and native monitors.
+pub struct AppCoreService {
+    data_dir: PathBuf,
+    security: SecurityManager,
+    registry: RwLock<WorkspaceRegistry>,
+    open_dbs: RwLock<HashMap<String, Arc<VaultDb>>>,
+    hlc_clock: HlcClock,
+    unlocked_node_ids: RwLock<HashSet<String>>,
+    external_temp: ExternalTempManager,
+    kdf_override: Option<KdfParams>,
+    sync_states: RwLock<HashMap<String, SyncStateKind>>,
+    cached_recovery_words: RwLock<Option<Zeroizing<String>>>,
+}
+
+impl AppCoreService {
+    /// Open production application state under `<AppDataDir>/CloudNotes`.
+    pub fn open_production(data_dir: PathBuf) -> AppResult<Self> {
+        fs::create_dir_all(&data_dir)?;
+        let security = SecurityManager::open(&data_dir)?;
+        let registry = WorkspaceRegistry::load(&data_dir)?;
+        let external_temp = ExternalTempManager::new(&data_dir);
+        let device_id = load_or_create_device_id(&data_dir)?;
+        Ok(Self {
+            data_dir,
+            security,
+            registry: RwLock::new(registry),
+            open_dbs: RwLock::new(HashMap::new()),
+            hlc_clock: HlcClock::new(device_id),
+            unlocked_node_ids: RwLock::new(HashSet::new()),
+            external_temp,
+            kdf_override: None,
+            sync_states: RwLock::new(HashMap::new()),
+            cached_recovery_words: RwLock::new(None),
+        })
+    }
+
+    /// Construct an isolated instance with injectable keyring/clock/biometric/KDF for tests.
+    pub fn open_with_dependencies(
+        data_dir: PathBuf,
+        keyring: Arc<dyn CredentialStore>,
+        clock: Arc<dyn Clock>,
+        biometric: Arc<dyn BiometricVerifier>,
+        kdf_override: Option<KdfParams>,
+    ) -> AppResult<Self> {
+        fs::create_dir_all(&data_dir)?;
+        let security = SecurityManager::with_dependencies(
+            &data_dir,
+            keyring,
+            clock,
+            biometric,
+            kdf_override.clone(),
+        )?;
+        let registry = WorkspaceRegistry::load(&data_dir)?;
+        let external_temp = ExternalTempManager::new(&data_dir);
+        let device_id = load_or_create_device_id(&data_dir)?;
+        Ok(Self {
+            data_dir,
+            security,
+            registry: RwLock::new(registry),
+            open_dbs: RwLock::new(HashMap::new()),
+            hlc_clock: HlcClock::new(device_id),
+            unlocked_node_ids: RwLock::new(HashSet::new()),
+            external_temp,
+            kdf_override,
+            sync_states: RwLock::new(HashMap::new()),
+            cached_recovery_words: RwLock::new(None),
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn security(&self) -> &SecurityManager {
+        &self.security
+    }
+
+    pub fn hlc_clock(&self) -> &HlcClock {
+        &self.hlc_clock
+    }
+
+    pub fn registry(&self) -> &RwLock<WorkspaceRegistry> {
+        &self.registry
+    }
+
+    pub fn sync_states(&self) -> &RwLock<HashMap<String, SyncStateKind>> {
+        &self.sync_states
+    }
+
+    pub fn open_db_count(&self) -> usize {
+        self.open_dbs.read().len()
+    }
+
+    /// Immediately close & drop all cached SQLCipher connections, clear unlocked node IDs,
+    /// wipe cached recovery words, and shred all external temp files.
+    pub fn close_all_dbs_and_wipe_temps(&self) {
+        self.open_dbs.write().clear();
+        self.unlocked_node_ids.write().clear();
+        *self.cached_recovery_words.write() = None;
+        self.external_temp.wipe_all();
+    }
+
+    /// Wipe external temp files (called on both QuickLocked and DeepLocked transitions).
+    pub fn wipe_external_temps(&self) {
+        self.external_temp.wipe_all();
+    }
+
+    /// React to any lock state transition (closing DBs immediately on `DeepLocked`).
+    pub fn on_lock_state_changed(&self, state: LockState) {
+        match state {
+            LockState::DeepLocked => self.close_all_dbs_and_wipe_temps(),
+            LockState::QuickLocked => self.wipe_external_temps(),
+            LockState::Unlocked => {}
+        }
+    }
+
+    /// Check grace escalation timer and immediately close DBs if escalated to `DeepLocked`.
+    pub fn poll_grace_escalation(&self) -> Option<SecurityLockChangedEvent> {
+        let ev = self.security.check_grace_escalation();
+        if let Some(ref e) = ev {
+            self.on_lock_state_changed(e.lock_state);
+        }
+        ev
+    }
+
+    /// Handle an OS-level lock/sleep/idle/minimize event.
+    pub fn handle_system_lock_event(
+        &self,
+        event: SystemLockEvent,
+    ) -> Option<SecurityLockChangedEvent> {
+        let ev = self.security.handle_system_event(event);
+        if let Some(ref e) = ev {
+            self.on_lock_state_changed(e.lock_state);
+        }
+        ev
+    }
+
+    /// Load all registered workspaces' `vault.meta` files from disk.
+    pub fn load_all_vault_metas(&self) -> Vec<VaultMeta> {
+        let reg = self.registry.read();
+        let mut metas = Vec::new();
+        for entry in reg.list() {
+            let meta_path = PathBuf::from(&entry.local_path).join("vault.meta");
+            if let Ok(meta) = VaultMeta::load(&meta_path) {
+                metas.push(meta);
+            }
+        }
+        metas
+    }
+
+    fn save_vault_metas(&self, metas: &[VaultMeta]) -> AppResult<()> {
+        let reg = self.registry.read();
+        for meta in metas {
+            if let Ok(path) = reg.vault_meta_path(&meta.workspace_id) {
+                meta.save_atomic(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_recovery_envelope(&self, password: &str, words: &[String]) -> AppResult<()> {
+        let kdf = self
+            .kdf_override
+            .clone()
+            .unwrap_or_else(KdfParams::default_with_random_salt);
+        let kek = derive_kek_password(password.as_bytes(), &kdf)?;
+        let joined = Zeroizing::new(words.join(" "));
+        let wrapped_words = wrap_secret_bytes(&kek, joined.as_bytes(), RECOVERY_ENVELOPE_AAD)?;
+        let envelope = RecoveryEnvelopeFile {
+            version: 1,
+            kdf,
+            wrapped_words,
+        };
+        let bytes = serde_json::to_vec_pretty(&envelope)?;
+        write_bytes_atomic(&self.data_dir.join(RECOVERY_ENVELOPE_FILENAME), &bytes)?;
+        *self.cached_recovery_words.write() = Some(joined);
+        Ok(())
+    }
+
+    fn load_recovery_words_with_password(&self, password: &str) -> Option<Vec<String>> {
+        let path = self.data_dir.join(RECOVERY_ENVELOPE_FILENAME);
+        let bytes = fs::read(path).ok()?;
+        let env: RecoveryEnvelopeFile = serde_json::from_slice(&bytes).ok()?;
+        let kek = derive_kek_password(password.as_bytes(), &env.kdf).ok()?;
+        let plain = unwrap_secret_bytes(&kek, &env.wrapped_words, RECOVERY_ENVELOPE_AAD).ok()?;
+        let joined = Zeroizing::new(String::from_utf8(plain.to_vec()).ok()?);
+        let words: Vec<String> = joined
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        if words.len() == cn_crypto::RECOVERY_WORD_COUNT {
+            *self.cached_recovery_words.write() = Some(joined);
+            Some(words)
+        } else {
+            None
+        }
+    }
+
+    fn get_recovery_words_for_new_vault(&self) -> AppResult<Vec<String>> {
+        if let Some(ref cached) = *self.cached_recovery_words.read() {
+            let words: Vec<String> = cached.split_whitespace().map(|s| s.to_string()).collect();
+            if words.len() == cn_crypto::RECOVERY_WORD_COUNT {
+                return Ok(words);
+            }
+        }
+        if let Ok(pw) = self.security.get_cached_master_password() {
+            if let Some(words) = self.load_recovery_words_with_password(&pw) {
+                return Ok(words);
+            }
+        }
+        cn_crypto::generate_recovery_words()
+    }
+
+    /// Enforce `SecurityGuard::require_workspace_unlocked` and return `(Arc<VaultDb>, Arc<VaultKeys>, workspace_dir)`.
+    pub fn get_or_open_db(
+        &self,
+        workspace_id: &str,
+    ) -> AppResult<(Arc<VaultDb>, Arc<VaultKeys>, PathBuf)> {
+        let keys = self.security.require_workspace_unlocked(workspace_id)?;
+        let ws_dir = self.registry.read().workspace_dir(workspace_id)?;
+
+        if let Some(db) = self.open_dbs.read().get(workspace_id).cloned() {
+            return Ok((db, keys, ws_dir));
+        }
+
+        let db_path = ws_dir.join("vault.db");
+        let db = Arc::new(VaultDb::open(&db_path, workspace_id, &keys.db_key)?);
+        self.open_dbs
+            .write()
+            .insert(workspace_id.to_string(), Arc::clone(&db));
+        Ok((db, keys, ws_dir))
+    }
+
+    /// Resolve active workspace display title for window privacy mask.
+    pub fn active_workspace_display_name(&self) -> Option<String> {
+        if self.security.lock_state() != LockState::Unlocked {
+            return None;
+        }
+        let active_id = self
+            .security
+            .get_security_status()
+            .active_workspace_id
+            .or_else(|| self.registry.read().active_workspace_id().map(String::from))?;
+        let (db, _, _) = self.get_or_open_db(&active_id).ok()?;
+        let profile = db.get_workspace_profile().ok()?;
+        Some(profile.name)
+    }
+
+    // ========================================================================
+    // Security Commands
+    // ========================================================================
+
+    pub fn get_security_status(&self) -> SecurityStatus {
+        let _ = self.poll_grace_escalation();
+        let mut status = self.security.get_security_status();
+        if status.active_workspace_id.is_none() {
+            status.active_workspace_id =
+                self.registry.read().active_workspace_id().map(String::from);
+        }
+        status
+    }
+
+    pub fn init_master_security(
+        &self,
+        input: InitMasterSecurityInput,
+    ) -> AppResult<InitMasterSecurityResult> {
+        let pin_format = input.pin_format.unwrap_or(PinFormat::Digits6);
+        let pin_ref = input
+            .pin_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (recovery_words, _status) = self.security.init_master_security(
+            &input.master_password,
+            pin_ref,
+            pin_format,
+            input.enable_biometric,
+            input.enable_keychain,
+        )?;
+
+        self.persist_recovery_envelope(&input.master_password, &recovery_words)?;
+
+        // Create default encrypted workspace immediately with a welcoming starter page.
+        let ws_name = input
+            .initial_workspace_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("个人空间")
+            .to_string();
+
+        let ws = self.create_workspace_internal(
+            CreateWorkspaceInput {
+                name: ws_name,
+                icon: Some("📓".to_string()),
+                accent_color: Some("#2563eb".to_string()),
+                custom_path: None,
+                independent_password: None,
+            },
+            Some(&recovery_words),
+        )?;
+
+        self.security
+            .set_active_workspace_id(Some(ws.id.clone()))?;
+        self.registry
+            .write()
+            .set_active_workspace(Some(ws.id.clone()))?;
+
+        // Seed a helpful welcome page in the first workspace.
+        let (db, _, _) = self.get_or_open_db(&ws.id)?;
+        let welcome_page = db.create_page(
+            &CreatePageInput {
+                workspace_id: ws.id.clone(),
+                parent_id: None,
+                after_page_id: None,
+                node_type: NodeType::Document,
+                title: "欢迎使用 CloudNotes".to_string(),
+                icon: Some("🔐".to_string()),
+                template_id: None,
+                is_template: Some(false),
+            },
+            &self.hlc_clock,
+        )?;
+        let welcome_blocks = vec![
+            BlockMutation::UpsertBlock {
+                id: new_id(),
+                parent_id: None,
+                order_key: key_between(None, None, self.hlc_clock.device_id()),
+                block_type: "callout".to_string(),
+                props_json: serde_json::json!({ "icon": "🛡️", "bgColor": "blue" }).to_string(),
+                content_json: serde_json::json!([{
+                    "type": "text",
+                    "text": "你的工作空间已启用默认全库加密（SQLCipher + AES-256-GCM 分块附件）。输入 / 唤起斜杠菜单，输入 [[ 插入页面双链。"
+                }])
+                .to_string(),
+                plain_text: "你的工作空间已启用默认全库加密（SQLCipher + AES-256-GCM 分块附件）。输入 / 唤起斜杠菜单，输入 [[ 插入页面双链。".to_string(),
+            },
+        ];
+        let _ = db.apply_block_mutations(&welcome_page.id, &welcome_blocks, &self.hlc_clock);
+
+        let status = self.get_security_status();
+        Ok(InitMasterSecurityResult {
+            recovery_words,
+            default_workspace_id: ws.id,
+            status,
+        })
+    }
+
+    pub fn lock_client(&self, deep: bool, reason: &str) -> (SecurityLockChangedEvent, SecurityStatus) {
+        let ev = self.security.lock_client(deep, reason);
+        self.on_lock_state_changed(ev.lock_state);
+        let status = self.get_security_status();
+        (ev, status)
+    }
+
+    pub fn unlock_with_pin(&self, pin: &str) -> AppResult<SecurityStatus> {
+        let metas = self.load_all_vault_metas();
+        let res = self.security.unlock_with_pin(pin, &metas);
+        if let Err(AppError::PinDisabledRequireMaster) = &res {
+            self.close_all_dbs_and_wipe_temps();
+        }
+        let status = res?;
+        if let Ok(pw) = self.security.get_cached_master_password() {
+            let _ = self.load_recovery_words_with_password(&pw);
+        }
+        let _ = self.drain_blind_captures_into_active_workspace();
+        Ok(status)
+    }
+
+    pub fn unlock_with_password(&self, master_password: &str) -> AppResult<SecurityStatus> {
+        let metas = self.load_all_vault_metas();
+        let status = self
+            .security
+            .unlock_with_password(master_password, &metas)?;
+        let _ = self.load_recovery_words_with_password(master_password);
+        let _ = self.drain_blind_captures_into_active_workspace();
+        Ok(status)
+    }
+
+    pub fn unlock_with_biometric(&self, reason: &str) -> AppResult<SecurityStatus> {
+        let metas = self.load_all_vault_metas();
+        let status = self.security.unlock_with_biometric(reason, &metas)?;
+        if let Ok(pw) = self.security.get_cached_master_password() {
+            let _ = self.load_recovery_words_with_password(&pw);
+        }
+        let _ = self.drain_blind_captures_into_active_workspace();
+        Ok(status)
+    }
+
+    pub fn unlock_with_recovery_kit(&self, input: UnlockRecoveryInput) -> AppResult<SecurityStatus> {
+        let metas = self.load_all_vault_metas();
+        let pin_ref = input
+            .new_pin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (updated_metas, status) = self.security.unlock_with_recovery_kit(
+            &input.mnemonic_words,
+            &input.new_master_password,
+            pin_ref,
+            input.new_pin_format,
+            &metas,
+        )?;
+        self.save_vault_metas(&updated_metas)?;
+        self.persist_recovery_envelope(&input.new_master_password, &input.mnemonic_words)?;
+        let _ = self.drain_blind_captures_into_active_workspace();
+        Ok(status)
+    }
+
+    pub fn update_security_policy(
+        &self,
+        input: UpdateSecurityPolicyInput,
+    ) -> AppResult<SecurityStatus> {
+        self.security.update_security_policy(input)
+    }
+
+    pub fn rotate_master_password(
+        &self,
+        input: RotateMasterPasswordInput,
+    ) -> AppResult<RotateMasterPasswordResult> {
+        let metas = self.load_all_vault_metas();
+        let recovery_words = self.load_recovery_words_with_password(&input.current_master_password);
+        let (rotated_metas, result) = self.security.rotate_master_password(
+            &input.current_master_password,
+            &input.new_master_password,
+            &metas,
+        )?;
+        self.save_vault_metas(&rotated_metas)?;
+        if let Some(words) = recovery_words {
+            self.persist_recovery_envelope(&input.new_master_password, &words)?;
+        }
+        Ok(result)
+    }
+
+    // ========================================================================
+    // Workspace Commands
+    // ========================================================================
+
+    pub fn list_workspaces(&self) -> AppResult<Vec<WorkspaceSummary>> {
+        self.security.require_unlocked()?;
+        let entries = self.registry.read().list().to_vec();
+        let sync_map = self.sync_states.read().clone();
+        let mut out = Vec::with_capacity(entries.len());
+
+        for entry in entries {
+            let unlocked = self.security.is_workspace_unlocked(&entry.workspace_id);
+            let ws_dir = PathBuf::from(&entry.local_path);
+            let disk_usage_bytes = compute_workspace_disk_usage(&ws_dir);
+
+            let (name, icon, accent_color, updated_at) = if unlocked {
+                match self.get_or_open_db(&entry.workspace_id) {
+                    Ok((db, _, _)) => {
+                        let profile = db.get_workspace_profile().unwrap_or_default();
+                        (
+                            profile.name,
+                            profile.icon,
+                            profile.accent_color,
+                            entry.created_at,
+                        )
+                    }
+                    Err(_) => (
+                        format!("加密空间 ({})", &entry.workspace_id[..6.min(entry.workspace_id.len())]),
+                        "🔒".to_string(),
+                        "#64748b".to_string(),
+                        entry.created_at,
+                    ),
+                }
+            } else {
+                (
+                    format!("高密空间 ({})", &entry.workspace_id[..6.min(entry.workspace_id.len())]),
+                    "🔒".to_string(),
+                    "#64748b".to_string(),
+                    entry.created_at,
+                )
+            };
+
+            out.push(WorkspaceSummary {
+                id: entry.workspace_id.clone(),
+                name,
+                icon,
+                accent_color,
+                local_path: entry.local_path,
+                key_mode: entry.key_mode,
+                is_locked: !unlocked,
+                is_encrypted: true,
+                sync_provider: entry.sync_provider,
+                sync_state: sync_map
+                    .get(&entry.workspace_id)
+                    .copied()
+                    .unwrap_or(SyncStateKind::Idle),
+                disk_usage_bytes,
+                created_at: entry.created_at,
+                updated_at,
+            });
+        }
+
+        Ok(out)
+    }
+
+    pub fn create_workspace(&self, input: CreateWorkspaceInput) -> AppResult<WorkspaceSummary> {
+        self.security.require_unlocked()?;
+        self.create_workspace_internal(input, None)
+    }
+
+    fn create_workspace_internal(
+        &self,
+        input: CreateWorkspaceInput,
+        explicit_recovery_words: Option<&[String]>,
+    ) -> AppResult<WorkspaceSummary> {
+        self.security.require_unlocked()?;
+        let name = input.name.trim().to_string();
+        if name.is_empty() {
+            return Err(AppError::InvalidInput(
+                "workspace name cannot be empty".to_string(),
+            ));
+        }
+        let icon = input
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("📓")
+            .to_string();
+        let accent_color = input
+            .accent_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("#2563eb")
+            .to_string();
+
+        let workspace_id = new_id();
+        let (key_mode, vault_password) = match input
+            .independent_password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ind_pw) => (
+                KeyMode::IndependentPassword,
+                Zeroizing::new(ind_pw.to_string()),
+            ),
+            None => (
+                KeyMode::SharedMaster,
+                self.security.get_cached_master_password()?,
+            ),
+        };
+
+        let recovery_words = match explicit_recovery_words {
+            Some(w) => w.to_vec(),
+            None => self.get_recovery_words_for_new_vault()?,
+        };
+
+        let (vault_meta, keys) = VaultMeta::create_new(
+            &workspace_id,
+            key_mode,
+            &vault_password,
+            &recovery_words,
+            self.kdf_override.clone(),
+        )?;
+
+        let ws_dir = match input
+            .custom_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(custom) => PathBuf::from(custom),
+            None => self.registry.read().default_workspace_dir(&workspace_id),
+        };
+
+        let now = now_ms();
+        let entry = WorkspaceRegistryEntry {
+            workspace_id: workspace_id.clone(),
+            local_path: ws_dir.to_string_lossy().to_string(),
+            key_mode,
+            sync_provider: cn_core::SyncProviderKind::None,
+            independent_sync: false,
+            created_at: now,
+        };
+        self.registry.write().register(entry)?;
+        vault_meta.save_atomic(ws_dir.join("vault.meta"))?;
+
+        let keys_arc = self.security.register_workspace_keys(&workspace_id, keys)?;
+        let db = Arc::new(VaultDb::open(
+            ws_dir.join("vault.db"),
+            &workspace_id,
+            &keys_arc.db_key,
+        )?);
+        let profile = WorkspaceProfile {
+            name: name.clone(),
+            icon: icon.clone(),
+            accent_color: accent_color.clone(),
+        };
+        db.set_workspace_profile(&profile, &self.hlc_clock)?;
+        self.open_dbs.write().insert(workspace_id.clone(), db);
+
+        Ok(WorkspaceSummary {
+            id: workspace_id,
+            name,
+            icon,
+            accent_color,
+            local_path: ws_dir.to_string_lossy().to_string(),
+            key_mode,
+            is_locked: false,
+            is_encrypted: true,
+            sync_provider: cn_core::SyncProviderKind::None,
+            sync_state: SyncStateKind::Idle,
+            disk_usage_bytes: compute_workspace_disk_usage(&ws_dir),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn update_workspace(&self, input: UpdateWorkspaceInput) -> AppResult<WorkspaceSummary> {
+        let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
+        let mut profile = db.get_workspace_profile().unwrap_or_default();
+        if let Some(name) = input.name {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::InvalidInput(
+                    "workspace name cannot be empty".to_string(),
+                ));
+            }
+            profile.name = trimmed.to_string();
+        }
+        if let Some(icon) = input.icon {
+            if !icon.trim().is_empty() {
+                profile.icon = icon.trim().to_string();
+            }
+        }
+        if let Some(accent) = input.accent_color {
+            if !accent.trim().is_empty() {
+                profile.accent_color = accent.trim().to_string();
+            }
+        }
+        db.set_workspace_profile(&profile, &self.hlc_clock)?;
+        self.workspace_summary(&input.workspace_id)
+    }
+
+    pub fn switch_workspace(&self, workspace_id: &str) -> AppResult<WorkspaceSummary> {
+        self.security.require_unlocked()?;
+        let prev_active = self.security.get_security_status().active_workspace_id;
+
+        // Require target workspace to be unlocked (will return WorkspaceLocked for locked independent vaults).
+        let _ = self.get_or_open_db(workspace_id)?;
+
+        // If switching away from an independent-password workspace, immediately evict its keys & DB handle!
+        if let Some(prev_id) = prev_active {
+            if prev_id != workspace_id {
+                let prev_is_ind = self
+                    .registry
+                    .read()
+                    .get(&prev_id)
+                    .map(|e| e.key_mode == KeyMode::IndependentPassword)
+                    .unwrap_or(false);
+                if prev_is_ind {
+                    self.open_dbs.write().remove(&prev_id);
+                    self.security.evict_workspace_keys(&prev_id);
+                }
+            }
+        }
+
+        self.security
+            .set_active_workspace_id(Some(workspace_id.to_string()))?;
+        self.registry
+            .write()
+            .set_active_workspace(Some(workspace_id.to_string()))?;
+
+        self.workspace_summary(workspace_id)
+    }
+
+    pub fn unlock_independent_workspace(
+        &self,
+        workspace_id: &str,
+        password: &str,
+    ) -> AppResult<WorkspaceSummary> {
+        self.security.require_unlocked()?;
+        let meta_path = self.registry.read().vault_meta_path(workspace_id)?;
+        let meta = VaultMeta::load(&meta_path)?;
+        self.security
+            .unlock_independent_workspace(&meta, password)
+            .map_err(|_| AppError::InvalidCredentials {
+                remaining_attempts: u8::MAX,
+            })?;
+        let _ = self.get_or_open_db(workspace_id)?;
+        self.workspace_summary(workspace_id)
+    }
+
+    pub fn workspace_summary(&self, workspace_id: &str) -> AppResult<WorkspaceSummary> {
+        let list = self.list_workspaces()?;
+        list.into_iter()
+            .find(|w| w.id == workspace_id)
+            .ok_or_else(|| AppError::NotFound(format!("workspace '{workspace_id}' not found")))
+    }
+
+    pub fn move_page_cross_workspace(
+        &self,
+        input: MovePageCrossWorkspaceInput,
+    ) -> AppResult<PageMeta> {
+        let (src_db, src_keys, src_dir) = self.get_or_open_db(&input.source_workspace_id)?;
+        let (dst_db, dst_keys, dst_dir) = self.get_or_open_db(&input.target_workspace_id)?;
+        let src_cipher = CnCryptoBlobCipher::new(src_keys);
+        let dst_cipher = CnCryptoBlobCipher::new(dst_keys);
+
+        let all_src_nodes = src_db.get_page_tree()?;
+        let mut children_map: HashMap<Option<String>, Vec<PageNode>> = HashMap::new();
+        for node in &all_src_nodes {
+            children_map
+                .entry(node.parent_id.clone())
+                .or_default()
+                .push(node.clone());
+        }
+
+        // BFS starting from input.page_id to collect the page and its descendants parent-first.
+        let root_meta = src_db.get_page_meta(&input.page_id)?;
+        if root_meta.is_deleted {
+            return Err(AppError::InvalidInput(
+                "cannot move a deleted page across workspaces".to_string(),
+            ));
+        }
+
+        let mut ordered_src_ids = vec![root_meta.id.clone()];
+        let mut idx = 0;
+        while idx < ordered_src_ids.len() {
+            let pid = ordered_src_ids[idx].clone();
+            idx += 1;
+            if let Some(kids) = children_map.get(&Some(pid)) {
+                for k in kids {
+                    ordered_src_ids.push(k.id.clone());
+                }
+            }
+        }
+
+        let mut page_id_map: HashMap<String, String> = HashMap::new();
+        let mut created_root: Option<PageMeta> = None;
+
+        for src_pid in &ordered_src_ids {
+            let src_meta = src_db.get_page_meta(src_pid)?;
+            let dst_parent_id = if src_pid == &input.page_id {
+                input.target_parent_id.clone()
+            } else {
+                src_meta
+                    .parent_id
+                    .as_ref()
+                    .and_then(|p| page_id_map.get(p).cloned())
+            };
+
+            let created = dst_db.create_page(
+                &CreatePageInput {
+                    workspace_id: input.target_workspace_id.clone(),
+                    parent_id: dst_parent_id,
+                    after_page_id: None,
+                    node_type: src_meta.node_type,
+                    title: src_meta.title.clone(),
+                    icon: src_meta.icon.clone(),
+                    template_id: None,
+                    is_template: Some(src_meta.is_template),
+                },
+                &self.hlc_clock,
+            )?;
+
+            let updated = dst_db.update_page_meta(
+                &UpdatePageMetaInput {
+                    workspace_id: input.target_workspace_id.clone(),
+                    page_id: created.id.clone(),
+                    title: None,
+                    icon: None,
+                    cover_json: src_meta.cover_json.clone().map(Some),
+                    page_props: Some(src_meta.page_props.clone()),
+                    is_favorite: Some(src_meta.is_favorite),
+                    is_template: Some(src_meta.is_template),
+                    is_node_locked: Some(false),
+                    node_lock_meta_json: None,
+                },
+                &self.hlc_clock,
+            )?;
+
+            // Re-encrypt attachments with destination workspace's BLOB_MASTER_KEY!
+            let src_attachments = src_db.list_page_attachments(src_pid)?;
+            let mut uri_replacements: Vec<(String, String)> = Vec::new();
+            for att in src_attachments {
+                if let Ok(plain) = src_db.read_blob(&src_dir, &src_cipher, &att.blob_id) {
+                    let new_att = dst_db.ingest_attachment(
+                        &dst_dir,
+                        &dst_cipher,
+                        &updated.id,
+                        None,
+                        &att.original_name,
+                        Some(&att.mime_type),
+                        &plain,
+                        &self.hlc_clock,
+                    )?;
+                    uri_replacements.push((att.blob_uri.clone(), new_att.blob_uri.clone()));
+                    if let (Some(old_t), Some(new_t)) = (att.thumb_uri, new_att.thumb_uri) {
+                        uri_replacements.push((old_t, new_t));
+                    }
+                    uri_replacements.push((att.id.clone(), new_att.id.clone()));
+                }
+            }
+
+            // Copy blocks & rewrite any cn-blob:// workspace URIs
+            let src_blocks_resp = src_db.get_page_blocks(src_pid)?;
+            let mut block_id_map: HashMap<String, String> = HashMap::new();
+            for b in &src_blocks_resp.blocks {
+                block_id_map.insert(b.id.clone(), new_id());
+            }
+            let mutations: Vec<BlockMutation> = src_blocks_resp
+                .blocks
+                .into_iter()
+                .map(|b| {
+                    let new_bid = block_id_map[&b.id].clone();
+                    let new_parent = b.parent_id.as_ref().and_then(|p| block_id_map.get(p).cloned());
+                    let mut props_json = b.props_json;
+                    let mut content_json = b.content_json;
+                    for (old_s, new_s) in &uri_replacements {
+                        props_json = props_json.replace(old_s, new_s);
+                        content_json = content_json.replace(old_s, new_s);
+                    }
+                    BlockMutation::UpsertBlock {
+                        id: new_bid,
+                        parent_id: new_parent,
+                        order_key: b.order_key,
+                        block_type: b.block_type,
+                        props_json,
+                        content_json,
+                        plain_text: b.plain_text,
+                    }
+                })
+                .collect();
+
+            if !mutations.is_empty() {
+                dst_db.apply_block_mutations(&updated.id, &mutations, &self.hlc_clock)?;
+            }
+
+            page_id_map.insert(src_pid.clone(), updated.id.clone());
+            if src_pid == &input.page_id {
+                created_root = Some(updated);
+            }
+        }
+
+        if !input.copy_only {
+            src_db.trash_page(&input.page_id, &self.hlc_clock)?;
+        }
+
+        created_root.ok_or_else(|| AppError::StorageError("cross-workspace move failed".into()))
+    }
+
+    // ========================================================================
+    // Page & Folder Commands
+    // ========================================================================
+
+    pub fn get_page_tree(&self, workspace_id: &str) -> AppResult<Vec<PageNode>> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.get_page_tree()
+    }
+
+    pub fn list_trash(&self, workspace_id: &str) -> AppResult<Vec<PageNode>> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.list_trash()
+    }
+
+    pub fn create_page(&self, input: CreatePageInput) -> AppResult<PageMeta> {
+        let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
+        db.create_page(&input, &self.hlc_clock)
+    }
+
+    pub fn move_page(&self, input: MovePageInput) -> AppResult<PageMeta> {
+        let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
+        db.move_page(&input, &self.hlc_clock)
+    }
+
+    pub fn update_page_meta(&self, input: UpdatePageMetaInput) -> AppResult<PageMeta> {
+        let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
+        db.update_page_meta(&input, &self.hlc_clock)
+    }
+
+    pub fn trash_page(&self, workspace_id: &str, page_id: &str) -> AppResult<Vec<String>> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.trash_page(page_id, &self.hlc_clock)
+    }
+
+    pub fn restore_page(&self, workspace_id: &str, page_id: &str) -> AppResult<Vec<String>> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.restore_page(page_id, &self.hlc_clock)
+    }
+
+    pub fn purge_trash(
+        &self,
+        workspace_id: &str,
+        page_ids: Option<Vec<String>>,
+    ) -> AppResult<u32> {
+        let (db, _, ws_dir) = self.get_or_open_db(workspace_id)?;
+        let orphaned_blobs = db.purge_trash(page_ids.as_deref(), &self.hlc_clock)?;
+        let shredded = shred_blob_files(&ws_dir, &orphaned_blobs)?;
+        Ok(shredded)
+    }
+
+    pub fn get_folder_items(
+        &self,
+        workspace_id: &str,
+        folder_id: &str,
+    ) -> AppResult<FolderItemsResponse> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.get_folder_items(folder_id)
+    }
+
+    // ========================================================================
+    // Block, Backlink & Snapshot Commands
+    // ========================================================================
+
+    pub fn get_page_blocks(
+        &self,
+        workspace_id: &str,
+        page_id: &str,
+    ) -> AppResult<PageBlocksResponse> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.get_page_blocks(page_id)
+    }
+
+    pub fn apply_block_mutations(
+        &self,
+        input: ApplyBlockMutationsInput,
+    ) -> AppResult<ApplyBlockMutationsResult> {
+        let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
+        db.apply_block_mutations(&input.page_id, &input.mutations, &self.hlc_clock)
+    }
+
+    pub fn get_backlinks(
+        &self,
+        workspace_id: &str,
+        target_page_id: &str,
+        target_block_id: Option<&str>,
+    ) -> AppResult<Vec<BacklinkItem>> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.get_backlinks(target_page_id, target_block_id)
+    }
+
+    pub fn get_block_preview(
+        &self,
+        workspace_id: &str,
+        target_block_id: &str,
+    ) -> AppResult<BlockPreview> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.get_block_preview(target_block_id)
+    }
+
+    pub fn list_page_snapshots(
+        &self,
+        workspace_id: &str,
+        page_id: &str,
+    ) -> AppResult<Vec<PageSnapshotMeta>> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.list_page_snapshots(page_id)
+    }
+
+    pub fn create_page_snapshot(
+        &self,
+        workspace_id: &str,
+        page_id: &str,
+        reason: Option<&str>,
+    ) -> AppResult<PageSnapshotMeta> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.create_page_snapshot(page_id, reason.unwrap_or("manual"))
+    }
+
+    pub fn restore_page_snapshot(
+        &self,
+        workspace_id: &str,
+        snapshot_id: &str,
+    ) -> AppResult<PageBlocksResponse> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.restore_page_snapshot(snapshot_id, &self.hlc_clock)
+    }
+
+    // ========================================================================
+    // Attachments Commands
+    // ========================================================================
+
+    pub fn ingest_attachment_path(
+        &self,
+        input: IngestAttachmentPathInput,
+    ) -> AppResult<AttachmentMeta> {
+        let (db, keys, ws_dir) = self.get_or_open_db(&input.workspace_id)?;
+        let path = PathBuf::from(&input.file_path);
+        if !path.exists() {
+            return Err(AppError::NotFound(format!(
+                "file not found: {}",
+                path.display()
+            )));
+        }
+        let original_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "attachment.bin".to_string());
+        let plaintext = fs::read(&path)?;
+        let cipher = CnCryptoBlobCipher::new(keys);
+        db.ingest_attachment(
+            &ws_dir,
+            &cipher,
+            &input.page_id,
+            input.block_id.as_deref(),
+            &original_name,
+            None,
+            &plaintext,
+            &self.hlc_clock,
+        )
+    }
+
+    pub fn ingest_attachment_bytes(
+        &self,
+        input: IngestAttachmentBytesInput,
+    ) -> AppResult<AttachmentMeta> {
+        let (db, keys, ws_dir) = self.get_or_open_db(&input.workspace_id)?;
+        let cipher = CnCryptoBlobCipher::new(keys);
+        db.ingest_attachment(
+            &ws_dir,
+            &cipher,
+            &input.page_id,
+            input.block_id.as_deref(),
+            &input.original_name,
+            input.mime_type.as_deref(),
+            &input.bytes,
+            &self.hlc_clock,
+        )
+    }
+
+    /// Decrypt an attachment to controlled `temp_external/<session>/` for opening with an external app.
+    pub fn prepare_attachment_external(
+        &self,
+        workspace_id: &str,
+        attachment_id: &str,
+    ) -> AppResult<PathBuf> {
+        let (db, keys, ws_dir) = self.get_or_open_db(workspace_id)?;
+        let att = db.get_attachment(attachment_id)?;
+        let cipher = CnCryptoBlobCipher::new(keys);
+        let plaintext = db.read_blob(&ws_dir, &cipher, &att.blob_id)?;
+        self.external_temp
+            .write_temp_file(&att.id, &att.original_name, &plaintext)
+    }
+
+    // ========================================================================
+    // Search, Tags & Quick Capture Commands
+    // ========================================================================
+
+    pub fn search_workspace(&self, query: SearchQuery) -> AppResult<Vec<SearchHit>> {
+        self.security.require_unlocked()?;
+        let unlocked_nodes = self.unlocked_node_ids.read().clone();
+
+        let target_ws_ids: Vec<String> = match &query.workspace_ids {
+            Some(ids) if !ids.is_empty() => ids
+                .iter()
+                .filter(|id| self.security.is_workspace_unlocked(id))
+                .cloned()
+                .collect(),
+            _ => {
+                // Default: search active workspace if unlocked, else all unlocked workspaces
+                if let Some(active_id) = self.get_security_status().active_workspace_id {
+                    if self.security.is_workspace_unlocked(&active_id) {
+                        vec![active_id]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    self.registry
+                        .read()
+                        .list()
+                        .iter()
+                        .filter(|e| self.security.is_workspace_unlocked(&e.workspace_id))
+                        .map(|e| e.workspace_id.clone())
+                        .collect()
+                }
+            }
+        };
+
+        let mut all_hits = Vec::new();
+        for wid in target_ws_ids {
+            if let Ok((db, _, _)) = self.get_or_open_db(&wid) {
+                if let Ok(mut hits) = db.search(&query, &unlocked_nodes) {
+                    all_hits.append(&mut hits);
+                }
+            }
+        }
+        all_hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        let limit = query.limit.unwrap_or(30).clamp(1, 200) as usize;
+        all_hits.truncate(limit);
+        Ok(all_hits)
+    }
+
+    pub fn list_tags(&self, workspace_id: &str) -> AppResult<Vec<TagItem>> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.list_tags()
+    }
+
+    pub fn upsert_tag(
+        &self,
+        workspace_id: &str,
+        id: Option<&str>,
+        name: &str,
+        color: &str,
+    ) -> AppResult<TagItem> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.upsert_tag(id, name, color, &self.hlc_clock)
+    }
+
+    pub fn set_page_tags(
+        &self,
+        workspace_id: &str,
+        page_id: &str,
+        tag_ids: &[String],
+    ) -> AppResult<Vec<TagItem>> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.set_page_tags(page_id, tag_ids, &self.hlc_clock)
+    }
+
+    pub fn quick_capture_append(&self, input: QuickCaptureInput) -> AppResult<QuickCaptureResult> {
+        let text = input.text.trim();
+        if text.is_empty() {
+            return Err(AppError::InvalidInput(
+                "quick capture text cannot be empty".to_string(),
+            ));
+        }
+
+        if self.security.lock_state() != LockState::Unlocked {
+            let tag = match input.target {
+                QuickCaptureTarget::Inbox => "inbox".to_string(),
+                QuickCaptureTarget::DailyNote => "daily_note".to_string(),
+            };
+            let _ = self.security.enqueue_blind_capture(text, vec![tag])?;
+            return Ok(QuickCaptureResult {
+                queued_blind: true,
+                page_id: None,
+                block_id: None,
+            });
+        }
+
+        let target_ws_id = input
+            .workspace_id
+            .or_else(|| self.get_security_status().active_workspace_id)
+            .ok_or_else(|| AppError::NotFound("no active workspace".to_string()))?;
+
+        let (page_id, block_id) =
+            self.append_capture_to_workspace(&target_ws_id, input.target, text)?;
+        Ok(QuickCaptureResult {
+            queued_blind: false,
+            page_id: Some(page_id),
+            block_id: Some(block_id),
+        })
+    }
+
+    fn append_capture_to_workspace(
+        &self,
+        workspace_id: &str,
+        target: QuickCaptureTarget,
+        text: &str,
+    ) -> AppResult<(String, String)> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        let (page_title, page_icon) = match target {
+            QuickCaptureTarget::Inbox => ("收集箱".to_string(), "📥".to_string()),
+            QuickCaptureTarget::DailyNote => (
+                format!("日记 {}", Local::now().format("%Y-%m-%d")),
+                "📅".to_string(),
+            ),
+        };
+
+        let tree = db.get_page_tree()?;
+        let page_id = match tree
+            .iter()
+            .find(|p| p.parent_id.is_none() && p.title == page_title)
+        {
+            Some(existing) => existing.id.clone(),
+            None => {
+                let created = db.create_page(
+                    &CreatePageInput {
+                        workspace_id: workspace_id.to_string(),
+                        parent_id: None,
+                        after_page_id: None,
+                        node_type: NodeType::Document,
+                        title: page_title,
+                        icon: Some(page_icon),
+                        template_id: None,
+                        is_template: Some(false),
+                    },
+                    &self.hlc_clock,
+                )?;
+                created.id
+            }
+        };
+
+        let existing_blocks = db.get_page_blocks(&page_id)?;
+        let last_order = existing_blocks
+            .blocks
+            .iter()
+            .filter(|b| b.parent_id.is_none())
+            .map(|b| b.order_key.as_str())
+            .max();
+        let order_key = key_between(last_order, None, self.hlc_clock.device_id());
+        let block_id = new_id();
+        let stamp = Local::now().format("%H:%M").to_string();
+        let formatted = format!("[{stamp}] {text}");
+
+        db.apply_block_mutations(
+            &page_id,
+            &[BlockMutation::UpsertBlock {
+                id: block_id.clone(),
+                parent_id: None,
+                order_key,
+                block_type: "paragraph".to_string(),
+                props_json: "{}".to_string(),
+                content_json: serde_json::json!([{ "type": "text", "text": formatted }]).to_string(),
+                plain_text: formatted,
+            }],
+            &self.hlc_clock,
+        )?;
+
+        Ok((page_id, block_id))
+    }
+
+    fn drain_blind_captures_into_active_workspace(&self) -> AppResult<usize> {
+        let entries = self.security.drain_blind_captures()?;
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let Some(active_ws) = self.get_security_status().active_workspace_id else {
+            return Ok(0);
+        };
+        if !self.security.is_workspace_unlocked(&active_ws) {
+            return Ok(0);
+        }
+        let mut count = 0;
+        for entry in entries {
+            let target = if entry.tags.iter().any(|t| t == "daily_note") {
+                QuickCaptureTarget::DailyNote
+            } else {
+                QuickCaptureTarget::Inbox
+            };
+            let _ = self.append_capture_to_workspace(&active_ws, target, &entry.content);
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+fn load_or_create_device_id(data_dir: &Path) -> AppResult<String> {
+    let path = data_dir.join("device.id");
+    if path.exists() {
+        let existing = fs::read_to_string(&path)?.trim().to_string();
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+    }
+    let id = new_id();
+    write_bytes_atomic(&path, id.as_bytes())?;
+    Ok(id)
+}
