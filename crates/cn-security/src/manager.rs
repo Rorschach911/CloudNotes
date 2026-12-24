@@ -467,6 +467,8 @@ impl SecurityManager {
                     PinFailureAction::RevokePinAndPurgeKeyring => {
                         guard.meta.pin_disabled_require_master = true;
                         guard.meta.lockout_until = None;
+                        guard.meta.pin_record = None;
+                        guard.meta.policy.pin_enabled = false;
                         guard.meta.wrapped_master_pin = None;
                         guard.meta.wrapped_master_biometric = None;
                         // IMMEDIATELY purge OS keyring DeviceSecret & drop all in-memory VaultKeys!
