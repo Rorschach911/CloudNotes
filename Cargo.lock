@@ -689,6 +689,7 @@ name = "cloudnotes-tauri"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "chrono",
  "cn-core",
  "cn-crypto",
  "cn-port",
@@ -696,7 +697,9 @@ dependencies = [
  "cn-security",
  "cn-storage",
  "cn-sync",
+ "mime_guess",
  "parking_lot",
+ "percent-encoding",
  "serde",
  "serde_json",
  "specta",
@@ -708,8 +711,11 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tauri-plugin-opener",
  "tauri-specta",
+ "tempfile",
  "tokio",
  "tracing",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -756,7 +762,9 @@ dependencies = [
  "cn-crypto",
  "cn-storage",
  "csv",
+ "image",
  "mime_guess",
+ "percent-encoding",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -764,7 +772,6 @@ dependencies = [
  "tracing",
  "walkdir",
  "zip",
- "zstd 0.13.6",
 ]
 
 [[package]]
@@ -837,10 +844,12 @@ dependencies = [
  "cn-storage",
  "hex",
  "hmac",
+ "image",
  "parking_lot",
  "percent-encoding",
  "quick-xml 0.37.5",
  "reqwest 0.12.28",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
