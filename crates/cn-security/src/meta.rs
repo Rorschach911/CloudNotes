@@ -133,6 +133,51 @@ pub fn load_security_meta(
     Ok(Some(payload))
 }
 
+/// Load `security.meta` ONLY when the OS keyring HMAC key is completely absent (e.g. migrating
+/// a vault directory to a new machine or after OS credential store reset).
+///
+/// Security invariant: NEVER trusts `failed_pin_attempts`, `pin_record`, or wrapped PIN/biometric
+/// keys from an unverified file — forces `pin_disabled_require_master = true` and wipes all
+/// quick-unlock wrappers so full Argon2id Master Password or 24-word Recovery Kit is mandatory.
+pub fn load_security_meta_degraded_without_keyring_key(
+    data_dir: &Path,
+    keyring: &dyn CredentialStore,
+) -> AppResult<Option<SecurityMetaPayload>> {
+    if keyring.get_secret(ACCOUNT_META_HMAC_KEY)?.is_some() {
+        return Err(AppError::CryptoIntegrityFailed(
+            "security.meta HMAC verification failed (file tampered)".to_string(),
+        ));
+    }
+    let path = security_meta_path(data_dir);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read(&path)?;
+    let envelope: SignedSecurityMeta = serde_json::from_slice(&raw).map_err(|e| {
+        AppError::CryptoIntegrityFailed(format!("corrupted security.meta envelope: {e}"))
+    })?;
+    if envelope.format_version != SECURITY_META_FORMAT_VERSION {
+        return Err(AppError::CryptoIntegrityFailed(format!(
+            "unsupported security.meta version: {}",
+            envelope.format_version
+        )));
+    }
+    let mut payload: SecurityMetaPayload =
+        serde_json::from_str(&envelope.payload_json).map_err(|e| {
+            AppError::CryptoIntegrityFailed(format!("invalid security.meta payload JSON: {e}"))
+        })?;
+
+    // Fail-safe lockdown: disable PIN & biometric quick-unlock until verified by Master Password
+    // or 24-word Recovery Kit (which will re-seal `security.meta` with a fresh OS keyring key).
+    payload.pin_disabled_require_master = true;
+    payload.policy.pin_enabled = false;
+    payload.pin_record = None;
+    payload.wrapped_master_pin = None;
+    payload.wrapped_master_biometric = None;
+    payload.lockout_until = None;
+    Ok(Some(payload))
+}
+
 /// Sign `payload` with the keyring-backed HMAC key and atomically persist `security.meta`.
 pub fn save_security_meta(
     data_dir: &Path,

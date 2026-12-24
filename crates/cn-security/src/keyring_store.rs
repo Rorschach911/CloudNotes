@@ -2,11 +2,13 @@
 //! native OS keyring (`OsKeyringStore`) and in-memory test implementation (`MemoryKeyringStore`).
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use cn_core::{AppError, AppResult};
 use parking_lot::RwLock;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub const DEFAULT_KEYRING_SERVICE: &str = "com.cloudnotes.vault";
@@ -36,6 +38,18 @@ impl OsKeyringStore {
         Self {
             service_name: service_name.into(),
         }
+    }
+
+    /// Derive a stable OS keyring service namespace scoped to `data_dir` so separate data
+    /// directories (e.g. production vs isolated tests) never overwrite each other's credentials.
+    pub fn for_data_dir(data_dir: &Path) -> Self {
+        let canonical = data_dir
+            .canonicalize()
+            .unwrap_or_else(|_| data_dir.to_path_buf());
+        let norm = canonical.to_string_lossy().to_ascii_lowercase();
+        let digest = Sha256::digest(norm.as_bytes());
+        let suffix = hex::encode(&digest[..6]);
+        Self::new(format!("{DEFAULT_KEYRING_SERVICE}.{suffix}"))
     }
 
     pub fn service_name(&self) -> &str {

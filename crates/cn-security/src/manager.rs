@@ -17,9 +17,10 @@ use crate::blind_capture::{BlindCaptureEntry, BlindCaptureQueue};
 use crate::clock::{Clock, SystemClock};
 use crate::keyring_store::{CredentialStore, OsKeyringStore};
 use crate::meta::{
-    ensure_device_secret, get_device_secret, load_security_meta, purge_device_secret,
-    save_security_meta, unwrap_master_for_biometric, unwrap_master_for_pin,
-    wrap_master_for_biometric, wrap_master_for_pin, SecurityMetaPayload,
+    ensure_device_secret, get_device_secret, load_security_meta,
+    load_security_meta_degraded_without_keyring_key, purge_device_secret, save_security_meta,
+    unwrap_master_for_biometric, unwrap_master_for_pin, wrap_master_for_biometric,
+    wrap_master_for_pin, SecurityMetaPayload,
 };
 use crate::pin::{
     evaluate_pin_failure, hash_pin, hash_secret_argon2, remaining_cooldown_secs,
@@ -72,16 +73,53 @@ pub struct SecurityManager {
 }
 
 impl SecurityManager {
-    /// Open or initialize a `SecurityManager` at `data_dir` using the native OS keyring,
-    /// system clock, native biometric verifier, and production Argon2id parameters (`64 MiB / 3 / 2`).
+    /// Open or initialize a `SecurityManager` at `data_dir` using the native OS keyring
+    /// (scoped per `data_dir`), system clock, native biometric verifier, and production Argon2id
+    /// parameters (`64 MiB / 3 / 2`).
+    ///
+    /// If `security.meta` exists on disk but the OS keyring HMAC key is missing (e.g. migrating
+    /// a vault directory to another machine or upgrading from an environment without persistent
+    /// OS keyring), safely degrades into `DeepLocked` with PIN disabled so the user must verify
+    /// with their Master Password or 24-word Recovery Kit to unlock and re-seal `security.meta`.
     pub fn open(data_dir: impl AsRef<Path>) -> AppResult<Self> {
-        Self::with_dependencies(
-            data_dir,
-            Arc::new(OsKeyringStore::default()),
-            Arc::new(SystemClock),
-            Arc::new(NativeBiometricVerifier),
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let keyring: Arc<dyn CredentialStore> = Arc::new(OsKeyringStore::for_data_dir(&data_dir));
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let biometric: Arc<dyn BiometricVerifier> = Arc::new(NativeBiometricVerifier);
+        match Self::with_dependencies(
+            &data_dir,
+            Arc::clone(&keyring),
+            Arc::clone(&clock),
+            Arc::clone(&biometric),
             None,
-        )
+        ) {
+            Ok(mgr) => Ok(mgr),
+            Err(AppError::CryptoIntegrityFailed(msg)) if msg.contains("HMAC key missing") => {
+                tracing::warn!(
+                    "security.meta HMAC key missing from OS keyring; entering fail-safe DeepLocked master-password recovery mode"
+                );
+                let meta =
+                    load_security_meta_degraded_without_keyring_key(&data_dir, keyring.as_ref())?
+                        .unwrap_or_else(|| SecurityMetaPayload::uninitialized(clock.now_ms()));
+                let blind_queue = BlindCaptureQueue::new(&data_dir);
+                Ok(Self {
+                    data_dir,
+                    keyring,
+                    clock,
+                    biometric,
+                    kdf_override: None,
+                    blind_queue,
+                    state: RwLock::new(RuntimeState {
+                        meta,
+                        lock_state: LockState::DeepLocked,
+                        quick_locked_at: None,
+                        vault_keys: HashMap::new(),
+                        cached_master_password: None,
+                    }),
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Construct a `SecurityManager` with custom injectable dependencies (ideal for tests and custom storage).
