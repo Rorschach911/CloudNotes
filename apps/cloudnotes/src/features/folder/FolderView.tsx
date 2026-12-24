@@ -157,7 +157,7 @@ export function FolderView({ workspaceId, folderId, pane }: FolderViewProps) {
       if (successCount > 0) {
         pushToast({
           title: `已加密导入 ${successCount} 个文件`,
-          description: "所有文件均已按 XChaCha20-Poly1305 加密入库。",
+          description: "所有文件均已按 AES-256-GCM 分块流式加密入库。",
           variant: "success",
         });
         await loadFolder();

@@ -362,7 +362,7 @@ export function SecureMediaPreviewModal({
               暂不支持内置预览此格式文件
             </div>
             <p className="max-w-md text-xs text-[var(--cn-text-secondary)]">
-              该文件以 XChaCha20-Poly1305 加密保存在本地保险库中。如需编辑或查看，请点击下方“用外部程序打开”。
+              该文件以 AES-256-GCM 分块流式加密保存在本地保险库中。如需编辑或查看，请点击下方“用外部程序打开”。
             </p>
           </div>
         )}
