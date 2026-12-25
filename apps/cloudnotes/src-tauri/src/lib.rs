@@ -109,10 +109,15 @@ fn resolve_data_dir(app: &tauri::App) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
+    let folder = if cfg!(debug_assertions) {
+        "CloudNotes-Dev"
+    } else {
+        "CloudNotes"
+    };
     app.path()
         .app_data_dir()
-        .map(|base| base.join("CloudNotes"))
-        .unwrap_or_else(|_| PathBuf::from("CloudNotesData"))
+        .map(|base| base.join(folder))
+        .unwrap_or_else(|_| PathBuf::from(folder))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
