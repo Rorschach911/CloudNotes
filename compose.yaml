@@ -1,6 +1,6 @@
 services:
   cloudnotes:
-    image: ${CLOUDNOTES_IMAGE:-ghcr.io/rorschach911/cloudnotes:dev}
+    image: ${CLOUDNOTES_IMAGE:-ghcr.io/rorschach911/cloudnotes-web:dev}
     restart: unless-stopped
     ports:
       - "${CLOUDNOTES_LISTEN:-127.0.0.1:8080}:8080"

@@ -12,6 +12,7 @@ import {
   Unlock,
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { formatAppError, quickCaptureAppend } from "@/lib/ipc";
 import { WebLogoutButton } from "./WebSession";
 import { useSecurityStore } from "@/stores/securityStore";
@@ -270,10 +271,8 @@ export function LockScreen() {
       >
         {/* Top lock badge */}
         <div className="mb-5 flex flex-col items-center text-center">
-          <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--cn-accent-soft)] text-[var(--cn-accent)]">
-            <Lock size={26} />
-          </div>
-          <h1 className="m-0 text-lg font-semibold text-[var(--cn-text-primary)]">
+          <CloudNotesLogo size={72} />
+          <h1 className="mt-2 mb-0 text-lg font-semibold text-[var(--cn-text-primary)]">
             CloudNotes 已锁定
           </h1>
           <div className="mt-1.5 flex items-center gap-2">
@@ -281,6 +280,7 @@ export function LockScreen() {
               variant={status?.lock_state === "deep_locked" ? "warning" : "accent"}
               size="sm"
             >
+              <Lock size={11} aria-hidden />
               {!isTauri ? "请解锁服务器保险库" : status?.lock_state === "deep_locked" ? "深度锁定（密钥已清空）" : "快速锁定"}
             </Badge>
             {isTauri && status?.pin_enabled && !status.pin_disabled_require_master && (status.failed_pin_attempts ?? 0) > 0 && (

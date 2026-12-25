@@ -13,9 +13,9 @@ import {
   KeyRound,
   Lock,
   Printer,
-  ShieldCheck,
 } from "lucide-react";
 import React, { useMemo, useState } from "react";
+import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { evaluatePasswordStrength } from "@/lib/format";
 import { formatAppError } from "@/lib/ipc";
 import { useSecurityStore } from "@/stores/securityStore";
@@ -273,11 +273,9 @@ export function OnboardingWizard() {
       <div className="cn-screen-only flex min-h-full items-center justify-center p-4 sm:p-8">
         <div className="w-full max-w-2xl rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-6 shadow-lg sm:p-8">
           {/* Header */}
-          <div className="mb-6 flex items-start justify-between gap-4">
-            <div className="flex items-center gap-3">
-              <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--cn-accent-soft)] text-[var(--cn-accent)]">
-                <ShieldCheck size={24} />
-              </div>
+          <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <CloudNotesLogo size={52} />
               <div>
                 <h1 className="m-0 text-lg font-semibold text-[var(--cn-text-primary)]">
                   初始化 CloudNotes 加密保险库

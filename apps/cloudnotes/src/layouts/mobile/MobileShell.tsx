@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import React, { useEffect, useMemo } from "react";
+import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { PaneView } from "@/features/workspace/PaneView";
 import { RightInspector } from "@/layouts/desktop/RightInspector";
 import { Sidebar } from "@/layouts/desktop/Sidebar";
@@ -111,9 +112,10 @@ export function MobileShell() {
             <Menu size={19} />
           </IconButton>
 
+          <CloudNotesLogo size={32} alt="CloudNotes" />
           <div className="min-w-0 flex-1">
             <div className="truncate text-[10px] text-[var(--cn-text-muted)]">
-              {activeWorkspace?.icon || "📚"} {activeWorkspace?.name || "CloudNotes"}
+              {activeWorkspace?.name || "CloudNotes"}
             </div>
             <div className="truncate text-sm font-semibold text-[var(--cn-text-primary)]">
               {activeTab ? `${activeTab.icon || "📄"} ${activeTab.title}` : "选择或新建文档"}

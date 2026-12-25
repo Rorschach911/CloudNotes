@@ -34,6 +34,7 @@ import {
   Zap,
 } from "lucide-react";
 import React, { useEffect, useState } from "react";
+import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { formatBytes, formatDateTime, WORKSPACE_ACCENT_PRESETS } from "@/lib/format";
 import {
   configureSync,
@@ -448,7 +449,12 @@ export function SettingsModal() {
       open={open}
       onClose={() => setOpen(false)}
       size="xl"
-      title="CloudNotes 设置与安全中心"
+      title={
+        <span className="flex items-center gap-2">
+          <CloudNotesLogo size={28} />
+          CloudNotes 设置与安全中心
+        </span>
+      }
     >
       <div className="space-y-4">
         <Tabs

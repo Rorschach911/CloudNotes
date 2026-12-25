@@ -1,6 +1,8 @@
 <div align="center">
 
-# ☁️ CloudNotes
+<img src="./apps/cloudnotes/src/assets/logo.png" alt="CloudNotes" width="96" />
+
+# CloudNotes
 
 **Local-First, Encrypted-by-Default Cross-Platform Personal Cloud Notes**
 
@@ -245,7 +247,7 @@ pnpm tauri:build
 
 使用单个镜像在可信服务器上运行 Web 版。浏览器先登录，再用主密码解锁。Web 版有独立的数据卷，服务器在解锁期间能读取明文。跨设备使用请配置 HTTPS。
 
-首次安装请阅读 [Docker 部署与备份指南](./docs/Docker.md)。推送 main 后，GitHub Actions 构建 amd64 和 arm64 镜像并发布到 GHCR 的 `dev` 标签。
+首次安装请阅读 [Docker 部署与备份指南](./docs/Docker.md)。推送 main 后，GitHub Actions 构建 amd64 和 arm64 镜像。仅在确认 GHCR 的 `cloudnotes-web` 包已存在且为私有时才发布 `dev` 标签。
 
 ### 🐳 桌面客户端同步存储（群晖 NAS / 云服务器）
 

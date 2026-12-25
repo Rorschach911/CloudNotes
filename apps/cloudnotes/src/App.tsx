@@ -1,6 +1,7 @@
 import { ToastProvider, useToast } from "@cloudnotes/ui";
 import { Loader2 } from "lucide-react";
 import React, { useEffect } from "react";
+import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { WebSession, useWebLock } from "@/features/lock/WebSession";
 import { LockScreen } from "@/features/lock/LockScreen";
 import { OnboardingWizard } from "@/features/lock/OnboardingWizard";
@@ -189,18 +190,17 @@ function CloudNotesAppInner() {
   if (!initializedOnce || !status) {
     return (
       <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-[var(--cn-bg-app)]">
+        <CloudNotesLogo size={72} />
         {bootstrapError ? (
           <>
             <p role="alert" className="text-sm text-[var(--cn-danger)]">{bootstrapError}</p>
             <button type="button" onClick={() => void refreshStatus()}>重试</button>
           </>
         ) : (
-          <>
-            <Loader2 size={26} className="animate-spin text-[var(--cn-accent)]" />
-            <div className="text-sm text-[var(--cn-text-secondary)]">
-              {isTauriRuntime() ? "正在连接 CloudNotes 本地零知识加密引擎..." : "正在连接 CloudNotes 服务器…"}
-            </div>
-          </>
+          <div role="status" className="flex items-center gap-2 text-sm text-[var(--cn-text-secondary)]">
+            <Loader2 size={16} className="animate-spin text-[var(--cn-accent)]" />
+            {isTauriRuntime() ? "正在连接 CloudNotes 本地零知识加密引擎..." : "正在连接 CloudNotes 服务器…"}
+          </div>
         )}
       </div>
     );

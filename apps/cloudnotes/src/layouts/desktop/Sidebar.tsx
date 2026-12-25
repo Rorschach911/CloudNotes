@@ -21,6 +21,7 @@ import {
   Trash2,
 } from "lucide-react";
 import React, { useMemo, useState } from "react";
+import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { createDatabase, formatAppError, isTauriRuntime } from "@/lib/ipc";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
@@ -522,6 +523,13 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
     <aside
       className={`flex h-full flex-col overflow-hidden border-r border-[var(--cn-border)] bg-[var(--cn-bg-sidebar)] select-none ${className}`}
     >
+      <div className="flex h-12 shrink-0 items-center gap-2 px-3.5 pt-1">
+        <CloudNotesLogo size={34} />
+        <span className="text-base font-semibold tracking-tight text-[var(--cn-text-primary)]">
+          CloudNotes
+        </span>
+      </div>
+
       {/* Workspace Switcher Dropdown */}
       <div className="shrink-0 p-2">
         <Popover

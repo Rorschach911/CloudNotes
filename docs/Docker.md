@@ -4,6 +4,21 @@ Web 版供个人在可信主机上使用。一个 Rust 进程同时提供浏览�
 
 解锁期间，服务器能读取笔记、附件和主密码。请信任服务器管理员和部署的镜像，并在跨设备使用时启用 HTTPS。Web 端的信任边界与桌面端的端到端加密同步不同。
 
+## 首次配置私有发布（仓库所有者）
+
+本项目的工作流只向**已存在、可读取且为 Private 的 cloudnotes-web 包**推送。无法确认私有性时只做构建与测试，跳过推送。请检查 Actions 中 registry 作业的提示；工作流成功并不表示包一定已发布。
+
+1. 在本机使用 `docker login ghcr.io -u Rorschach911` 登录。首次建包需要具有 `write:packages` 的 classic PAT。不要把令牌写入仓库或聊天。
+2. 先从本机创建一个不含源码、配置和程序的空包，避免公开仓库自动创建应用包。以下命令只需在包不存在时执行一次。
+
+```sh
+printf 'FROM scratch\nLABEL purpose=visibility-check\n' | docker build -t ghcr.io/rorschach911/cloudnotes-web:visibility-check -
+docker push ghcr.io/rorschach911/cloudnotes-web:visibility-check
+```
+
+3. 打开 [GitHub Packages](https://github.com/Rorschach911?tab=packages)，确认 `cloudnotes-web` 显示 **Private**。如显示 Public，请停止。在 Package settings → Manage Actions access 给 `Rorschach911/CloudNotes` 授予 Write 权限。不要把包改为 Public。
+4. 在 Actions → CloudNotes Web 选择 main，点击 Run workflow。只有 publish 作业成功才会生成多架构 `dev`。后续 main 推送将自动发布。
+
 ## 拉取并启动
 
 在安装了 Docker Compose 和 OpenSSL 的主机上，从本仓库取出 `compose.yaml` 和 `scripts/init-web.sh`，保留对应路径。也可以直接在仓库根目录运行。首次安装使用一个新目录，升级时保留原目录名和 Compose 项目名。
@@ -37,7 +52,7 @@ CLOUDNOTES_IMAGE=cloudnotes:local docker compose up -d --pull never
 | --- | --- |
 | `CLOUDNOTES_PASSWORD` | 访问口令，至少 16 个字符。可修改后重建容器 |
 | `CLOUDNOTES_KEY` | 32 字节随机安装密钥，使用 64 个十六进制字符表示。加密凭据存储，必须长期保留 |
-| `CLOUDNOTES_IMAGE` | 默认 `ghcr.io/rorschach911/cloudnotes:dev`。生产环境建议指定测试过的版本或摘要 |
+| `CLOUDNOTES_IMAGE` | 默认 `ghcr.io/rorschach911/cloudnotes-web:dev`。生产环境建议指定测试过的版本或摘要 |
 | `CLOUDNOTES_LISTEN` | Compose 的主机地址和端口，默认 `127.0.0.1:8080` |
 | `CLOUDNOTES_SECURE_COOKIE` | HTTPS 入口设为 `true`，本机 HTTP 调试默认 `false` |
 

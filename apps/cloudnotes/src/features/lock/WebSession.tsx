@@ -1,6 +1,7 @@
 import { Button, Input } from "@cloudnotes/ui";
-import { ArrowRight, Cloud, KeyRound, Loader2, LogOut } from "lucide-react";
+import { ArrowRight, KeyRound, LogOut } from "lucide-react";
 import React, { useEffect, useState } from "react";
+import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { flushAllEditors } from "@/lib/editorRegistry";
 import { formatAppError, getSecurityStatus } from "@/lib/ipc";
 import { hasWebSession, logoutWeb, SESSION_ENDED, VAULT_LOCKED, watchWebSession, webPost } from "@/lib/web";
@@ -47,7 +48,11 @@ export function WebSession({ children }: { children: React.ReactNode }) {
 
   if (authenticated) return children;
   if (authenticated === null) {
-    return <div className="grid h-full place-items-center"><Loader2 className="animate-spin" /></div>;
+    return (
+      <div className="grid h-full place-items-center" role="status">
+        <CloudNotesLogo size={72} alt="正在连接 CloudNotes" />
+      </div>
+    );
   }
 
   const login = async (event: React.FormEvent) => {
@@ -75,10 +80,8 @@ export function WebSession({ children }: { children: React.ReactNode }) {
         className="w-full max-w-sm space-y-5 rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-7 shadow-lg"
         onSubmit={login}
       >
-        <div className="flex items-center gap-3">
-          <div className="grid h-11 w-11 place-items-center rounded-xl bg-[var(--cn-accent-soft)] text-[var(--cn-accent)]">
-            <Cloud size={24} />
-          </div>
+        <div className="flex items-center gap-2.5">
+          <CloudNotesLogo size={56} />
           <div>
             <h1 className="m-0 text-xl font-semibold">CloudNotes</h1>
             <p className="m-0 text-xs text-[var(--cn-text-secondary)]">登录个人笔记服务器</p>
