@@ -42,3 +42,23 @@ pub struct UpdateMcpConfigInput {
     pub allowed_workspace_ids: Vec<String>,
     pub regenerate_token: Option<bool>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct BackgroundRunConfig {
+    /// Clicking the main window close button hides to system tray instead of exiting.
+    pub close_to_tray: bool,
+    /// Periodically run encrypted WebDAV/S3 incremental sync while running in background.
+    pub background_auto_sync: bool,
+    /// Register CloudNotes to launch automatically when the user logs into the OS.
+    pub launch_at_startup: bool,
+}
+
+impl Default for BackgroundRunConfig {
+    fn default() -> Self {
+        Self {
+            close_to_tray: true,
+            background_auto_sync: true,
+            launch_at_startup: false,
+        }
+    }
+}

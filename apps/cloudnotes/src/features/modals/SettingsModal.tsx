@@ -1,4 +1,5 @@
 import type {
+  BackgroundRunConfig,
   ExportResult,
   ImportResult,
   PinFormat,
@@ -39,10 +40,12 @@ import {
   exportMarkdown,
   exportVaultBackup,
   formatAppError,
+  getBackgroundConfig,
   importMarkdownFolder,
   importNotionZip,
   isTauriRuntime,
   testSyncConnection,
+  updateBackgroundConfig,
 } from "@/lib/ipc";
 import { useSecurityStore } from "@/stores/securityStore";
 import { useTabsStore } from "@/stores/tabsStore";
@@ -117,6 +120,39 @@ export function SettingsModal() {
   const [editingWsId, setEditingWsId] = useState<string | null>(null);
   const [editingWsName, setEditingWsName] = useState("");
   const [editingWsColor, setEditingWsColor] = useState(WORKSPACE_ACCENT_PRESETS[0]);
+  const [bgConfig, setBgConfig] = useState<BackgroundRunConfig>({
+    close_to_tray: true,
+    background_auto_sync: true,
+    launch_at_startup: false,
+  });
+  const [savingBg, setSavingBg] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      void getBackgroundConfig()
+        .then((cfg) => setBgConfig(cfg))
+        .catch(() => {});
+    }
+  }, [open]);
+
+  const handleUpdateBgConfig = async (patch: Partial<BackgroundRunConfig>) => {
+    const next: BackgroundRunConfig = { ...bgConfig, ...patch };
+    setBgConfig(next);
+    setSavingBg(true);
+    try {
+      const saved = await updateBackgroundConfig(next);
+      setBgConfig(saved);
+      pushToast({ title: "后台运行设置已生效", variant: "success" });
+    } catch (err) {
+      pushToast({
+        title: "更新后台运行设置失败",
+        description: formatAppError(err),
+        variant: "error",
+      });
+    } finally {
+      setSavingBg(false);
+    }
+  };
 
   useEffect(() => {
     if (open && securityStatus) {
@@ -1025,6 +1061,64 @@ export function SettingsModal() {
                 </div>
               </div>
               <ThemeSwitcher value={theme} onChange={setTheme} />
+            </div>
+
+            <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-sm font-semibold text-[var(--cn-text-primary)]">
+                    系统后台持续运行与托盘驻留
+                  </div>
+                  <div className="text-xs text-[var(--cn-text-secondary)]">
+                    关闭主窗口后自动转入系统托盘后台运行，持续提供本地 MCP 服务、全局快捷键与自动云同步（右键托盘图标可彻底退出）
+                  </div>
+                </div>
+                <Badge variant={bgConfig.close_to_tray ? "success" : "default"} size="sm">
+                  {bgConfig.close_to_tray ? "后台驻留已开启" : "关闭即退出"}
+                </Badge>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <label className="flex cursor-pointer items-center justify-between rounded-lg border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] px-3 py-2 text-xs">
+                  <span className="font-medium text-[var(--cn-text-primary)]">
+                    关闭窗口最小化到托盘
+                  </span>
+                  <input
+                    type="checkbox"
+                    disabled={savingBg}
+                    checked={bgConfig.close_to_tray}
+                    onChange={(e) => void handleUpdateBgConfig({ close_to_tray: e.target.checked })}
+                    className="h-4 w-4 accent-[var(--cn-accent)]"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between rounded-lg border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] px-3 py-2 text-xs">
+                  <span className="font-medium text-[var(--cn-text-primary)]">
+                    后台静默自动云同步
+                  </span>
+                  <input
+                    type="checkbox"
+                    disabled={savingBg}
+                    checked={bgConfig.background_auto_sync}
+                    onChange={(e) =>
+                      void handleUpdateBgConfig({ background_auto_sync: e.target.checked })
+                    }
+                    className="h-4 w-4 accent-[var(--cn-accent)]"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between rounded-lg border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] px-3 py-2 text-xs">
+                  <span className="font-medium text-[var(--cn-text-primary)]">
+                    开机自动启动 (Windows)
+                  </span>
+                  <input
+                    type="checkbox"
+                    disabled={savingBg}
+                    checked={bgConfig.launch_at_startup}
+                    onChange={(e) =>
+                      void handleUpdateBgConfig({ launch_at_startup: e.target.checked })
+                    }
+                    className="h-4 w-4 accent-[var(--cn-accent)]"
+                  />
+                </label>
+              </div>
             </div>
 
             <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">

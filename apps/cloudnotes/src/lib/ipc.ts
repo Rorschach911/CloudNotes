@@ -3,6 +3,7 @@ import type {
   ApplyBlockMutationsInput,
   ApplyBlockMutationsResult,
   AttachmentMeta,
+  BackgroundRunConfig,
   BacklinkItem,
   BlockPreview,
   CreateDatabaseFieldInput,
@@ -294,6 +295,14 @@ export function quickCaptureAppend(input: QuickCaptureInput): Promise<QuickCaptu
 
 export function updateSecurityPolicy(input: UpdateSecurityPolicyInput): Promise<SecurityStatus> {
   return safeInvoke<SecurityStatus>("update_security_policy", { input });
+}
+
+export function getBackgroundConfig(): Promise<BackgroundRunConfig> {
+  return safeInvoke<BackgroundRunConfig>("get_background_config", {});
+}
+
+export function updateBackgroundConfig(input: BackgroundRunConfig): Promise<BackgroundRunConfig> {
+  return safeInvoke<BackgroundRunConfig>("update_background_config", { input });
 }
 
 export function rotateMasterPassword(

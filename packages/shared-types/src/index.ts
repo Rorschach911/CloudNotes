@@ -652,3 +652,9 @@ export interface UpdateMcpConfigInput {
   read_only: boolean;
   allowed_workspace_ids: string[];
 }
+
+export interface BackgroundRunConfig {
+  close_to_tray: boolean;
+  background_auto_sync: boolean;
+  launch_at_startup: boolean;
+}

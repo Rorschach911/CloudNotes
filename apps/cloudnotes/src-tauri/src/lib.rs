@@ -33,6 +33,8 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         quick_capture_append,
         // [Unlocked] Security Policy & Workspaces
         update_security_policy,
+        get_background_config,
+        update_background_config,
         rotate_master_password,
         list_workspaces,
         create_workspace,
@@ -160,6 +162,7 @@ pub fn run() {
 
             desktop_native::sync_window_privacy(app.handle(), &core);
             desktop_native::start_security_monitors(app.handle().clone(), Arc::clone(&core));
+            desktop_native::start_background_auto_sync(app.handle().clone(), Arc::clone(&core));
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
@@ -169,8 +172,21 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::Resized(_) = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if window.label() == "main" && !desktop_native::is_exit_allowed() {
+                    let core = window.app_handle().state::<Arc<AppCoreService>>();
+                    if core.get_background_config().close_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        if let Some(ev) = core.handle_system_lock_event(SystemLockEvent::Minimize) {
+                            desktop_native::apply_lock_side_effects(window.app_handle(), &core, &ev);
+                        }
+                    }
+                }
+            }
+            WindowEvent::Resized(_) => {
                 if window.label() == "main" && window.is_minimized().unwrap_or(false) {
                     let core = window.app_handle().state::<Arc<AppCoreService>>();
                     if let Some(ev) = core.handle_system_lock_event(SystemLockEvent::Minimize) {
@@ -178,6 +194,7 @@ pub fn run() {
                     }
                 }
             }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("error while building CloudNotes Tauri application");
@@ -846,6 +863,23 @@ mod tests {
         .await;
         assert_eq!(code, 200);
         assert_eq!(resp["error"]["code"].as_i64(), Some(-32001));
+
+        // 4. Background run config defaults to close_to_tray & persists cleanly
+        let bg_default = core.get_background_config();
+        assert!(bg_default.close_to_tray);
+        assert!(bg_default.background_auto_sync);
+        let updated_bg = core
+            .update_background_config(
+                cn_core::BackgroundRunConfig {
+                    close_to_tray: false,
+                    background_auto_sync: true,
+                    launch_at_startup: false,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!updated_bg.close_to_tray);
+        assert!(!core.get_background_config().close_to_tray);
 
         handle.stop();
     }

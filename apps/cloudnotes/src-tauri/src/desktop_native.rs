@@ -6,11 +6,26 @@
 //! - Clipboard clearing on lock (`clear_clipboard_on_lock`)
 //! - System tray (Show/Hide, Quick Capture, Lock Now, Quit) & global shortcuts (`Ctrl+Shift+L`, `Ctrl+Shift+N`)
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static LAST_UNLOCK_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
+
+pub fn is_exit_allowed() -> bool {
+    ALLOW_APP_EXIT.load(Ordering::SeqCst)
+}
+
+pub fn request_clean_exit(app: &AppHandle, core: &AppCoreService) {
+    ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
+    if let Some(mcp) = app.try_state::<Arc<cn_mcp::McpServerHandle>>() {
+        mcp.stop();
+    }
+    core.close_all_dbs_and_wipe_temps();
+    app.exit(0);
+}
 
 fn now_epoch_secs() -> u64 {
     SystemTime::now()
@@ -25,7 +40,11 @@ pub fn mark_user_active_unlock() {
     LAST_UNLOCK_EPOCH_SECS.store(now_epoch_secs(), Ordering::SeqCst);
 }
 
-use cn_core::{LockState, SecurityLockChangedEvent, EVENT_SECURITY_LOCK_CHANGED};
+use cn_core::{
+    LockState, PageTreeChangedEvent, SecurityLockChangedEvent, SyncProgressEvent,
+    SyncProviderKind, SyncStateKind, EVENT_PAGE_TREE_CHANGED, EVENT_SECURITY_LOCK_CHANGED,
+    EVENT_SYNC_PROGRESS,
+};
 use cn_security::{get_system_idle_secs, SystemLockEvent};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -131,23 +150,106 @@ pub fn start_security_monitors(app: AppHandle, core: Arc<AppCoreService>) {
     }
 }
 
-/// Setup desktop System Tray (Show/Hide, Quick Capture, Lock Now, Quit).
+/// Periodically run encrypted WebDAV/S3 incremental sync in the background for unlocked workspaces.
+pub fn start_background_auto_sync(app: AppHandle, core: Arc<AppCoreService>) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_attempt: HashMap<String, u64> = HashMap::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+
+            let bg = core.get_background_config();
+            if !bg.background_auto_sync {
+                continue;
+            }
+            if core.get_security_status().lock_state != LockState::Unlocked {
+                continue;
+            }
+
+            let workspaces = match core.list_workspaces() {
+                Ok(list) => list,
+                Err(_) => continue,
+            };
+            let now = now_epoch_secs();
+
+            for ws in workspaces {
+                if ws.is_locked || ws.sync_provider == SyncProviderKind::None {
+                    continue;
+                }
+                let (db, keys, ws_dir) = match core.get_or_open_db(&ws.id) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let cfg = match cn_sync::load_sync_config(&db, &keys) {
+                    Ok(Some(c)) if c.provider != SyncProviderKind::None && c.auto_sync_interval_secs > 0 => c,
+                    _ => continue,
+                };
+                let prev = last_attempt.get(&ws.id).copied().unwrap_or(0);
+                if now.saturating_sub(prev) < (cfg.auto_sync_interval_secs as u64).max(15) {
+                    continue;
+                }
+                last_attempt.insert(ws.id.clone(), now);
+
+                let engine = match cn_sync::SyncEngine::from_config(
+                    &cfg,
+                    &ws_dir,
+                    core.hlc_clock().device_id(),
+                    keys,
+                ) {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
+
+                if let Ok(report) = engine.push_and_pull(&db, core.hlc_clock()).await {
+                    let final_state = if report.conflicts.is_empty() {
+                        SyncStateKind::Idle
+                    } else {
+                        SyncStateKind::ConflictDetected
+                    };
+                    core.sync_states().write().insert(ws.id.clone(), final_state);
+                    let _ = app.emit(
+                        EVENT_SYNC_PROGRESS,
+                        SyncProgressEvent {
+                            workspace_id: ws.id.clone(),
+                            state: final_state,
+                            pushed_ops: report.pushed_ops,
+                            pulled_ops: report.pulled_ops,
+                            uploaded_blobs: report.uploaded_blobs,
+                            conflicts_count: report.conflicts.len() as u32,
+                            message: "后台自动同步完成".to_string(),
+                        },
+                    );
+                    if report.pulled_ops > 0 {
+                        let _ = app.emit(
+                            EVENT_PAGE_TREE_CHANGED,
+                            PageTreeChangedEvent {
+                                workspace_id: ws.id.clone(),
+                                affected_page_ids: Vec::new(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Setup desktop System Tray (Show/Hide, Quick Capture, Sync Now, Lock Now, Quit).
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn setup_system_tray(app: &AppHandle, core: Arc<AppCoreService>) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let show_item = MenuItem::with_id(app, "tray_show", "显示 / 隐藏 CloudNotes", true, None::<&str>)?;
+    let show_item = MenuItem::with_id(app, "tray_show", "显示 / 隐藏主窗口", true, None::<&str>)?;
     let capture_item = MenuItem::with_id(app, "tray_capture", "闪念速记 (Ctrl+Shift+N)", true, None::<&str>)?;
     let lock_item = MenuItem::with_id(app, "tray_lock", "立即锁定 (Ctrl+Shift+L)", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "tray_quit", "退出 CloudNotes", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "彻底退出 CloudNotes", true, None::<&str>)?;
 
     let menu = Menu::with_items(app, &[&show_item, &capture_item, &lock_item, &sep, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("cloudnotes-tray")
         .menu(&menu)
-        .tooltip("CloudNotes - 默认全库加密云笔记");
+        .tooltip("CloudNotes - 后台加密运行中（单击显示窗口）");
 
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
@@ -166,8 +268,7 @@ pub fn setup_system_tray(app: &AppHandle, core: Arc<AppCoreService>) -> tauri::R
                 apply_lock_side_effects(app, &core_menu, &ev);
             }
             "tray_quit" => {
-                core_menu.close_all_dbs_and_wipe_temps();
-                app.exit(0);
+                request_clean_exit(app, &core_menu);
             }
             _ => {}
         })

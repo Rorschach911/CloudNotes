@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use cn_core::{
-    AppResult, InitMasterSecurityInput, InitMasterSecurityResult, LockState,
+    AppResult, BackgroundRunConfig, InitMasterSecurityInput, InitMasterSecurityResult, LockState,
     RotateMasterPasswordInput, RotateMasterPasswordResult, SecurityLockChangedEvent,
     SecurityStatus, UnlockRecoveryInput, UpdateSecurityPolicyInput, EVENT_SECURITY_LOCK_CHANGED,
 };
@@ -146,6 +146,19 @@ pub fn update_security_policy(
     let status = core.update_security_policy(input)?;
     sync_window_privacy(&app, &core);
     Ok(status)
+}
+
+#[tauri::command]
+pub fn get_background_config(core: State<'_, Arc<AppCoreService>>) -> AppResult<BackgroundRunConfig> {
+    Ok(core.get_background_config())
+}
+
+#[tauri::command]
+pub fn update_background_config(
+    core: State<'_, Arc<AppCoreService>>,
+    input: BackgroundRunConfig,
+) -> AppResult<BackgroundRunConfig> {
+    core.update_background_config(input, true)
 }
 
 #[tauri::command]

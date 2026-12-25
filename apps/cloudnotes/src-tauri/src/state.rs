@@ -11,7 +11,8 @@ use std::sync::Arc;
 use chrono::Local;
 use cn_core::{
     new_id, now_ms, AppError, AppResult, ApplyBlockMutationsInput, ApplyBlockMutationsResult,
-    AttachmentMeta, BacklinkItem, BlockMutation, BlockPreview, CreateDatabaseFieldInput,
+    AttachmentMeta, BackgroundRunConfig, BacklinkItem, BlockMutation, BlockPreview,
+    CreateDatabaseFieldInput,
     CreateDatabaseInput, CreateDatabaseRowInput, CreateDatabaseViewInput, CreatePageInput,
     CreateWorkspaceInput, DatabaseFieldDef, DatabaseFullData, DatabaseMeta, DatabaseRowItem,
     DatabaseViewDef, FolderItemsResponse, HlcClock, IngestAttachmentBytesInput,
@@ -140,6 +141,7 @@ pub struct AppCoreService {
     kdf_override: Option<KdfParams>,
     sync_states: RwLock<HashMap<String, SyncStateKind>>,
     cached_recovery_words: RwLock<Option<Zeroizing<String>>>,
+    background_config: RwLock<BackgroundRunConfig>,
 }
 
 impl AppCoreService {
@@ -150,6 +152,7 @@ impl AppCoreService {
         let registry = WorkspaceRegistry::load(&data_dir)?;
         let external_temp = ExternalTempManager::new(&data_dir);
         let device_id = load_or_create_device_id(&data_dir)?;
+        let bg_cfg = load_background_config_file(&data_dir);
         Ok(Self {
             data_dir,
             security,
@@ -161,6 +164,7 @@ impl AppCoreService {
             kdf_override: None,
             sync_states: RwLock::new(HashMap::new()),
             cached_recovery_words: RwLock::new(None),
+            background_config: RwLock::new(bg_cfg),
         })
     }
 
@@ -183,6 +187,7 @@ impl AppCoreService {
         let registry = WorkspaceRegistry::load(&data_dir)?;
         let external_temp = ExternalTempManager::new(&data_dir);
         let device_id = load_or_create_device_id(&data_dir)?;
+        let bg_cfg = load_background_config_file(&data_dir);
         Ok(Self {
             data_dir,
             security,
@@ -194,6 +199,7 @@ impl AppCoreService {
             kdf_override,
             sync_states: RwLock::new(HashMap::new()),
             cached_recovery_words: RwLock::new(None),
+            background_config: RwLock::new(bg_cfg),
         })
     }
 
@@ -1529,6 +1535,29 @@ impl AppCoreService {
         write_bytes_atomic(&path, &bytes)?;
         Ok(())
     }
+
+    // -----------------------------------------------------------------------
+    // Background Run & OS Startup Preferences
+    // -----------------------------------------------------------------------
+
+    pub fn get_background_config(&self) -> BackgroundRunConfig {
+        self.background_config.read().clone()
+    }
+
+    pub fn update_background_config(
+        &self,
+        next: BackgroundRunConfig,
+        apply_os_startup: bool,
+    ) -> AppResult<BackgroundRunConfig> {
+        let path = self.data_dir.join("background_config.json");
+        let bytes = serde_json::to_vec_pretty(&next)?;
+        write_bytes_atomic(&path, &bytes)?;
+        *self.background_config.write() = next.clone();
+        if apply_os_startup {
+            apply_os_launch_at_startup(next.launch_at_startup)?;
+        }
+        Ok(next)
+    }
 }
 
 impl McpBackend for AppCoreService {
@@ -1589,6 +1618,50 @@ impl McpBackend for AppCoreService {
     fn update_database_row(&self, input: UpdateDatabaseRowInput) -> AppResult<DatabaseRowItem> {
         AppCoreService::update_database_row(self, input)
     }
+}
+
+fn load_background_config_file(data_dir: &Path) -> BackgroundRunConfig {
+    let path = data_dir.join("background_config.json");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(cfg) = serde_json::from_str::<BackgroundRunConfig>(&raw) {
+            return cfg;
+        }
+    }
+    BackgroundRunConfig::default()
+}
+
+fn apply_os_launch_at_startup(enable: bool) -> AppResult<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        const VALUE_NAME: &str = "CloudNotes";
+
+        if enable {
+            let exe = std::env::current_exe()?;
+            let quoted = format!("\"{}\"", exe.display());
+            let status = Command::new("reg")
+                .args(["add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &quoted, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()?;
+            if !status.success() {
+                return Err(AppError::IoError("注册 Windows 开机自启动失败".to_string()));
+            }
+        } else {
+            let _ = Command::new("reg")
+                .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enable;
+    }
+    Ok(())
 }
 
 fn load_or_create_device_id(data_dir: &Path) -> AppResult<String> {
