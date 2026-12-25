@@ -1,34 +1,31 @@
-name: CloudNotes Web
+name: Remove public CloudNotes test packages
 on:
   push:
     branches: [main]
-  workflow_dispatch:
-
-concurrency:
-  group: cloudnotes-web-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
-  contents: read
   packages: write
-
 jobs:
-  verify:
+  cleanup:
+    if: github.repository == 'Rorschach911/CloudNotes' && github.actor == 'Rorschach911'
     runs-on: ubuntu-24.04
     steps:
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Check visibility using an empty image before publishing application data
+      - name: Remove only the two authorized public packages from the initial runs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          owner=${GITHUB_REPOSITORY_OWNER,,}
-          image="ghcr.io/$owner/cloudnotes-web:visibility-check"
-          printf 'FROM scratch\nLABEL purpose=visibility-check\n' | docker build -t "$image" -
-          docker push "$image"
-          visibility=$(gh api "/users/$GITHUB_REPOSITORY_OWNER/packages/container/cloudnotes-web" --jq .visibility)
-          echo "Visibility: $visibility"
-          test "$visibility" = private
+          set -euo pipefail
+          for package in cloudnotes cloudnotes-web; do
+            path="/users/Rorschach911/packages/container/$package"
+            info=$(gh api "$path")
+            echo "$info" | jq '{name, visibility, version_count, created_at, repository: .repository.full_name}'
+            jq -e --arg name "$package" '.name==$name and .visibility=="public" and .repository.full_name=="Rorschach911/CloudNotes" and .created_at>="2026-12-25T15:35:54Z" and .created_at<"2026-12-25T15:51:00Z" and .version_count<=5' <<< "$info" >/dev/null
+            versions=$(gh api "$path/versions")
+            jq '[.[]|{id, tags: .metadata.container.tags}]' <<< "$versions"
+            jq -e --arg name "$package" 'length>0 and all(.[];
+              .created_at>="2026-12-25T15:35:54Z" and .created_at<"2026-12-25T15:51:00Z" and
+              (.metadata.container.tags | length>0 and all(.[];
+                if $name=="cloudnotes-web" then .=="visibility-check"
+                else .=="build-51808101693-amd64" or .=="build-51808101693-arm64" or .=="dev" or .=="sha-ec76e2b09e63" end)))' <<< "$versions" >/dev/null
+            gh api --method DELETE "$path"
+            echo "Removed $package"
+          done
