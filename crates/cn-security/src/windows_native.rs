@@ -380,7 +380,10 @@ mod imp {
         0
     }
 
-    pub fn set_window_exclude_from_capture(_hwnd_raw: isize, _enable: bool) -> AppResult<()> {
+    pub fn set_window_exclude_from_capture(hwnd_raw: isize, _enable: bool) -> AppResult<()> {
+        if hwnd_raw == 0 {
+            return Err(AppError::InvalidInput("window handle (HWND) is null".to_string()));
+        }
         Ok(())
     }
 

@@ -31,3 +31,8 @@ temp_external/
 .vscode/*
 !.vscode/extensions.json
 .idea/
+
+# Self-hosted web installation
+/.cloudnotes-web/
+/secrets/
+/data/

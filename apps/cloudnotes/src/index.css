@@ -104,3 +104,29 @@ body,
     page-break-inside: avoid;
   }
 }
+
+@media print {
+  body:has([data-cn-print]) > :not(#root),
+  #root:has([data-cn-print]) > :not([data-cn-print]):not(:has([data-cn-print])),
+  #root *:has([data-cn-print]) > :not([data-cn-print]):not(:has([data-cn-print])),
+  [data-cn-print] button,
+  [data-cn-print] .cn-drag-handle {
+    display: none !important;
+  }
+
+  #root *:has([data-cn-print]),
+  [data-cn-print] {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  [data-cn-print] * {
+    color: #111827 !important;
+    background-color: transparent !important;
+    overflow: visible !important;
+    max-height: none !important;
+  }
+}

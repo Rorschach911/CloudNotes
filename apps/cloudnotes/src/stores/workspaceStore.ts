@@ -17,6 +17,7 @@ import {
   createWorkspace as ipcCreateWorkspace,
   getPageTree,
   getSyncStatus,
+  isTauriRuntime,
   listTags,
   listTrash,
   listWorkspaces,
@@ -279,6 +280,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
   },
 
   loadSyncStatus: async (workspaceId) => {
+    if (!isTauriRuntime()) return null;
     const targetWsId = workspaceId ?? get().activeWorkspaceId;
     if (!targetWsId) return null;
     try {

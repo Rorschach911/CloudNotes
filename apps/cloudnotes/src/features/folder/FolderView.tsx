@@ -24,7 +24,7 @@ import {
 import {
   formatAppError,
   getFolderItems,
-  ingestAttachmentBytes,
+  uploadAttachment,
   resolveBlobUrl,
 } from "@/lib/ipc";
 import { SecureMediaPreviewModal } from "@/features/media/SecureMediaPreviewModal";
@@ -142,16 +142,7 @@ export function FolderView({ workspaceId, folderId, pane }: FolderViewProps) {
     let successCount = 0;
     try {
       for (const file of list) {
-        const buf = await file.arrayBuffer();
-        const bytes = Array.from(new Uint8Array(buf));
-        await ingestAttachmentBytes({
-          workspace_id: workspaceId,
-          page_id: folderId,
-          block_id: null,
-          original_name: file.name,
-          mime_type: file.type || null,
-          bytes,
-        });
+        await uploadAttachment(file, workspaceId, folderId);
         successCount++;
       }
       if (successCount > 0) {

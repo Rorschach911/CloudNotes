@@ -14,6 +14,7 @@ import type {
   TocHeadingItem,
 } from "@cloudnotes/shared-types";
 import { Badge, Button, EmojiPicker, IconButton, Popover, useToast } from "@cloudnotes/ui";
+import { printWebPage } from "@/lib/web";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   Camera,
@@ -40,6 +41,7 @@ import {
   WORKSPACE_ACCENT_PRESETS,
 } from "@/lib/format";
 import {
+  emitPageBlocksSynced,
   registerEditor,
   subscribePageBlocksSynced,
 } from "@/lib/editorRegistry";
@@ -48,16 +50,17 @@ import {
   createDatabase,
   createPageSnapshot,
   exportPageDocument,
+  isTauriRuntime,
   formatAppError,
   getBlockPreview,
   getPageBlocks,
-  ingestAttachmentBytes,
+  uploadAttachment,
   resolveBlobUrl,
   searchWorkspace,
 } from "@/lib/ipc";
 import { DatabaseView } from "@/features/database/DatabaseView";
 import { RowPropertiesHeader } from "@/features/database/RowPropertiesHeader";
-import { SecureMediaPreviewModal } from "@/features/media/SecureMediaPreviewModal";
+import { PdfCanvasReader, SecureMediaPreviewModal } from "@/features/media/SecureMediaPreviewModal";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -67,6 +70,10 @@ export interface DocumentViewProps {
   pageId: string;
   pane: "left" | "right";
   isMobile?: boolean;
+}
+
+function renderWebPdf(src: string) {
+  return src.startsWith("/api/blob/") ? <PdfCanvasReader blobUrl={src} /> : null;
 }
 
 const DEFAULT_PAGE_PROPS: PageProps = {
@@ -133,6 +140,7 @@ export function DocumentView({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [savingSnapshot, setSavingSnapshot] = useState(false);
+  const printRef = useRef<HTMLDivElement>(null);
   const [exportingFormat, setExportingFormat] = useState<PageExportFormat | null>(null);
 
   // New tag creation inside popover
@@ -217,6 +225,12 @@ export function DocumentView({
           mutations,
         });
         lastLocalHlcRef.current = res.latest_hlc;
+        if (!isTauriRuntime()) {
+          emitPageBlocksSynced({
+            workspace_id: workspaceId, page_id: pageId, hlc: res.latest_hlc,
+            updated_block_ids: res.updated_block_ids, source: "web",
+          });
+        }
       } catch (err) {
         pushToast({
           title: "保存块变更失败",
@@ -392,12 +406,16 @@ export function DocumentView({
 
     try {
       await editorRef.current?.flushNow();
-      const targetPath = await saveDialog({
+      if (!isTauriRuntime() && format === "pdf") {
+        printWebPage(printRef.current);
+        return;
+      }
+      const targetPath = isTauriRuntime() ? await saveDialog({
         title: `导出为 ${filterName}`,
         defaultPath: `${safeTitle}.${ext}`,
         filters: [{ name: filterName, extensions: [ext] }],
-      });
-      if (!targetPath) return;
+      }) : "";
+      if (targetPath === null) return;
 
       setExportingFormat(format);
       const res = await exportPageDocument({
@@ -425,19 +443,10 @@ export function DocumentView({
   const handleUploadFile = useCallback(
     async (file: File): Promise<EditorUploadResult | null> => {
       try {
-        const buffer = await file.arrayBuffer();
-        const bytes = Array.from(new Uint8Array(buffer));
-        const meta = await ingestAttachmentBytes({
-          workspace_id: workspaceId,
-          page_id: pageId,
-          block_id: null,
-          original_name: file.name,
-          mime_type: file.type || null,
-          bytes,
-        });
+        const meta = await uploadAttachment(file, workspaceId, pageId);
         return {
           attachmentId: meta.id,
-          blobUri: resolveBlobUrl(meta.blob_uri),
+          blobUri: meta.blob_uri,
           originalName: meta.original_name,
           mimeType: meta.mime_type,
           sizeBytes: meta.size_bytes,
@@ -807,7 +816,7 @@ export function DocumentView({
                   <Download size={14} className="text-[#dc2626]" />
                   <div>
                     <div className="font-medium">PDF (.pdf)</div>
-                    <div className="text-[10.5px] text-[var(--cn-text-muted)]">高清排版打印格式</div>
+                    <div className="text-[10.5px] text-[var(--cn-text-muted)]">{isTauriRuntime() ? "高清排版打印格式" : "使用浏览器打印或另存为 PDF"}</div>
                   </div>
                 </button>
               </div>
@@ -835,7 +844,7 @@ export function DocumentView({
       </div>
 
       {/* Scrollable Document Canvas */}
-      <div className="flex-1 overflow-y-auto">
+      <div ref={printRef} className="flex-1 overflow-y-auto">
         {/* Optional Cover Banner */}
         {coverCss && (
           <div
@@ -1076,12 +1085,18 @@ export function DocumentView({
             onNavigatePage={handleNavigatePage}
             onCreateLinkedPage={handleCreateLinkedPage}
             onUploadFile={handleUploadFile}
+            resolveMediaUrl={resolveBlobUrl}
+            renderPdf={isTauriRuntime() ? undefined : renderWebPdf}
             onFetchBlockPreview={handleFetchBlockPreview}
             onSearchBlocks={handleSearchBlocks}
             onOpenLightbox={(src, caption) => setLightbox({ src, caption })}
             onCopyBlockLink={(_pid, blockId) => {
-              void navigator.clipboard.writeText(`((${blockId}))`).catch(() => {});
-              pushToast({ title: "已复制块引用链接", variant: "success" });
+              const text = `((${blockId}))`;
+              const copyFailed = () => pushToast({ title: "请手动复制块引用", description: text, variant: "warning" });
+              if (!navigator.clipboard) return copyFailed();
+              void navigator.clipboard.writeText(text).then(() => {
+                pushToast({ title: "已复制块引用链接", variant: "success" });
+              }, copyFailed);
             }}
             onTocChange={handleTocChange}
             renderDatabase={renderEmbeddedDatabase}

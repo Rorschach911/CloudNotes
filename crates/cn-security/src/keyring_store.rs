@@ -2,12 +2,16 @@
 //! native OS keyring (`OsKeyringStore`) and in-memory test implementation (`MemoryKeyringStore`).
 
 use std::collections::HashMap;
+#[cfg(feature = "os-keyring")]
 use std::path::Path;
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
-use cn_core::{AppError, AppResult};
+#[cfg(feature = "os-keyring")]
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+#[cfg(feature = "os-keyring")]
+use cn_core::AppError;
+use cn_core::AppResult;
 use parking_lot::RwLock;
+#[cfg(feature = "os-keyring")]
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -22,17 +26,20 @@ pub trait CredentialStore: Send + Sync {
 }
 
 /// Native OS Keyring implementation (Windows Credential Manager / macOS Keychain / Linux Secret Service).
+#[cfg(feature = "os-keyring")]
 #[derive(Debug, Clone)]
 pub struct OsKeyringStore {
     service_name: String,
 }
 
+#[cfg(feature = "os-keyring")]
 impl Default for OsKeyringStore {
     fn default() -> Self {
         Self::new(DEFAULT_KEYRING_SERVICE)
     }
 }
 
+#[cfg(feature = "os-keyring")]
 impl OsKeyringStore {
     pub fn new(service_name: impl Into<String>) -> Self {
         Self {
@@ -57,6 +64,7 @@ impl OsKeyringStore {
     }
 }
 
+#[cfg(feature = "os-keyring")]
 impl CredentialStore for OsKeyringStore {
     fn set_secret(&self, account: &str, secret: &[u8]) -> AppResult<()> {
         let entry = keyring::Entry::new(&self.service_name, account)

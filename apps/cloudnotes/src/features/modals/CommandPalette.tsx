@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { formatRelativeTime, splitHighlightedSegments } from "@/lib/format";
-import { createDatabase, formatAppError, searchWorkspace } from "@/lib/ipc";
+import { createDatabase, formatAppError, isTauriRuntime, searchWorkspace } from "@/lib/ipc";
 import { useSecurityStore } from "@/stores/securityStore";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
@@ -273,7 +273,7 @@ export function CommandPalette() {
       });
     }
 
-    return base;
+    return isTauriRuntime() ? base : base.filter(({ id }) => id !== "open-mcp-settings" && id !== "sync");
   }, [
     theme,
     setTheme,

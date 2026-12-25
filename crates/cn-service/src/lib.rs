@@ -1,7 +1,6 @@
-//! Central backend application state (`AppCoreService`) and controlled `ExternalTempManager`.
-//!
-//! Decoupled from `tauri::AppHandle` so all security guards, multi-workspace SQLCipher vaults,
-//! `.cnblob` streaming encryption, and business logic can be verified directly in Rust tests.
+//! CloudNotes application service shared by the Tauri and Web hosts.
+
+mod web_credentials;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -129,7 +128,7 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
-/// Core CloudNotes application state shared across IPC commands, `cn-blob://`, and native monitors.
+/// Application state for one user and all their workspaces.
 pub struct AppCoreService {
     data_dir: PathBuf,
     security: SecurityManager,
@@ -145,27 +144,25 @@ pub struct AppCoreService {
 }
 
 impl AppCoreService {
-    /// Open production application state under `<AppDataDir>/CloudNotes`.
+    /// Open native application state using the OS keyring.
+    #[cfg(feature = "desktop")]
     pub fn open_production(data_dir: PathBuf) -> AppResult<Self> {
         fs::create_dir_all(&data_dir)?;
         let security = SecurityManager::open(&data_dir)?;
-        let registry = WorkspaceRegistry::load(&data_dir)?;
-        let external_temp = ExternalTempManager::new(&data_dir);
-        let device_id = load_or_create_device_id(&data_dir)?;
-        let bg_cfg = load_background_config_file(&data_dir);
-        Ok(Self {
+        Self::from_security(data_dir, security, None)
+    }
+
+    /// Open a Web instance with an external wrapping key that survives container replacement.
+    /// Require authenticated metadata on restart, even if the key file was lost.
+    pub fn open_web(data_dir: PathBuf, key: [u8; 32]) -> AppResult<Self> {
+        let store = web_credentials::WebCredentialStore::new(&data_dir, key)?;
+        Self::open_with_dependencies(
             data_dir,
-            security,
-            registry: RwLock::new(registry),
-            open_dbs: RwLock::new(HashMap::new()),
-            hlc_clock: HlcClock::new(device_id),
-            unlocked_node_ids: RwLock::new(HashSet::new()),
-            external_temp,
-            kdf_override: None,
-            sync_states: RwLock::new(HashMap::new()),
-            cached_recovery_words: RwLock::new(None),
-            background_config: RwLock::new(bg_cfg),
-        })
+            Arc::new(store),
+            Arc::new(cn_security::SystemClock),
+            Arc::new(web_credentials::NoBiometrics),
+            None,
+        )
     }
 
     /// Construct an isolated instance with injectable keyring/clock/biometric/KDF for tests.
@@ -184,6 +181,14 @@ impl AppCoreService {
             biometric,
             kdf_override.clone(),
         )?;
+        Self::from_security(data_dir, security, kdf_override)
+    }
+
+    fn from_security(
+        data_dir: PathBuf,
+        security: SecurityManager,
+        kdf_override: Option<KdfParams>,
+    ) -> AppResult<Self> {
         let registry = WorkspaceRegistry::load(&data_dir)?;
         let external_temp = ExternalTempManager::new(&data_dir);
         let device_id = load_or_create_device_id(&data_dir)?;

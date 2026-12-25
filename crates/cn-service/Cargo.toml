@@ -1,0 +1,23 @@
+[package]
+name = "cn-service"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[features]
+desktop = ["cn-security/os-keyring"]
+
+[dependencies]
+cn-core.workspace = true
+cn-crypto.workspace = true
+cn-mcp.workspace = true
+cn-security = { path = "../cn-security", default-features = false }
+cn-storage.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

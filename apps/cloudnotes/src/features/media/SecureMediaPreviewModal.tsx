@@ -18,7 +18,8 @@ import {
 import * as pdfjsLib from "pdfjs-dist";
 import React, { useEffect, useRef, useState } from "react";
 import { detectMediaCategory, formatBytes, formatDateTime } from "@/lib/format";
-import { formatAppError, openAttachmentExternal, resolveBlobUrl } from "@/lib/ipc";
+import { formatAppError, isTauriRuntime, openAttachmentExternal, resolveBlobUrl } from "@/lib/ipc";
+import { SESSION_ENDED, VAULT_LOCKED } from "@/lib/web";
 
 // Configure PDF.js worker via Vite asset URL (bundled locally, zero CDN requests)
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -35,7 +36,7 @@ export interface SecureMediaPreviewModalProps {
   standaloneImage?: { src: string; caption?: string } | null;
 }
 
-function PdfCanvasReader({ blobUrl }: { blobUrl: string }) {
+export function PdfCanvasReader({ blobUrl }: { blobUrl: string }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [pageNum, setPageNum] = useState(1);
@@ -54,6 +55,8 @@ function PdfCanvasReader({ blobUrl }: { blobUrl: string }) {
       try {
         const resp = await fetch(blobUrl);
         if (!resp.ok) {
+          if (!isTauriRuntime() && resp.status === 401) window.dispatchEvent(new Event(SESSION_ENDED));
+          if (!isTauriRuntime() && resp.status === 423) window.dispatchEvent(new Event(VAULT_LOCKED));
           throw new Error(`HTTP ${resp.status} 无法读取加密流`);
         }
         const buffer = await resp.arrayBuffer();
@@ -265,7 +268,7 @@ export function SecureMediaPreviewModal({
             {category === "video" && <Film size={16} className="shrink-0 text-[var(--cn-warning)]" />}
             <span className="truncate">{titleText}</span>
             <Badge variant="success" size="sm">
-              零明文内存预览
+              {isTauriRuntime() ? "零明文内存预览" : "附件预览"}
             </Badge>
           </div>
         }
@@ -274,10 +277,14 @@ export function SecureMediaPreviewModal({
             <div className="text-xs text-[var(--cn-text-muted)]">
               {attachment
                 ? `${attachment.mime_type} · ${formatBytes(attachment.size_bytes)} · ${formatDateTime(attachment.created_at)}`
-                : "端到端加密流式读取"}
+                : isTauriRuntime() ? "端到端加密流式读取" : "图片预览"}
             </div>
             <div className="flex items-center gap-2">
-              {!isStandalone && attachment && (
+              {!isTauriRuntime() && attachment && (
+                <a className="cn-btn cn-btn--secondary cn-btn--sm" href={resolvedUrl}
+                  download={attachment.original_name}>下载附件</a>
+              )}
+              {isTauriRuntime() && !isStandalone && attachment && (
                 <Button
                   variant="secondary"
                   size="sm"
@@ -362,7 +369,7 @@ export function SecureMediaPreviewModal({
               暂不支持内置预览此格式文件
             </div>
             <p className="max-w-md text-xs text-[var(--cn-text-secondary)]">
-              该文件以 AES-256-GCM 分块流式加密保存在本地保险库中。如需编辑或查看，请点击下方“用外部程序打开”。
+              {isTauriRuntime() ? "该文件以 AES-256-GCM 分块流式加密保存在本地保险库中。如需编辑或查看，请点击下方“用外部程序打开”。" : "下载后可在本机查看。下载的文件为明文，请妥善保管。"}
             </p>
           </div>
         )}

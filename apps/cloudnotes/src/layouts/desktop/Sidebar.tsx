@@ -21,7 +21,7 @@ import {
   Trash2,
 } from "lucide-react";
 import React, { useMemo, useState } from "react";
-import { createDatabase, formatAppError } from "@/lib/ipc";
+import { createDatabase, formatAppError, isTauriRuntime } from "@/lib/ipc";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -748,7 +748,7 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
 
         <div className="mt-1 flex items-center gap-1.5 px-2 text-[11px] text-[var(--cn-text-muted)]">
           <ShieldCheck size={12} className="text-[var(--cn-success)]" />
-          <span>SQLCipher 全库端到端加密</span>
+          <span>{isTauriRuntime() ? "SQLCipher 全库端到端加密" : "SQLCipher 服务器加密存储"}</span>
         </div>
       </div>
     </aside>

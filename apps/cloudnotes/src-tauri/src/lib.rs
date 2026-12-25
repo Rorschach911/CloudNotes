@@ -6,7 +6,7 @@
 pub mod commands;
 pub mod desktop_native;
 pub mod protocol;
-pub mod state;
+pub use cn_service as state;
 
 use std::path::PathBuf;
 use std::sync::Arc;

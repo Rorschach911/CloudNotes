@@ -91,9 +91,13 @@ export function OnboardingWizard() {
         pin_code: null,
         pin_format: null,
         enable_biometric: false,
-        enable_keychain: true,
+        enable_keychain: isTauri,
         initial_workspace_name: workspaceName.trim() || "个人知识库",
       });
+      if (!isTauri) {
+        setMasterPassword("");
+        setConfirmPassword("");
+      }
       setRecoveryWords(res.recovery_words);
       setChallengeIndices(pickThreeDistinctIndices(res.recovery_words.length));
       setChallengeAnswers({});
@@ -138,7 +142,8 @@ export function OnboardingWizard() {
       }
     }
 
-    setStep(4);
+    if (isTauri) setStep(4);
+    else completeOnboarding();
   };
 
   const handleFinishStep4 = async (e: React.FormEvent) => {
@@ -221,7 +226,7 @@ export function OnboardingWizard() {
     { id: 1, title: "设置主密码" },
     { id: 2, title: "备份恢复套件" },
     { id: 3, title: "核验恢复词" },
-    { id: 4, title: "PIN 与生物识别" },
+    ...(isTauri ? [{ id: 4 as const, title: "PIN 与生物识别" }] : []),
   ];
 
   return (
@@ -233,7 +238,7 @@ export function OnboardingWizard() {
             <div className="mb-4 flex items-center justify-between border-b border-gray-300 pb-3">
               <div>
                 <h1 className="text-xl font-bold text-gray-900">
-                  CloudNotes 零知识加密恢复套件 (BIP-39)
+                  CloudNotes {isTauri ? "零知识加密" : "保险库"}恢复套件 (BIP-39)
                 </h1>
                 <p className="mt-1 text-xs text-gray-600">
                   请妥善保存在防火/防潮的物理安全位置，切勿拍照上传至公网或分享给任何人。
@@ -258,7 +263,7 @@ export function OnboardingWizard() {
               ))}
             </div>
             <div className="mt-4 border-t border-gray-300 pt-3 text-xs text-gray-600">
-              说明：当您忘记主密码或 PIN 时，这 24 个英文助记词是恢复您本地与云端全库加密数据的唯一凭证。
+              {isTauri ? "说明：当您忘记主密码或 PIN 时，这 24 个英文助记词是恢复您本地与云端全库加密数据的唯一凭证。" : "忘记主密码时，可使用这 24 个恢复词重设主密码。请单独备份服务器数据。"}
             </div>
           </div>
         </div>
@@ -278,12 +283,12 @@ export function OnboardingWizard() {
                   初始化 CloudNotes 加密保险库
                 </h1>
                 <p className="mt-0.5 text-xs text-[var(--cn-text-secondary)]">
-                  全平台默认零知识加密 · SQLCipher + AES-256-GCM
+                  {isTauri ? "全平台默认零知识加密" : "服务器加密存储"} · SQLCipher + AES-256-GCM
                 </p>
               </div>
             </div>
             <Badge variant="accent" size="md">
-              步骤 {step} / 4
+              步骤 {step} / {stepLabels.length}
             </Badge>
           </div>
 
@@ -291,13 +296,13 @@ export function OnboardingWizard() {
             <div className="mb-5 flex items-start gap-2.5 rounded-lg border border-[var(--cn-warning)] bg-[var(--cn-warning-soft)] p-3 text-xs text-[var(--cn-text-primary)]">
               <AlertTriangle size={16} className="mt-0.5 shrink-0 text-[var(--cn-warning)]" />
               <div>
-                当前运行在非 Tauri 浏览器预览环境中，本地 Rust 加密核心不可用。请在 Tauri 桌面/移动端窗口中完成初始化。
+                请为保险库设置独立于访问口令的主密码。解锁期间，服务器可读取笔记和附件。
               </div>
             </div>
           )}
 
           {/* Progress Stepper */}
-          <div className="mb-6 grid grid-cols-4 gap-2">
+          <div className={`mb-6 grid gap-2 ${isTauri ? "grid-cols-4" : "grid-cols-3"}`}>
             {stepLabels.map((s) => {
               const done = step > s.id;
               const active = step === s.id;
@@ -450,7 +455,7 @@ export function OnboardingWizard() {
                   variant="primary"
                   size="lg"
                   loading={step1Loading}
-                  disabled={!isTauri || !masterPassword || !confirmPassword}
+                  disabled={!masterPassword || !confirmPassword}
                   rightIcon={<ArrowRight size={16} />}
                 >
                   生成密钥与 24 词恢复套件
@@ -463,8 +468,9 @@ export function OnboardingWizard() {
           {step === 2 && (
             <div className="space-y-4">
               <div className="rounded-lg border border-[var(--cn-warning)] bg-[var(--cn-warning-soft)] p-3 text-xs leading-relaxed text-[var(--cn-text-primary)]">
-                <strong>极其重要：</strong>CloudNotes 采用零知识加密架构，任何服务器都不保存您的密码。若忘记主密码，以下{" "}
+                <strong>极其重要：</strong>{isTauri && "CloudNotes 采用零知识加密架构，任何服务器都不保存您的密码。"}若忘记主密码，以下{" "}
                 <strong>24 个 BIP-39 恢复词</strong> 是找回所有笔记的唯一方式。
+                {!isTauri && "请尽快离线备份，自动锁定或刷新后将无法重新查看。"}
               </div>
 
               <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
@@ -570,7 +576,7 @@ export function OnboardingWizard() {
                   size="lg"
                   rightIcon={<ArrowRight size={16} />}
                 >
-                  验证通过，配置便捷解锁
+                  {isTauri ? "验证通过，配置便捷解锁" : "验证并进入工作空间"}
                 </Button>
               </div>
             </form>

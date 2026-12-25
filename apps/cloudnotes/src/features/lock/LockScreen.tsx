@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { formatAppError, quickCaptureAppend } from "@/lib/ipc";
+import { WebLogoutButton } from "./WebSession";
 import { useSecurityStore } from "@/stores/securityStore";
 
 type UnlockMode = "pin" | "password" | "recovery";
@@ -28,9 +29,10 @@ export function LockScreen() {
   const unlockRecovery = useSecurityStore((s) => s.unlockRecovery);
   const clearError = useSecurityStore((s) => s.clearError);
 
+  const isTauri = useSecurityStore((s) => s.isTauri);
   const policy = status?.policy;
   const mustUseMaster = Boolean(
-    !status?.pin_enabled ||
+    !isTauri || !status?.pin_enabled ||
       status?.pin_disabled_require_master ||
       (status?.lock_state === "deep_locked" && !policy?.keychain_enabled),
   );
@@ -279,9 +281,9 @@ export function LockScreen() {
               variant={status?.lock_state === "deep_locked" ? "warning" : "accent"}
               size="sm"
             >
-              {status?.lock_state === "deep_locked" ? "深度锁定（密钥已清空）" : "快速锁定"}
+              {!isTauri ? "请解锁服务器保险库" : status?.lock_state === "deep_locked" ? "深度锁定（密钥已清空）" : "快速锁定"}
             </Badge>
-            {status?.pin_enabled && !status.pin_disabled_require_master && (status.failed_pin_attempts ?? 0) > 0 && (
+            {isTauri && status?.pin_enabled && !status.pin_disabled_require_master && (status.failed_pin_attempts ?? 0) > 0 && (
               <Badge variant="danger" size="sm">
                 剩余尝试 {remainingAttempts} 次
               </Badge>
@@ -301,7 +303,7 @@ export function LockScreen() {
         )}
 
         {/* PIN Disabled Warning */}
-        {status?.pin_disabled_require_master && (
+        {isTauri && status?.pin_disabled_require_master && (
           <div className="mb-4 flex items-start gap-2.5 rounded-lg border border-[var(--cn-danger)] bg-[var(--cn-danger-soft)] px-3 py-2.5 text-xs text-[var(--cn-danger)]">
             <ShieldAlert size={16} className="mt-0.5 shrink-0" />
             <span>
@@ -377,7 +379,7 @@ export function LockScreen() {
               </form>
             )}
 
-            {status?.biometric_available && policy?.biometric_enabled && (
+            {isTauri && status?.biometric_available && policy?.biometric_enabled && (
               <Button
                 variant="secondary"
                 size="md"
@@ -427,7 +429,7 @@ export function LockScreen() {
               value={masterPassword}
               disabled={loading || lockoutRemaining > 0}
               onChange={(e) => setMasterPassword(e.target.value)}
-              placeholder="输入主密码以解封本地加密密钥"
+              placeholder={isTauri ? "输入主密码以解封本地加密密钥" : "输入保险库主密码"}
               leftIcon={<KeyRound size={15} />}
               autoFocus
             />
@@ -444,7 +446,7 @@ export function LockScreen() {
               使用主密码解锁
             </Button>
 
-            {status?.biometric_available && policy?.biometric_enabled && (
+            {isTauri && status?.biometric_available && policy?.biometric_enabled && (
               <Button
                 variant="secondary"
                 size="md"
@@ -513,7 +515,7 @@ export function LockScreen() {
               placeholder="至少 8 位新主密码"
             />
 
-            <div className="grid grid-cols-2 gap-2">
+            {isTauri && <div className="grid grid-cols-2 gap-2">
               <Input
                 label="新 PIN（可选）"
                 type="password"
@@ -535,7 +537,7 @@ export function LockScreen() {
                   <option value="alphanumeric">字母数字混合</option>
                 </select>
               </div>
-            </div>
+            </div>}
 
             <div className="flex items-center justify-between pt-2">
               <Button
@@ -555,10 +557,11 @@ export function LockScreen() {
             </div>
           </form>
         )}
+        {!isTauri && <div className="mt-4 border-t border-[var(--cn-border)] pt-3"><WebLogoutButton /></div>}
       </div>
 
       {/* Blind Quick Capture Box when enabled by security policy */}
-      {policy?.blind_quick_capture_when_locked && (
+      {isTauri && policy?.blind_quick_capture_when_locked && (
         <div className="mt-4 w-full max-w-md rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-4 shadow-md">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-xs font-semibold text-[var(--cn-text-primary)]">

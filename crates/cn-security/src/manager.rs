@@ -14,11 +14,11 @@ use parking_lot::RwLock;
 use zeroize::Zeroizing;
 
 use crate::blind_capture::{BlindCaptureEntry, BlindCaptureQueue};
-use crate::clock::{Clock, SystemClock};
-use crate::keyring_store::{CredentialStore, OsKeyringStore};
+use crate::clock::Clock;
+use crate::keyring_store::CredentialStore;
 use crate::meta::{
     ensure_device_secret, get_device_secret, load_security_meta,
-    load_security_meta_degraded_without_keyring_key, purge_device_secret, save_security_meta,
+    purge_device_secret, save_security_meta,
     unwrap_master_for_biometric, unwrap_master_for_pin, wrap_master_for_biometric,
     wrap_master_for_pin, SecurityMetaPayload,
 };
@@ -26,7 +26,7 @@ use crate::pin::{
     evaluate_pin_failure, hash_pin, hash_secret_argon2, remaining_cooldown_secs,
     verify_secret_argon2, PinFailureAction,
 };
-use crate::windows_native::{BiometricVerifier, NativeBiometricVerifier, SystemLockEvent};
+use crate::windows_native::{BiometricVerifier, SystemLockEvent};
 
 type UnlockedVaultsMap = HashMap<String, Arc<VaultKeys>>;
 type DeepUnlockPayload = (Zeroizing<String>, UnlockedVaultsMap);
@@ -81,7 +81,12 @@ impl SecurityManager {
     /// a vault directory to another machine or upgrading from an environment without persistent
     /// OS keyring), safely degrades into `DeepLocked` with PIN disabled so the user must verify
     /// with their Master Password or 24-word Recovery Kit to unlock and re-seal `security.meta`.
+    #[cfg(feature = "os-keyring")]
     pub fn open(data_dir: impl AsRef<Path>) -> AppResult<Self> {
+        use crate::{
+            meta::load_security_meta_degraded_without_keyring_key, NativeBiometricVerifier,
+            OsKeyringStore, SystemClock,
+        };
         let data_dir = data_dir.as_ref().to_path_buf();
         let keyring: Arc<dyn CredentialStore> = Arc::new(OsKeyringStore::for_data_dir(&data_dir));
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);

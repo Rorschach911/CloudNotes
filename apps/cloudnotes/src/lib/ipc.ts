@@ -53,6 +53,7 @@ import type {
   UpdateWorkspaceInput,
   WorkspaceSummary,
 } from "@cloudnotes/shared-types";
+import { downloadWebExport, fileBase64, webPost } from "./web";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
@@ -106,15 +107,6 @@ export interface IngestAttachmentPathInput {
   file_path: string;
 }
 
-export interface IngestAttachmentBytesInput {
-  workspace_id: string;
-  page_id: string;
-  block_id?: string | null;
-  original_name: string;
-  mime_type?: string | null;
-  bytes: number[];
-}
-
 export interface SecurityLockChangedEvent {
   lock_state: LockState;
   reason: string;
@@ -163,6 +155,9 @@ export function isTauriRuntime(): boolean {
  */
 export function resolveBlobUrl(uri: string): string {
   if (!uri) return uri;
+  if (!isTauriRuntime()) {
+    return uri.replace(/^(?:cn-blob:\/\/localhost|http:\/\/cn-blob\.localhost)\//, "/api/blob/");
+  }
   if (
     typeof navigator !== "undefined" &&
     navigator.userAgent.includes("Windows") &&
@@ -197,10 +192,6 @@ export function parseAppError(err: unknown): AppError | null {
 }
 
 export function formatAppError(err: unknown): string {
-  if (!isTauriRuntime() && !parseAppError(err)) {
-    return "当前处于浏览器预览模式（非 Tauri 原生环境），请通过 CloudNotes 桌面或移动端应用运行以启用本地加密引擎。";
-  }
-
   const parsed = parseAppError(err);
   if (parsed) {
     switch (parsed.code) {
@@ -213,6 +204,7 @@ export function formatAppError(err: unknown): string {
       case "WorkspaceLocked":
         return "该独立加密工作空间尚未解锁，请先输入其独立密码。";
       case "InvalidCredentials":
+        if (!isTauriRuntime()) return "验证失败，请检查密码或恢复词。";
         return `凭据错误，剩余尝试次数：${parsed.detail.remaining_attempts} 次`;
       case "LockoutCooldown":
         return `错误次数过多，安全冷却中，请 ${parsed.detail.retry_after_sec} 秒后再试。`;
@@ -229,7 +221,7 @@ export function formatAppError(err: unknown): string {
       case "InvalidInput":
         return `输入参数无效：${parsed.detail}`;
       case "StorageError":
-        return `本地加密数据库错误：${parsed.detail}`;
+        return `加密数据库错误：${parsed.detail}`;
     }
   }
 
@@ -244,9 +236,7 @@ export function formatAppError(err: unknown): string {
 
 async function safeInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauriRuntime()) {
-    throw new Error(
-      "当前处于浏览器预览模式（非 Tauri 原生环境），无法调用本地加密核心命令：" + cmd,
-    );
+    return webPost<T>("rpc/" + cmd, args);
   }
   return invoke<T>(cmd, args);
 }
@@ -442,7 +432,17 @@ export function ingestAttachmentPath(input: IngestAttachmentPathInput): Promise<
   return safeInvoke<AttachmentMeta>("ingest_attachment_path", { input });
 }
 
-export function ingestAttachmentBytes(input: IngestAttachmentBytesInput): Promise<AttachmentMeta> {
+export async function uploadAttachment(file: File, workspaceId: string, pageId: string): Promise<AttachmentMeta> {
+  const input = {
+    workspace_id: workspaceId,
+    page_id: pageId,
+    block_id: null,
+    original_name: file.name,
+    mime_type: file.type || null,
+    ...(isTauriRuntime()
+      ? { bytes: Array.from(new Uint8Array(await file.arrayBuffer())) }
+      : { bytes_base64: await fileBase64(file) }),
+  };
   return safeInvoke<AttachmentMeta>("ingest_attachment_bytes", { input });
 }
 
@@ -505,14 +505,17 @@ export function getSyncStatus(workspaceId: string): Promise<SyncStatus> {
 }
 
 export function exportMarkdown(input: ExportMarkdownInput): Promise<ExportResult> {
+  if (!isTauriRuntime()) return downloadWebExport("export_markdown", input);
   return safeInvoke<ExportResult>("export_markdown", { input });
 }
 
 export function exportPageDocument(input: ExportPageInput): Promise<ExportResult> {
+  if (!isTauriRuntime()) return downloadWebExport("export_page_document", input);
   return safeInvoke<ExportResult>("export_page_document", { input });
 }
 
 export function exportVaultBackup(input: ExportVaultBackupInput): Promise<ExportResult> {
+  if (!isTauriRuntime()) return downloadWebExport("export_vault_backup", input);
   return safeInvoke<ExportResult>("export_vault_backup", { input });
 }
 

@@ -1,0 +1,25 @@
+[package]
+name = "cloudnotes-server"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+cn-core.workspace = true
+cn-service.workspace = true
+cn-storage.workspace = true
+cn-port.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+tower-http = { version = "0.6", features = ["fs", "timeout"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+hex.workspace = true
+subtle.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+tempfile.workspace = true
+zip.workspace = true
+walkdir.workspace = true

@@ -121,7 +121,7 @@ export function PaneView({
       >
         <EmptyState
           icon={<Sparkles size={22} />}
-          title={activeWorkspace ? `${activeWorkspace.icon || "📚"} ${activeWorkspace.name}` : "CloudNotes 零知识加密笔记"}
+          title={activeWorkspace ? `${activeWorkspace.icon || "📚"} ${activeWorkspace.name}` : "CloudNotes 加密笔记"}
           description="选择一个页面开始编辑，或创建新的块级文档 / FlowUs 风格加密文件夹。"
           action={
             <div className="mt-2 flex flex-wrap items-center justify-center gap-2">

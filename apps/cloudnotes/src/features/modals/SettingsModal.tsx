@@ -51,11 +51,13 @@ import { useSecurityStore } from "@/stores/securityStore";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore, type SettingsTab } from "@/stores/uiStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
+import { WebLogoutButton } from "../lock/WebSession";
 import { McpSettingsPanel } from "./McpSettingsPanel";
 
 export function SettingsModal() {
   const { pushToast } = useToast();
 
+  const isTauri = isTauriRuntime();
   const open = useUiStore((s) => s.settingsOpen);
   const setOpen = useUiStore((s) => s.setSettingsOpen);
   const tab = useUiStore((s) => s.settingsTab);
@@ -128,12 +130,12 @@ export function SettingsModal() {
   const [savingBg, setSavingBg] = useState(false);
 
   useEffect(() => {
-    if (open) {
+    if (open && isTauri) {
       void getBackgroundConfig()
         .then((cfg) => setBgConfig(cfg))
         .catch(() => {});
     }
-  }, [open]);
+  }, [open, isTauri]);
 
   const handleUpdateBgConfig = async (patch: Partial<BackgroundRunConfig>) => {
     const next: BackgroundRunConfig = { ...bgConfig, ...patch };
@@ -156,12 +158,19 @@ export function SettingsModal() {
 
   useEffect(() => {
     if (open && securityStatus) {
-      setPolicyDraft({ ...securityStatus.policy });
+      setPolicyDraft(isTauri ? { ...securityStatus.policy } : {
+        ...securityStatus.policy,
+        pin_enabled: false,
+        biometric_enabled: false,
+        keychain_enabled: false,
+        blind_quick_capture_when_locked: false,
+        immediate_deep_lock: true,
+      });
       setNewPin("");
       setClearPin(false);
       setPolicyMasterPwd("");
     }
-  }, [open, securityStatus]);
+  }, [open, securityStatus, isTauri]);
 
   useEffect(() => {
     if (open && syncStatus) {
@@ -333,7 +342,7 @@ export function SettingsModal() {
   };
 
   const runExportMarkdown = async () => {
-    if (!activeWorkspaceId || !exportMdDir.trim()) return;
+    if (!activeWorkspaceId || (isTauri && !exportMdDir.trim())) return;
     setPortBusy("export_md");
     try {
       const res = await exportMarkdown({
@@ -356,7 +365,7 @@ export function SettingsModal() {
   };
 
   const runExportVault = async () => {
-    if (!activeWorkspaceId || !exportVaultFile.trim()) return;
+    if (!activeWorkspaceId || (isTauri && !exportVaultFile.trim())) return;
     setPortBusy("export_vault");
     try {
       const res = await exportVaultBackup({
@@ -449,14 +458,44 @@ export function SettingsModal() {
             { key: "security", label: "安全策略", icon: <Shield size={14} /> },
             { key: "sync", label: "云端同步", icon: <Cloud size={14} /> },
             { key: "mcp", label: "MCP 服务", icon: <Plug size={14} /> },
-            { key: "port", label: "导入与导出", icon: <Download size={14} /> },
+            { key: "port", label: isTauri ? "导入与导出" : "导出与备份", icon: <Download size={14} /> },
             { key: "appearance", label: "外观与存储", icon: <Palette size={14} /> },
-          ]}
+          ].filter(({ key }) => isTauri || (key !== "sync" && key !== "mcp"))}
         />
 
         {/* TAB 1: SECURITY POLICY & MASTER PASSWORD ROTATION */}
         {tab === "security" && policyDraft && (
           <div className="space-y-5">
+            {!isTauri ? (
+              <section className="space-y-3 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
+                <div className="flex items-center justify-between">
+                  <h4 className="m-0 text-sm font-semibold">浏览器会话</h4>
+                  <WebLogoutButton />
+                </div>
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <label htmlFor="web-idle">无操作自动锁定</label>
+                  <select
+                    id="web-idle"
+                    value={policyDraft.auto_lock_idle_secs}
+                    onChange={(event) => setPolicyDraft({
+                      ...policyDraft,
+                      auto_lock_idle_secs: Number(event.target.value),
+                    })}
+                    className="h-9 rounded-md border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] px-2"
+                  >
+                    {[1, 3, 5, 15, 30].map((minutes) => (
+                      <option key={minutes} value={minutes * 60}>{minutes} 分钟</option>
+                    ))}
+                  </select>
+                  <Button variant="primary" size="sm" loading={savingPolicy} onClick={() => void handleSavePolicy()}>
+                    保存
+                  </Button>
+                </div>
+                <p className="m-0 text-xs text-[var(--cn-text-secondary)]">
+                  锁定后需重新输入主密码。退出登录后还需要输入服务器访问口令。
+                </p>
+              </section>
+            ) : (
             <section className="space-y-3 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
               <div className="flex items-center justify-between">
                 <h4 className="m-0 text-sm font-semibold text-[var(--cn-text-primary)]">
@@ -605,6 +644,7 @@ export function SettingsModal() {
                 </Button>
               </div>
             </section>
+            )}
 
             {/* Instant Master Password Rotation */}
             <form
@@ -627,7 +667,9 @@ export function SettingsModal() {
               </div>
 
               <p className="m-0 text-xs text-[var(--cn-text-secondary)]">
-                采用信封加密架构，更换主密码只需毫秒级重新封装主密钥信封，无需解密重加密 GB 级本地数据库与附件。
+                {isTauri
+                  ? "采用信封加密架构，更换主密码只需毫秒级重新封装主密钥信封，无需解密重加密 GB 级本地数据库与附件。"
+                  : "更改主密码不会修改服务器访问口令。"}
               </p>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -662,7 +704,7 @@ export function SettingsModal() {
         )}
 
         {/* TAB 2: CLOUD SYNC */}
-        {tab === "sync" && (
+        {isTauri && tab === "sync" && (
           <div className="space-y-4">
             {/* Status overview */}
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-3.5">
@@ -881,8 +923,9 @@ export function SettingsModal() {
             {/* Export Markdown */}
             <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
               <div className="flex items-center gap-2 text-sm font-semibold text-[var(--cn-text-primary)]">
-                <Download size={15} /> 导出为 Markdown 文件夹
+                <Download size={15} /> {isTauri ? "导出为 Markdown 文件夹" : "下载 Markdown 和附件（ZIP 明文归档）"}
               </div>
+              {isTauri && (
               <div className="flex items-end gap-2">
                 <Input
                   label="输出目录"
@@ -899,6 +942,7 @@ export function SettingsModal() {
                   浏览
                 </Button>
               </div>
+              )}
               <div className="flex items-center justify-between">
                 <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--cn-text-secondary)]">
                   <input
@@ -913,7 +957,7 @@ export function SettingsModal() {
                   variant="primary"
                   size="sm"
                   loading={portBusy === "export_md"}
-                  disabled={!exportMdDir.trim()}
+                  disabled={isTauri && !exportMdDir.trim()}
                   onClick={() => void runExportMarkdown()}
                 >
                   导出 Markdown
@@ -924,8 +968,9 @@ export function SettingsModal() {
             {/* Export Encrypted Vault Backup */}
             <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
               <div className="flex items-center gap-2 text-sm font-semibold text-[var(--cn-text-primary)]">
-                <Shield size={15} className="text-[var(--cn-success)]" /> 导出端到端加密归档 (.cnote-vault)
+                <Shield size={15} className="text-[var(--cn-success)]" /> {isTauri ? "导出端到端加密归档" : "下载加密归档"} (.cnote-vault)
               </div>
+              {isTauri && (
               <div className="flex items-end gap-2">
                 <Input
                   label="归档输出文件路径"
@@ -942,12 +987,13 @@ export function SettingsModal() {
                   选择位置
                 </Button>
               </div>
+              )}
               <div className="flex justify-end">
                 <Button
                   variant="primary"
                   size="sm"
                   loading={portBusy === "export_vault"}
-                  disabled={!exportVaultFile.trim()}
+                  disabled={isTauri && !exportVaultFile.trim()}
                   onClick={() => void runExportVault()}
                 >
                   导出加密备份
@@ -956,6 +1002,7 @@ export function SettingsModal() {
             </div>
 
             {/* Import Markdown Folder & Notion ZIP */}
+            {isTauri && (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
                 <div className="flex items-center gap-2 text-sm font-semibold text-[var(--cn-text-primary)]">
@@ -1019,6 +1066,7 @@ export function SettingsModal() {
                 </Button>
               </div>
             </div>
+            )}
 
             {lastExportResult && (
               <div className="flex items-center gap-2 rounded-lg border border-[var(--cn-success)] bg-[var(--cn-success-soft)] px-3 py-2 text-xs text-[var(--cn-text-primary)]">
@@ -1063,6 +1111,7 @@ export function SettingsModal() {
               <ThemeSwitcher value={theme} onChange={setTheme} />
             </div>
 
+            {isTauri && (
             <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
               <div className="flex items-center justify-between">
                 <div>
@@ -1120,6 +1169,7 @@ export function SettingsModal() {
                 </label>
               </div>
             </div>
+            )}
 
             <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
               <div className="flex items-center gap-2 text-sm font-semibold text-[var(--cn-text-primary)]">
@@ -1145,7 +1195,7 @@ export function SettingsModal() {
                               </Badge>
                             </div>
                             <div className="text-[11px] text-[var(--cn-text-muted)]">
-                              占用空间：{formatBytes(ws.disk_usage_bytes)} · 路径：{ws.local_path}
+                              占用空间：{formatBytes(ws.disk_usage_bytes)}{isTauri && ` · 路径：${ws.local_path}`}
                             </div>
                           </div>
                         </div>
@@ -1213,7 +1263,7 @@ export function SettingsModal() {
           </div>
         )}
         {/* TAB MCP: LOCAL MCP SERVER */}
-        {tab === "mcp" && <McpSettingsPanel workspaces={workspaces} />}
+        {isTauri && tab === "mcp" && <McpSettingsPanel workspaces={workspaces} />}
       </div>
     </Modal>
   );

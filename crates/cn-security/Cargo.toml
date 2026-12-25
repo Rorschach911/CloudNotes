@@ -3,6 +3,10 @@ name = "cn-security"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["os-keyring"]
+os-keyring = ["dep:keyring"]
+
 [dependencies]
 cn-core.workspace = true
 cn-crypto.workspace = true
@@ -10,7 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 parking_lot.workspace = true
-keyring.workspace = true
+keyring = { workspace = true, optional = true }
 hmac.workspace = true
 sha2.workspace = true
 base64.workspace = true
@@ -20,7 +24,7 @@ subtle.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-keyring = { version = "3.6", features = ["windows-native"] }
+keyring = { workspace = true, optional = true, features = ["windows-native"] }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -32,10 +36,10 @@ windows = { version = "0.58", features = [
 ] }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-keyring = { version = "3.6", features = ["apple-native"] }
+keyring = { workspace = true, optional = true, features = ["apple-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-keyring = { version = "3.6", features = ["linux-native-sync-persistent", "crypto-rust"] }
+keyring = { workspace = true, optional = true, features = ["linux-native-sync-persistent", "crypto-rust"] }
 
 [dev-dependencies]
 tempfile.workspace = true

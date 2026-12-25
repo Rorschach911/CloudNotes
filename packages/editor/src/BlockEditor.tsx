@@ -102,6 +102,8 @@ export interface BlockEditorProps {
   onMutations: (mutations: BlockMutation[]) => Promise<void> | void;
   onNavigatePage?: (pageId: string, blockId?: string) => void;
   onCreateLinkedPage?: (title: string) => Promise<string | null>;
+  resolveMediaUrl?: (uri: string) => string;
+  renderPdf?: (src: string) => React.ReactNode;
   onUploadFile?: (file: File) => Promise<EditorUploadResult | null>;
   onFetchBlockPreview?: (targetPageId: string, targetBlockId: string) => Promise<BlockPreview | null>;
   onSearchBlocks?: (query: string) => Promise<BlockCandidate[]>;
@@ -221,6 +223,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
     onMutations,
     onNavigatePage,
     onCreateLinkedPage,
+    resolveMediaUrl,
+    renderPdf,
     onUploadFile,
     onFetchBlockPreview,
     onSearchBlocks,
@@ -568,6 +572,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
       isMobile,
       onNavigatePage,
       onCreateLinkedPage,
+      resolveMediaUrl,
+      renderPdf,
       onUploadFile,
       onFetchBlockPreview,
       onOpenLightbox,
@@ -585,6 +591,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
       isMobile,
       onNavigatePage,
       onCreateLinkedPage,
+      resolveMediaUrl,
+      renderPdf,
       onUploadFile,
       onFetchBlockPreview,
       onOpenLightbox,

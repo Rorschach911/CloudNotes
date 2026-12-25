@@ -39,11 +39,12 @@ function formatBytes(bytes: number): string {
 // ---------------------------------------------------------------------------
 
 function ImageBlockView({ node, updateAttributes, editor, selected }: NodeViewProps) {
-  const { onUploadFile, onOpenLightbox } = useEditorRuntime();
+  const { onUploadFile, onOpenLightbox, resolveMediaUrl } = useEditorRuntime();
   const [urlDraft, setUrlDraft] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const src = String(node.attrs.src ?? "");
+  const rawSrc = String(node.attrs.src ?? "");
+  const src = resolveMediaUrl?.(rawSrc) ?? rawSrc;
   const width = typeof node.attrs.width === "number" ? node.attrs.width : null;
   const align = (node.attrs.align as "left" | "center" | "right") || "center";
   const caption = String(node.attrs.caption ?? "");
@@ -244,9 +245,10 @@ function createMediaAttachmentView(kind: "audio" | "video" | "pdf" | "file") {
   };
 
   return function AttachmentBlockView({ node, updateAttributes, editor, selected }: NodeViewProps) {
-    const { onUploadFile } = useEditorRuntime();
+    const { onUploadFile, resolveMediaUrl, renderPdf } = useEditorRuntime();
     const inputRef = useRef<HTMLInputElement>(null);
-    const src = String(node.attrs.src ?? "");
+    const rawSrc = String(node.attrs.src ?? "");
+    const src = resolveMediaUrl?.(rawSrc) ?? rawSrc;
     const title = String(node.attrs.title ?? node.attrs.originalName ?? "");
     const caption = String(node.attrs.caption ?? "");
 
@@ -330,13 +332,14 @@ function createMediaAttachmentView(kind: "audio" | "video" | "pdf" | "file") {
                   className="cn-code-action-btn"
                   style={{ marginLeft: "auto" }}
                 >
-                  <ExternalLink size={12} /> 新窗口查看
+                  <ExternalLink size={12} /> {renderPdf ? "下载 PDF" : "新窗口查看"}
                 </a>
               </div>
-              <iframe title={title || "PDF"} src={src} className="cn-pdf-frame" />
+              {renderPdf ? renderPdf(src) : <iframe title={title || "PDF"} src={src} className="cn-pdf-frame" />}
             </div>
           ) : (
-            <a href={src} target="_blank" rel="noreferrer" className="cn-file-card">
+            <a href={src} target="_blank" rel="noreferrer" className="cn-file-card"
+              download={src.startsWith("/api/blob/") ? node.attrs.originalName : undefined}>
               <Paperclip size={18} />
               <div className="cn-file-card-info">
                 <div className="cn-file-card-name">{node.attrs.originalName || "加密文件附件"}</div>

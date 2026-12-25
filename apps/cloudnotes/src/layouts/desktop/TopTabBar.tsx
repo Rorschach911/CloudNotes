@@ -16,7 +16,7 @@ import {
   X,
 } from "lucide-react";
 import React, { useMemo, useState } from "react";
-import { formatAppError } from "@/lib/ipc";
+import { formatAppError, isTauriRuntime } from "@/lib/ipc";
 import { useSecurityStore } from "@/stores/securityStore";
 import { useTabsStore, type TabEntry } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
@@ -204,14 +204,14 @@ export function TopTabBar() {
 
         {/* Right Utility Controls */}
         <div className="flex shrink-0 items-center gap-1">
-          <button
+          {isTauriRuntime() && <button
             type="button"
             onClick={() => void handleSyncBadgeClick()}
             className="border-0 bg-transparent p-0"
             title="点击触发同步或打开云同步设置"
           >
             {renderSyncBadge()}
-          </button>
+          </button>}
 
           <IconButton
             label="快速速记 (Ctrl+Shift+N)"

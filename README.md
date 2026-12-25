@@ -125,9 +125,13 @@ pnpm tauri:build
 
 ---
 
+### Self-hosted Web app
+
+Run the single-user browser app in one Docker container. The server decrypts notes while unlocked and uses its own data volume. Use a trusted host and HTTPS. See the [Docker deployment guide](./docs/Docker.md) for GHCR login, configuration, backups and limitations.
+
 ### 🐳 Self-Hosting Sync Server (Optional)
 
-CloudNotes needs **no custom backend or database server**. Because all encryption happens client-side, any **S3-compatible bucket (MinIO / R2 / OSS)** or **WebDAV server (Synology DSM / Nextcloud)** works out of the box—running comfortably on a 512 MB VPS or an 8 GB Synology DS918+ NAS (~120–250 MB RAM):
+Desktop sync needs **no custom backend or database server**. Because all encryption happens client-side, any **S3-compatible bucket (MinIO / R2 / OSS)** or **WebDAV server (Synology DSM / Nextcloud)** works out of the box—running comfortably on a 512 MB VPS or an 8 GB Synology DS918+ NAS (~120–250 MB RAM):
 
 ```yaml
 # Minimal 1-container MinIO (S3) deployment for Docker / Synology Container Manager
@@ -237,9 +241,15 @@ pnpm tauri:build
 
 ---
 
-### 🐳 服务端同步部署（群晖 NAS / 云服务器）
+### Web 版单容器部署
 
-CloudNotes 服务端**无需运行任何业务程序或数据库**（8G 内存的群晖 DS918+ 等 NAS 实测仅占用约 120~250 MB 内存）：
+使用单个镜像在可信服务器上运行 Web 版。浏览器先登录，再用主密码解锁。Web 版有独立的数据卷，服务器在解锁期间能读取明文。跨设备使用请配置 HTTPS。
+
+首次安装请阅读 [Docker 部署与备份指南](./docs/Docker.md)。推送 main 后，GitHub Actions 构建 amd64 和 arm64 镜像并发布到 GHCR 的 `dev` 标签。
+
+### 🐳 桌面客户端同步存储（群晖 NAS / 云服务器）
+
+桌面客户端的同步存储**无需运行任何业务程序或数据库**（8G 内存的群晖 DS918+ 等 NAS 实测仅占用约 120~250 MB 内存）：
 - **方式一（推荐）**：使用上方 `docker-compose.yml` 仅部署 **1 个 `minio/minio` 容器**（S3 协议），创建存储桶与 Access Key 后填入 **设置 → 云端同步**。
 - **方式二（0 容器）**：直接在群晖套件中心开启官方 **WebDAV Server（HTTPS）**，在 CloudNotes 中选择 WebDAV 填入地址与账号密码即可。
 

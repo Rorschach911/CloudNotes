@@ -2,7 +2,8 @@ import type { QuickCaptureTarget } from "@cloudnotes/shared-types";
 import { Button, Modal, useToast } from "@cloudnotes/ui";
 import { Calendar, Inbox, Send, Sparkles } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
-import { formatAppError, quickCaptureAppend } from "@/lib/ipc";
+import { emitPageBlocksSynced } from "@/lib/editorRegistry";
+import { formatAppError, isTauriRuntime, quickCaptureAppend } from "@/lib/ipc";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -47,6 +48,12 @@ export function QuickCaptureModal() {
         if (activeWorkspaceId) {
           await loadPageTree(activeWorkspaceId);
           if (res.page_id) {
+            if (!isTauriRuntime()) {
+              emitPageBlocksSynced({
+                workspace_id: activeWorkspaceId, page_id: res.page_id, hlc: "",
+                updated_block_ids: res.block_id ? [res.block_id] : [], source: "quick_capture",
+              });
+            }
             openPage({
               workspaceId: activeWorkspaceId,
               pageId: res.page_id,

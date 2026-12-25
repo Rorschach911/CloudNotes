@@ -9,6 +9,8 @@ export interface EditorRuntimeContextValue {
   isMobile: boolean;
   onNavigatePage?: (pageId: string, blockId?: string) => void;
   onCreateLinkedPage?: (title: string) => Promise<string | null>;
+  resolveMediaUrl?: (uri: string) => string;
+  renderPdf?: (src: string) => React.ReactNode;
   onUploadFile?: (file: File) => Promise<EditorUploadResult | null>;
   onFetchBlockPreview?: (targetPageId: string, targetBlockId: string) => Promise<BlockPreview | null>;
   onOpenLightbox?: (src: string, caption?: string) => void;

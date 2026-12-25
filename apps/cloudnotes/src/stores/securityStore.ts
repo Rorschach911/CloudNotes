@@ -3,7 +3,6 @@ import type {
   InitMasterSecurityResult,
   RotateMasterPasswordInput,
   RotateMasterPasswordResult,
-  SecurityPolicy,
   SecurityStatus,
   UnlockRecoveryInput,
   UpdateSecurityPolicyInput,
@@ -24,24 +23,6 @@ import {
   updateSecurityPolicy as ipcUpdateSecurityPolicy,
   type SecurityLockChangedEvent,
 } from "@/lib/ipc";
-
-const DEFAULT_POLICY: SecurityPolicy = {
-  pin_enabled: false,
-  pin_format: "digits6",
-  auto_lock_idle_secs: 300,
-  deep_lock_grace_secs: 900,
-  lock_on_startup: true,
-  lock_on_minimize: false,
-  lock_on_system_sleep: true,
-  immediate_deep_lock: false,
-  clear_clipboard_on_lock: true,
-  exclude_from_capture: false,
-  blind_quick_capture_when_locked: false,
-  biometric_enabled: false,
-  keychain_enabled: true,
-  mobile_background_grace_secs: 30,
-  android_flag_secure: true,
-};
 
 interface SecurityStoreState {
   status: SecurityStatus | null;
@@ -79,29 +60,6 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
 
   refreshStatus: async () => {
     set({ loading: true, error: null, isTauri: isTauriRuntime() });
-    if (!isTauriRuntime()) {
-      const previewStatus: SecurityStatus = {
-        initialized: false,
-        lock_state: "deep_locked",
-        pin_enabled: false,
-        pin_format: "digits6",
-        biometric_available: false,
-        lockout_until: null,
-        failed_pin_attempts: 0,
-        pin_disabled_require_master: false,
-        active_workspace_id: null,
-        policy: DEFAULT_POLICY,
-      };
-      set({
-        status: previewStatus,
-        loading: false,
-        initializedOnce: true,
-        error:
-          "当前处于浏览器预览模式（非 Tauri 原生环境），本地加密引擎不可用。请通过 Tauri 桌面/移动端启动 CloudNotes。",
-      });
-      return previewStatus;
-    }
-
     try {
       const status = await getSecurityStatus();
       set({
@@ -143,6 +101,7 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
   },
 
   lock: async (deep = false) => {
+    if (!isTauriRuntime()) deep = true;
     // Always flush pending debounced editor mutations before locking!
     await flushAllEditors();
     set({ loading: true, error: null });
@@ -155,6 +114,10 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
       });
     } catch (err) {
       set({ loading: false, error: formatAppError(err) });
+      if (!isTauriRuntime()) {
+        get().handleLockEvent({ lock_state: "deep_locked", reason: "lock_failed", lockout_until: null });
+        return;
+      }
       throw err;
     }
   },
@@ -189,7 +152,7 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
       set({ loading: false, error: formatAppError(err) });
       try {
         const latest = await getSecurityStatus();
-        set({ status: latest });
+        if (isTauriRuntime() || latest.lock_state !== "unlocked") set({ status: latest });
       } catch {
         // ignore
       }
@@ -253,6 +216,7 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
           lockout_until: event.lockout_until,
         },
         lastLockReason: event.reason,
+        onboardingActive: !isTauriRuntime() && event.lock_state !== "unlocked" ? false : get().onboardingActive,
       });
     }
     // Pull full fresh SecurityStatus in background

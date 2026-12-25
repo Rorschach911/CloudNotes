@@ -8,6 +8,7 @@ import type {
   PageExportFormat,
 } from "@cloudnotes/shared-types";
 import { Badge, Button, EmojiPicker, IconButton, Popover, useToast } from "@cloudnotes/ui";
+import { printWebPage } from "@/lib/web";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowUpDown,
@@ -40,6 +41,7 @@ import {
   deleteDatabaseRow,
   deleteDatabaseView,
   exportPageDocument,
+  isTauriRuntime,
   formatAppError,
   getDatabase,
   getDatabaseByPageId,
@@ -155,6 +157,7 @@ export function DatabaseView({
 
   // Dragging row id on Board view
   const [draggingRowId, setDraggingRowId] = useState<string | null>(null);
+  const printRef = useRef<HTMLDivElement>(null);
   const [exportingFormat, setExportingFormat] = useState<PageExportFormat | null>(null);
 
   const handleExportDatabase = async (format: PageExportFormat, close?: () => void) => {
@@ -171,12 +174,16 @@ export function DatabaseView({
       .replace(/[\\/:*?"<>|]/g, "_")
       .slice(0, 80);
     try {
-      const targetPath = await saveDialog({
+      if (!isTauriRuntime() && format === "pdf") {
+        printWebPage(printRef.current);
+        return;
+      }
+      const targetPath = isTauriRuntime() ? await saveDialog({
         title: `导出多维表为 ${filterName}`,
         defaultPath: `${safeTitle}.${ext}`,
         filters: [{ name: filterName, extensions: [ext] }],
-      });
-      if (!targetPath) return;
+      }) : "";
+      if (targetPath === null) return;
       setExportingFormat(format);
       const res = await exportPageDocument({
         workspace_id: workspaceId,
@@ -550,7 +557,7 @@ export function DatabaseView({
           : "flex h-full flex-col overflow-hidden bg-[var(--cn-bg-app)]"
       }
     >
-      <div className={inline ? "space-y-3" : "flex-1 overflow-y-auto px-6 py-6 sm:px-10"}>
+      <div ref={printRef} className={inline ? "space-y-3" : "flex-1 overflow-y-auto px-6 py-6 sm:px-10"}>
         <div className={inline ? "" : "mx-auto max-w-6xl space-y-4"}>
           {/* Database Header */}
           <div className="flex flex-wrap items-center gap-2">
@@ -654,7 +661,7 @@ export function DatabaseView({
                       className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[var(--cn-text-primary)] hover:bg-[var(--cn-bg-hover)]"
                     >
                       <Download size={14} className="text-[#dc2626]" />
-                      <span>PDF (.pdf)</span>
+                      <span>{isTauriRuntime() ? "PDF (.pdf)" : "打印 / 另存为 PDF"}</span>
                     </button>
                   </div>
                 )}
@@ -676,7 +683,7 @@ export function DatabaseView({
                   }).then((u) => setData((p) => (p ? { ...p, database: u } : p)));
                 }
               }}
-              placeholder="添加多维表描述（支持全库 SQLCipher 端到端加密）..."
+              placeholder={isTauriRuntime() ? "添加多维表描述（支持全库 SQLCipher 端到端加密）..." : "添加多维表描述…"}
               className="w-full border-0 bg-transparent text-xs text-[var(--cn-text-muted)] outline-none"
             />
           )}

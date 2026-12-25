@@ -20,7 +20,9 @@ pub mod windows_native;
 pub use blind_capture::{BlindCaptureEntry, BlindCaptureQueue};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use cn_core::{AppError, AppResult, LockMode, LockState, PinFormat, SecurityPolicy, SecurityStatus};
-pub use keyring_store::{CredentialStore, MemoryKeyringStore, OsKeyringStore, DEFAULT_KEYRING_SERVICE};
+pub use keyring_store::{CredentialStore, MemoryKeyringStore, DEFAULT_KEYRING_SERVICE};
+#[cfg(feature = "os-keyring")]
+pub use keyring_store::OsKeyringStore;
 pub use manager::{SecurityGuard, SecurityManager};
 pub use meta::{
     load_security_meta, save_security_meta, security_meta_path, SecurityMetaPayload,

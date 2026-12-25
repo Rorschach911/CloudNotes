@@ -1,0 +1,21 @@
+services:
+  cloudnotes:
+    image: ${CLOUDNOTES_IMAGE:-ghcr.io/rorschach911/cloudnotes:dev}
+    restart: unless-stopped
+    ports:
+      - "${CLOUDNOTES_LISTEN:-127.0.0.1:8080}:8080"
+    environment:
+      CLOUDNOTES_PASSWORD: ${CLOUDNOTES_PASSWORD:?Set a unique web access password}
+      CLOUDNOTES_KEY: ${CLOUDNOTES_KEY:?Set a permanent 32-byte hex key}
+      CLOUDNOTES_SECURE_COOKIE: "${CLOUDNOTES_SECURE_COOKIE:-false}"
+    volumes:
+      - cloudnotes-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  cloudnotes-data:

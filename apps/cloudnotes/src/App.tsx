@@ -1,6 +1,7 @@
 import { ToastProvider, useToast } from "@cloudnotes/ui";
 import { Loader2 } from "lucide-react";
 import React, { useEffect } from "react";
+import { WebSession, useWebLock } from "@/features/lock/WebSession";
 import { LockScreen } from "@/features/lock/LockScreen";
 import { OnboardingWizard } from "@/features/lock/OnboardingWizard";
 import { CommandPalette } from "@/features/modals/CommandPalette";
@@ -14,6 +15,7 @@ import { emitPageBlocksSynced, flushAllEditors } from "@/lib/editorRegistry";
 import { useGlobalShortcuts, useResponsiveMobile, useThemeSync } from "@/lib/hooks";
 import {
   formatAppError,
+  isTauriRuntime,
   onOpenQuickCapture,
   onPageBlocksSynced,
   onPageTreeChanged,
@@ -29,7 +31,8 @@ import { useWorkspaceStore } from "@/stores/workspaceStore";
 function CloudNotesAppInner() {
   const { pushToast } = useToast();
   const isMobile = useResponsiveMobile();
-  useThemeSync();
+  useWebLock();
+  const bootstrapError = useSecurityStore((s) => s.error);
 
   const status = useSecurityStore((s) => s.status);
   const initializedOnce = useSecurityStore((s) => s.initializedOnce);
@@ -50,6 +53,10 @@ function CloudNotesAppInner() {
   const isUnlockedWorkspaceReady = Boolean(
     status && status.initialized && !onboardingActive && status.lock_state === "unlocked",
   );
+
+  useEffect(() => {
+    if (!isTauriRuntime()) document.title = isUnlockedWorkspaceReady ? "CloudNotes" : "CloudNotes - 已锁定";
+  }, [isUnlockedWorkspaceReady]);
 
   // Register global keyboard shortcuts only when unlocked
   useGlobalShortcuts(isUnlockedWorkspaceReady);
@@ -136,6 +143,8 @@ function CloudNotesAppInner() {
   useEffect(() => {
     if (!isUnlockedWorkspaceReady) {
       clearAllDecryptedState();
+      useUiStore.getState().setActiveTocHeadings([]);
+      useUiStore.getState().setActiveWordStats({ words: 0, chars: 0, blocks: 0 });
       clearAllTabs();
       closeAllModals();
       return;
@@ -180,10 +189,19 @@ function CloudNotesAppInner() {
   if (!initializedOnce || !status) {
     return (
       <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-[var(--cn-bg-app)]">
-        <Loader2 size={26} className="animate-spin text-[var(--cn-accent)]" />
-        <div className="text-sm text-[var(--cn-text-secondary)]">
-          正在连接 CloudNotes 本地零知识加密引擎...
-        </div>
+        {bootstrapError ? (
+          <>
+            <p role="alert" className="text-sm text-[var(--cn-danger)]">{bootstrapError}</p>
+            <button type="button" onClick={() => void refreshStatus()}>重试</button>
+          </>
+        ) : (
+          <>
+            <Loader2 size={26} className="animate-spin text-[var(--cn-accent)]" />
+            <div className="text-sm text-[var(--cn-text-secondary)]">
+              {isTauriRuntime() ? "正在连接 CloudNotes 本地零知识加密引擎..." : "正在连接 CloudNotes 服务器…"}
+            </div>
+          </>
+        )}
       </div>
     );
   }
@@ -255,11 +273,11 @@ class AppErrorBoundary extends React.Component<
 }
 
 export default function App() {
+  useThemeSync();
+  const app = <ToastProvider><CloudNotesAppInner /></ToastProvider>;
   return (
     <AppErrorBoundary>
-      <ToastProvider>
-        <CloudNotesAppInner />
-      </ToastProvider>
+      {isTauriRuntime() ? app : <WebSession>{app}</WebSession>}
     </AppErrorBoundary>
   );
 }
