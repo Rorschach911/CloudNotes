@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { Editor } from "@tiptap/react";
 import type { PageNode } from "@cloudnotes/shared-types";
 import { CornerDownRight, FilePlus2 } from "lucide-react";
@@ -40,6 +40,7 @@ export function LinkAutocompletePopup({
 }: LinkAutocompletePopupProps) {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [remoteBlocks, setRemoteBlocks] = useState<BlockCandidate[]>([]);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -201,10 +202,22 @@ export function LinkAutocompletePopup({
     return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, [trigger, selectedIndex, totalOptions, pageMatches, localBlockCandidates, canCreatePage]);
 
+  useEffect(() => {
+    if (!trigger) return;
+    const handleOutsideMouseDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideMouseDown, true);
+    return () => document.removeEventListener("mousedown", handleOutsideMouseDown, true);
+  }, [trigger, onClose]);
+
   if (!trigger) return null;
 
   return (
     <div
+      ref={menuRef}
       className="cn-link-popup"
       style={{ top: trigger.coords.top, left: trigger.coords.left }}
       onMouseDown={(e) => e.preventDefault()}

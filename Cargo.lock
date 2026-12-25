@@ -793,6 +793,7 @@ dependencies = [
 name = "cn-port"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "cn-core",
  "cn-crypto",
  "cn-storage",

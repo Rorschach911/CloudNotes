@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Node,
   NodeViewContent,
@@ -11,9 +11,28 @@ import { EmojiPicker, WOLAI_HIGHLIGHT_COLORS, getHighlightBgVar } from "@cloudno
 
 function CalloutBlockView({ node, updateAttributes, editor }: NodeViewProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
+  const pickerWrapRef = useRef<HTMLDivElement>(null);
   const icon = String(node.attrs.icon ?? "💡");
   const bgColor = String(node.attrs.bgColor ?? "blue");
   const bgVar = getHighlightBgVar(bgColor) ?? "var(--cn-hl-blue)";
+
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (pickerWrapRef.current && !pickerWrapRef.current.contains(e.target as globalThis.Node)) {
+        setPickerOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPickerOpen(false);
+    };
+    document.addEventListener("mousedown", handleOutside, true);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside, true);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [pickerOpen]);
 
   return (
     <NodeViewWrapper
@@ -21,7 +40,7 @@ function CalloutBlockView({ node, updateAttributes, editor }: NodeViewProps) {
       data-block-id={node.attrs.blockId}
       style={{ backgroundColor: bgVar }}
     >
-      <div className="cn-callout-icon-wrap" contentEditable={false}>
+      <div ref={pickerWrapRef} className="cn-callout-icon-wrap" contentEditable={false}>
         <button
           type="button"
           className="cn-callout-icon-btn"

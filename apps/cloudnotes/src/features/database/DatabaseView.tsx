@@ -5,16 +5,21 @@ import type {
   DatabaseRowItem,
   DatabaseViewDef,
   DatabaseViewType,
+  PageExportFormat,
 } from "@cloudnotes/shared-types";
 import { Badge, Button, EmojiPicker, IconButton, Popover, useToast } from "@cloudnotes/ui";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowUpDown,
   Calendar as CalendarIcon,
   ChevronLeft,
   ChevronRight,
   Columns3,
+  Download,
   Eye,
   EyeOff,
+  FileCode2,
+  FileText,
   Filter,
   LayoutGrid,
   List as ListIcon,
@@ -34,6 +39,7 @@ import {
   deleteDatabaseField,
   deleteDatabaseRow,
   deleteDatabaseView,
+  exportPageDocument,
   formatAppError,
   getDatabase,
   getDatabaseByPageId,
@@ -149,6 +155,50 @@ export function DatabaseView({
 
   // Dragging row id on Board view
   const [draggingRowId, setDraggingRowId] = useState<string | null>(null);
+  const [exportingFormat, setExportingFormat] = useState<PageExportFormat | null>(null);
+
+  const handleExportDatabase = async (format: PageExportFormat, close?: () => void) => {
+    if (!data?.database.page_id) return;
+    close?.();
+    const ext = format === "markdown" ? "md" : format === "docx" ? "docx" : "pdf";
+    const filterName =
+      format === "markdown"
+        ? "Markdown 文档"
+        : format === "docx"
+          ? "Word 文档 (.docx)"
+          : "PDF 文档 (.pdf)";
+    const safeTitle = (titleDraft.trim() || data.database.title || "多维表")
+      .replace(/[\\/:*?"<>|]/g, "_")
+      .slice(0, 80);
+    try {
+      const targetPath = await saveDialog({
+        title: `导出多维表为 ${filterName}`,
+        defaultPath: `${safeTitle}.${ext}`,
+        filters: [{ name: filterName, extensions: [ext] }],
+      });
+      if (!targetPath) return;
+      setExportingFormat(format);
+      const res = await exportPageDocument({
+        workspace_id: workspaceId,
+        page_id: data.database.page_id,
+        format,
+        output_file_path: targetPath,
+      });
+      pushToast({
+        title: `多维表已导出为 ${ext.toUpperCase()}`,
+        description: res.output_path,
+        variant: "success",
+      });
+    } catch (err) {
+      pushToast({
+        title: `导出 ${ext.toUpperCase()} 失败`,
+        description: formatAppError(err),
+        variant: "error",
+      });
+    } finally {
+      setExportingFormat(null);
+    }
+  };
 
   const loadData = useCallback(
     async (silent = false) => {
@@ -566,6 +616,50 @@ export function DatabaseView({
             <Badge variant="default" size="sm">
               {filteredRows.length} 条记录
             </Badge>
+
+            {!inline && data.database.page_id && (
+              <Popover
+                placement="bottom-end"
+                trigger={
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    loading={exportingFormat !== null}
+                    leftIcon={<Download size={13} />}
+                  >
+                    导出
+                  </Button>
+                }
+                content={(close) => (
+                  <div className="w-44 space-y-1 p-1.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => void handleExportDatabase("markdown", close)}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[var(--cn-text-primary)] hover:bg-[var(--cn-bg-hover)]"
+                    >
+                      <FileCode2 size={14} className="text-[var(--cn-accent)]" />
+                      <span>Markdown (.md)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleExportDatabase("docx", close)}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[var(--cn-text-primary)] hover:bg-[var(--cn-bg-hover)]"
+                    >
+                      <FileText size={14} className="text-[#2563eb]" />
+                      <span>Word (.docx)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleExportDatabase("pdf", close)}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[var(--cn-text-primary)] hover:bg-[var(--cn-bg-hover)]"
+                    >
+                      <Download size={14} className="text-[#dc2626]" />
+                      <span>PDF (.pdf)</span>
+                    </button>
+                  </div>
+                )}
+              />
+            )}
           </div>
 
           {!inline && (

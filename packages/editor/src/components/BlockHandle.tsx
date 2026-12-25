@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { Editor } from "@tiptap/react";
 import type { BlockColorKey } from "@cloudnotes/shared-types";
 import { HighlightColorPicker } from "@cloudnotes/ui";
@@ -16,6 +16,11 @@ import {
   Trash2,
 } from "lucide-react";
 import { ulid } from "ulid";
+import {
+  filterSlashMenuItems,
+  type SlashActionContext,
+  type SlashMenuItem,
+} from "./slashMenuItems";
 
 interface HoveredBlockInfo {
   index: number;
@@ -30,6 +35,7 @@ export interface BlockHandleProps {
   pageId: string;
   onCopyBlockLink?: (pageId: string, blockId: string) => void;
   onZoomBlock?: (blockId: string | null) => void;
+  actionContext?: SlashActionContext;
 }
 
 export function BlockHandle({
@@ -38,12 +44,51 @@ export function BlockHandle({
   pageId,
   onCopyBlockLink,
   onZoomBlock,
+  actionContext,
 }: BlockHandleProps) {
   const [hovered, setHovered] = useState<HoveredBlockInfo | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [insertMenuOpen, setInsertMenuOpen] = useState(false);
+  const [insertQuery, setInsertQuery] = useState("");
+  const [insertSelectedIdx, setInsertSelectedIdx] = useState(0);
   const [subMenu, setSubMenu] = useState<"none" | "turnInto" | "color">("none");
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dropLineTop, setDropLineTop] = useState<number | null>(null);
+  const gutterRef = useRef<HTMLDivElement>(null);
+
+  const insertItems = useMemo(() => filterSlashMenuItems(insertQuery), [insertQuery]);
+
+  useEffect(() => {
+    setInsertSelectedIdx(0);
+  }, [insertQuery]);
+
+  const anyMenuOpen = menuOpen || insertMenuOpen;
+
+  useEffect(() => {
+    if (!anyMenuOpen) return;
+    const handleOutsideMouseDown = (e: MouseEvent) => {
+      if (gutterRef.current && !gutterRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+        setInsertMenuOpen(false);
+        setSubMenu("none");
+        setInsertQuery("");
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMenuOpen(false);
+        setInsertMenuOpen(false);
+        setSubMenu("none");
+        setInsertQuery("");
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideMouseDown, true);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleOutsideMouseDown, true);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [anyMenuOpen]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -74,13 +119,13 @@ export function BlockHandle({
     };
 
     const onMouseMove = (e: MouseEvent) => {
-      if (menuOpen) return;
+      if (anyMenuOpen) return;
       const hit = findTopLevelBlockAtY(e.clientY);
       if (hit) setHovered(hit);
     };
 
     const onMouseLeave = () => {
-      if (!menuOpen) setHovered(null);
+      if (!anyMenuOpen) setHovered(null);
     };
 
     const onDragOver = (e: DragEvent) => {
@@ -111,7 +156,7 @@ export function BlockHandle({
       container.removeEventListener("dragover", onDragOver);
       container.removeEventListener("drop", onDrop);
     };
-  }, [editor, containerRef, menuOpen, dragIndex]);
+  }, [editor, containerRef, anyMenuOpen, dragIndex]);
 
   const reorderTopLevelBlock = (fromIdx: number, toIdx: number) => {
     const doc = editor.state.doc;
@@ -146,7 +191,9 @@ export function BlockHandle({
     for (let i = 0; i < hovered.index; i++) pos += doc.child(i).nodeSize;
     fn(doc.child(hovered.index), pos, hovered.index);
     setMenuOpen(false);
+    setInsertMenuOpen(false);
     setSubMenu("none");
+    setInsertQuery("");
   };
 
   const handleDuplicate = () => {
@@ -178,17 +225,22 @@ export function BlockHandle({
     });
   };
 
-  const handleInsertBelow = () => {
+  const handleInsertSlashItemBelow = (item: SlashMenuItem) => {
     withHoveredNode((node, pos) => {
+      const insertPos = pos + node.nodeSize;
       editor
         .chain()
         .focus()
-        .insertContentAt(pos + node.nodeSize, {
+        .insertContentAt(insertPos, {
           type: "paragraph",
           attrs: { blockId: ulid() },
         })
-        .setTextSelection(pos + node.nodeSize + 1)
+        .setTextSelection(insertPos + 1)
         .run();
+
+      if (item.id !== "paragraph") {
+        item.action(editor, actionContext);
+      }
     });
   };
 
@@ -278,6 +330,7 @@ export function BlockHandle({
       )}
 
       <div
+        ref={gutterRef}
         className="cn-block-handle-gutter"
         style={{ top: hovered.top }}
         onMouseDown={(e) => e.stopPropagation()}
@@ -285,8 +338,14 @@ export function BlockHandle({
         <button
           type="button"
           className="cn-handle-btn"
-          title="在下方插入新块"
-          onClick={handleInsertBelow}
+          title="在下方插入新块（支持表格、多维表、代码块、附件等全部格式）"
+          aria-label="在下方插入新块"
+          onClick={() => {
+            setMenuOpen(false);
+            setSubMenu("none");
+            setInsertQuery("");
+            setInsertMenuOpen((v) => !v);
+          }}
         >
           <Plus size={14} />
         </button>
@@ -306,12 +365,99 @@ export function BlockHandle({
             setDropLineTop(null);
           }}
           onClick={() => {
+            setInsertMenuOpen(false);
+            setInsertQuery("");
             setMenuOpen((v) => !v);
             setSubMenu("none");
           }}
         >
           <GripVertical size={14} />
         </button>
+
+        {insertMenuOpen && (
+          <div
+            className="cn-slash-menu"
+            style={{
+              position: "absolute",
+              top: 28,
+              left: 0,
+              width: 324,
+              zIndex: 60,
+            }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="cn-slash-menu-header">
+              <span>在下方新增块</span>
+              <span className="cn-slash-menu-hint">支持中文与拼音（如 bg / dwb / dm）</span>
+            </div>
+            <div style={{ padding: "6px 8px", borderBottom: "1px solid var(--cn-border)" }}>
+              <input
+                type="text"
+                autoFocus
+                value={insertQuery}
+                onChange={(e) => setInsertQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setInsertSelectedIdx((prev) =>
+                      insertItems.length > 0 ? (prev + 1) % insertItems.length : 0,
+                    );
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setInsertSelectedIdx((prev) =>
+                      insertItems.length > 0
+                        ? (prev - 1 + insertItems.length) % insertItems.length
+                        : 0,
+                    );
+                  } else if (e.key === "Enter") {
+                    if (insertItems[insertSelectedIdx]) {
+                      e.preventDefault();
+                      handleInsertSlashItemBelow(insertItems[insertSelectedIdx]);
+                    }
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    setInsertMenuOpen(false);
+                    setInsertQuery("");
+                  }
+                }}
+                placeholder="筛选块类型（表格、多维表、代码块、图片...）"
+                style={{
+                  width: "100%",
+                  height: 28,
+                  padding: "0 8px",
+                  fontSize: 12,
+                  borderRadius: 6,
+                  border: "1px solid var(--cn-border)",
+                  background: "var(--cn-bg-subtle)",
+                  color: "var(--cn-text-primary)",
+                  outline: "none",
+                }}
+              />
+            </div>
+            {insertItems.length === 0 ? (
+              <div className="cn-slash-menu-empty">未找到匹配的块类型</div>
+            ) : (
+              <div className="cn-slash-menu-list" style={{ maxHeight: 300 }}>
+                {insertItems.map((item, idx) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`cn-slash-menu-item ${idx === insertSelectedIdx ? "cn-slash-menu-item--active" : ""}`}
+                    onMouseEnter={() => setInsertSelectedIdx(idx)}
+                    onClick={() => handleInsertSlashItemBelow(item)}
+                  >
+                    <span className="cn-slash-item-icon">{item.icon}</span>
+                    <span className="cn-slash-item-text">
+                      <span className="cn-slash-item-label">{item.label}</span>
+                      <span className="cn-slash-item-desc">{item.description}</span>
+                    </span>
+                    <span className="cn-slash-item-cat">{item.category}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {menuOpen && (
           <div className="cn-block-action-menu" onMouseDown={(e) => e.stopPropagation()}>

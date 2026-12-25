@@ -1,6 +1,22 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum PageExportFormat {
+    Markdown,
+    Docx,
+    Pdf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ExportPageInput {
+    pub workspace_id: String,
+    pub page_id: String,
+    pub format: PageExportFormat,
+    pub output_file_path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct ExportMarkdownInput {
     pub workspace_id: String,

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { BubbleMenu, type Editor } from "@tiptap/react";
 import { HighlightColorPicker, getHighlightBgVar, getTextColorVar } from "@cloudnotes/ui";
 import {
@@ -24,6 +24,19 @@ export function FloatingBubbleMenu({
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkUrl, setLinkUrl] = useState("");
   const [colorOpen, setColorOpen] = useState(false);
+  const bubbleRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!linkOpen && !colorOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (bubbleRef.current && !bubbleRef.current.contains(e.target as Node)) {
+        setLinkOpen(false);
+        setColorOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutside, true);
+    return () => document.removeEventListener("mousedown", handleOutside, true);
+  }, [linkOpen, colorOpen]);
 
   const applyLink = () => {
     const trimmed = linkUrl.trim();
@@ -58,6 +71,7 @@ export function FloatingBubbleMenu({
       }}
       className="cn-bubble-menu"
     >
+      <div ref={bubbleRef}>
       <div className="cn-bubble-row" onMouseDown={(e) => e.preventDefault()}>
         <button
           type="button"
@@ -188,6 +202,7 @@ export function FloatingBubbleMenu({
           />
         </div>
       )}
+      </div>
     </BubbleMenu>
   );
 }

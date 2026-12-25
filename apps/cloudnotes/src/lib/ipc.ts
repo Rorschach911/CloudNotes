@@ -16,6 +16,7 @@ import type {
   DatabaseMeta,
   DatabaseRowItem,
   DatabaseViewDef,
+  ExportPageInput,
   ExportResult,
   FolderItemsResponse,
   ImportResult,
@@ -496,6 +497,10 @@ export function getSyncStatus(workspaceId: string): Promise<SyncStatus> {
 
 export function exportMarkdown(input: ExportMarkdownInput): Promise<ExportResult> {
   return safeInvoke<ExportResult>("export_markdown", { input });
+}
+
+export function exportPageDocument(input: ExportPageInput): Promise<ExportResult> {
+  return safeInvoke<ExportResult>("export_page_document", { input });
 }
 
 export function exportVaultBackup(input: ExportVaultBackupInput): Promise<ExportResult> {

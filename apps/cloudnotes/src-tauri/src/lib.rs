@@ -73,6 +73,7 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         trigger_sync,
         get_sync_status,
         export_markdown,
+        export_page_document,
         export_vault_backup,
         import_markdown_folder,
         import_notion_zip,

@@ -7,9 +7,10 @@
 use std::sync::Arc;
 
 use cn_core::{
-    AppError, AppResult, ExportMarkdownInput, ExportResult, ExportVaultBackupInput, ImportInput,
-    ImportResult, PageTreeChangedEvent, SyncConfigInput, SyncProgressEvent, SyncProviderKind,
-    SyncReport, SyncStateKind, SyncStatus, EVENT_PAGE_TREE_CHANGED, EVENT_SYNC_PROGRESS,
+    AppError, AppResult, ExportMarkdownInput, ExportPageInput, ExportResult,
+    ExportVaultBackupInput, ImportInput, ImportResult, PageTreeChangedEvent, SyncConfigInput,
+    SyncProgressEvent, SyncProviderKind, SyncReport, SyncStateKind, SyncStatus,
+    EVENT_PAGE_TREE_CHANGED, EVENT_SYNC_PROGRESS,
 };
 use cn_storage::CnCryptoBlobCipher;
 use cn_sync::{
@@ -265,6 +266,19 @@ pub async fn export_markdown(
     }
     let cipher = CnCryptoBlobCipher::new(keys);
     cn_port::export_markdown(&db, &ws_dir, &cipher, &input)
+}
+
+#[tauri::command]
+pub async fn export_page_document(
+    core: State<'_, Arc<AppCoreService>>,
+    input: ExportPageInput,
+) -> AppResult<ExportResult> {
+    let (db, keys, ws_dir) = core.get_or_open_db(&input.workspace_id)?;
+    if input.output_file_path.trim().is_empty() {
+        return Err(AppError::InvalidInput("导出文件路径不能为空".to_string()));
+    }
+    let cipher = CnCryptoBlobCipher::new(keys);
+    cn_port::export_page_document(&db, &ws_dir, &cipher, &input)
 }
 
 #[tauri::command]

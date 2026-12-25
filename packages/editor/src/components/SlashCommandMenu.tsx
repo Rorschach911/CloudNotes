@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { Editor } from "@tiptap/react";
 import {
   filterSlashMenuItems,
@@ -27,6 +27,7 @@ export function SlashCommandMenu({
   actionContext,
 }: SlashCommandMenuProps) {
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   const items = useMemo(
     () => (trigger ? filterSlashMenuItems(trigger.query) : []),
@@ -76,10 +77,22 @@ export function SlashCommandMenu({
     return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, [trigger, items, selectedIndex]);
 
+  useEffect(() => {
+    if (!trigger?.active) return;
+    const handleOutsideMouseDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideMouseDown, true);
+    return () => document.removeEventListener("mousedown", handleOutsideMouseDown, true);
+  }, [trigger?.active, onClose]);
+
   if (!trigger?.active) return null;
 
   return (
     <div
+      ref={menuRef}
       className="cn-slash-menu"
       style={{
         top: trigger.coords.top,

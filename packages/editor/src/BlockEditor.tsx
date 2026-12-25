@@ -238,6 +238,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
   const [linkTrigger, setLinkTrigger] = useState<LinkTriggerState | null>(null);
   const [emojiTrigger, setEmojiTrigger] = useState<EmojiTriggerState | null>(null);
   const [zoomedBlockId, setZoomedBlockId] = useState<string | null>(null);
+  const dismissedTriggerKeyRef = useRef<string | null>(null);
 
   const effectiveReadOnly = readOnly || Boolean(pageProps?.read_only_lock);
 
@@ -395,6 +396,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
         const json = ed.getJSON();
         queueRef.current?.schedule(json);
         onTocChangeRef.current?.(extractTocHeadings(json));
+        dismissedTriggerKeyRef.current = null;
         const { slash, link, emoji } = detectTriggers(ed);
         setSlashTrigger(slash);
         setLinkTrigger(link);
@@ -402,6 +404,19 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
       },
       onSelectionUpdate({ editor: ed }) {
         const { slash, link, emoji } = detectTriggers(ed);
+        const key = slash
+          ? `slash:${slash.range.from}:${slash.range.to}`
+          : link
+            ? `link:${link.mode}:${link.range.from}:${link.range.to}`
+            : emoji
+              ? `emoji:${emoji.range.from}:${emoji.range.to}`
+              : null;
+        if (key && key === dismissedTriggerKeyRef.current) {
+          setSlashTrigger(null);
+          setLinkTrigger(null);
+          setEmojiTrigger(null);
+          return;
+        }
         setSlashTrigger(slash);
         setLinkTrigger(link);
         setEmojiTrigger(emoji);
@@ -647,6 +662,10 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
                 pageId={pageId}
                 onCopyBlockLink={onCopyBlockLink}
                 onZoomBlock={setZoomedBlockId}
+                actionContext={{
+                  onCreateInlineDatabase,
+                  onOpenEmojiPicker: handleOpenEmojiPickerAtCursor,
+                }}
               />
             )}
           </div>
@@ -667,7 +686,10 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
               <SlashCommandMenu
                 editor={editor}
                 trigger={slashTrigger}
-                onClose={() => setSlashTrigger(null)}
+                onClose={() => {
+                  dismissedTriggerKeyRef.current = `slash:${slashTrigger.range.from}:${slashTrigger.range.to}`;
+                  setSlashTrigger(null);
+                }}
                 actionContext={{
                   onCreateInlineDatabase,
                   onOpenEmojiPicker: handleOpenEmojiPickerAtCursor,
@@ -683,7 +705,10 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
                 trigger={linkTrigger}
                 onCreateLinkedPage={onCreateLinkedPage}
                 onSearchBlocks={onSearchBlocks}
-                onClose={() => setLinkTrigger(null)}
+                onClose={() => {
+                  dismissedTriggerKeyRef.current = `link:${linkTrigger.mode}:${linkTrigger.range.from}:${linkTrigger.range.to}`;
+                  setLinkTrigger(null);
+                }}
               />
             )}
 
@@ -691,7 +716,10 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
               <EmojiAutocompletePopup
                 editor={editor}
                 trigger={emojiTrigger}
-                onClose={() => setEmojiTrigger(null)}
+                onClose={() => {
+                  dismissedTriggerKeyRef.current = `emoji:${emojiTrigger.range.from}:${emojiTrigger.range.to}`;
+                  setEmojiTrigger(null);
+                }}
               />
             )}
           </div>

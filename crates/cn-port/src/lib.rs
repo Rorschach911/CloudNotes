@@ -8,6 +8,7 @@
 
 pub mod backup;
 pub mod export_md;
+pub mod export_page;
 pub mod import_md;
 pub mod import_notion;
 pub mod md_parser;
@@ -18,10 +19,11 @@ pub use backup::{
     BACKUP_FORMAT_VERSION,
 };
 pub use cn_core::{
-    AppError, AppResult, ExportMarkdownInput, ExportResult, ExportVaultBackupInput, ImportInput,
-    ImportResult,
+    AppError, AppResult, ExportMarkdownInput, ExportPageInput, ExportResult,
+    ExportVaultBackupInput, ImportInput, ImportResult, PageExportFormat,
 };
 pub use export_md::export_markdown;
+pub use export_page::export_page_document;
 pub use import_md::import_markdown_folder;
 pub use import_notion::import_notion_zip;
 pub use util::{sanitize_filename, strip_notion_id};

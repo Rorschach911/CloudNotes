@@ -402,6 +402,15 @@ export interface SyncReport {
   completed_at: number;
 }
 
+export type PageExportFormat = "markdown" | "docx" | "pdf";
+
+export interface ExportPageInput {
+  workspace_id: string;
+  page_id: string;
+  format: PageExportFormat;
+  output_file_path: string;
+}
+
 export interface ExportResult {
   output_path: string;
   pages_exported: number;

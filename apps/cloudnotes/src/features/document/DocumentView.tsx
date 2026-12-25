@@ -8,14 +8,19 @@ import type {
   BlockPreview,
   BlockRecord,
   EditorUploadResult,
+  PageExportFormat,
   PageMeta,
   PageProps,
   TocHeadingItem,
 } from "@cloudnotes/shared-types";
 import { Badge, Button, EmojiPicker, IconButton, Popover, useToast } from "@cloudnotes/ui";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   Camera,
   Columns2,
+  Download,
+  FileCode2,
+  FileText,
   Hash,
   Image as ImageIcon,
   Loader2,
@@ -42,6 +47,7 @@ import {
   applyBlockMutations,
   createDatabase,
   createPageSnapshot,
+  exportPageDocument,
   formatAppError,
   getBlockPreview,
   getPageBlocks,
@@ -127,6 +133,7 @@ export function DocumentView({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [savingSnapshot, setSavingSnapshot] = useState(false);
+  const [exportingFormat, setExportingFormat] = useState<PageExportFormat | null>(null);
 
   // New tag creation inside popover
   const [newTagName, setNewTagName] = useState("");
@@ -366,6 +373,52 @@ export function DocumentView({
       pushToast({ title: "创建快照失败", description: formatAppError(err), variant: "error" });
     } finally {
       setSavingSnapshot(false);
+    }
+  };
+
+  const handleExportPage = async (format: PageExportFormat, close?: () => void) => {
+    if (!pageMeta) return;
+    close?.();
+    const ext = format === "markdown" ? "md" : format === "docx" ? "docx" : "pdf";
+    const filterName =
+      format === "markdown"
+        ? "Markdown 文档"
+        : format === "docx"
+          ? "Word 文档 (.docx)"
+          : "PDF 文档 (.pdf)";
+    const safeTitle = (titleDraft.trim() || pageMeta.title || "未命名文档")
+      .replace(/[\\/:*?"<>|]/g, "_")
+      .slice(0, 80);
+
+    try {
+      await editorRef.current?.flushNow();
+      const targetPath = await saveDialog({
+        title: `导出为 ${filterName}`,
+        defaultPath: `${safeTitle}.${ext}`,
+        filters: [{ name: filterName, extensions: [ext] }],
+      });
+      if (!targetPath) return;
+
+      setExportingFormat(format);
+      const res = await exportPageDocument({
+        workspace_id: workspaceId,
+        page_id: pageId,
+        format,
+        output_file_path: targetPath,
+      });
+      pushToast({
+        title: `已导出为 ${ext.toUpperCase()}`,
+        description: res.output_path,
+        variant: "success",
+      });
+    } catch (err) {
+      pushToast({
+        title: `导出 ${ext.toUpperCase()} 失败`,
+        description: formatAppError(err),
+        variant: "error",
+      });
+    } finally {
+      setExportingFormat(null);
     }
   };
 
@@ -707,6 +760,59 @@ export function DocumentView({
               只读锁定
             </Badge>
           )}
+          <Popover
+            placement="bottom-end"
+            trigger={
+              <Button
+                variant="ghost"
+                size="sm"
+                loading={exportingFormat !== null}
+                leftIcon={<Download size={13} />}
+              >
+                {!isMobile && "导出"}
+              </Button>
+            }
+            content={(close) => (
+              <div className="w-48 space-y-1 p-1.5 text-xs">
+                <div className="px-2 py-1 text-[11px] font-semibold text-[var(--cn-text-muted)]">
+                  导出当前文档
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleExportPage("markdown", close)}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[var(--cn-text-primary)] hover:bg-[var(--cn-bg-hover)]"
+                >
+                  <FileCode2 size={14} className="text-[var(--cn-accent)]" />
+                  <div>
+                    <div className="font-medium">Markdown (.md)</div>
+                    <div className="text-[10.5px] text-[var(--cn-text-muted)]">保留格式、表格与附件</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExportPage("docx", close)}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[var(--cn-text-primary)] hover:bg-[var(--cn-bg-hover)]"
+                >
+                  <FileText size={14} className="text-[#2563eb]" />
+                  <div>
+                    <div className="font-medium">Word (.docx)</div>
+                    <div className="text-[10.5px] text-[var(--cn-text-muted)]">原生 Office 兼容格式</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExportPage("pdf", close)}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[var(--cn-text-primary)] hover:bg-[var(--cn-bg-hover)]"
+                >
+                  <Download size={14} className="text-[#dc2626]" />
+                  <div>
+                    <div className="font-medium">PDF (.pdf)</div>
+                    <div className="text-[10.5px] text-[var(--cn-text-muted)]">高清排版打印格式</div>
+                  </div>
+                </button>
+              </div>
+            )}
+          />
           <Button
             variant="ghost"
             size="sm"
