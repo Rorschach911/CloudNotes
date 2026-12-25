@@ -11,6 +11,7 @@ pub mod state;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use cn_mcp::{McpBackend, McpServerHandle};
 use cn_security::SystemLockEvent;
 use tauri::{Manager, RunEvent, WindowEvent};
 use tauri_specta::{collect_commands, Builder};
@@ -75,6 +76,26 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         export_vault_backup,
         import_markdown_folder,
         import_notion_zip,
+        // [Unlocked] Multi-View Databases
+        list_databases,
+        get_database,
+        get_database_by_page_id,
+        get_row_database_context,
+        create_database,
+        update_database,
+        create_database_field,
+        update_database_field,
+        delete_database_field,
+        create_database_view,
+        update_database_view,
+        delete_database_view,
+        create_database_row,
+        update_database_row,
+        delete_database_row,
+        // [Unlocked] Local MCP Server
+        get_mcp_status,
+        update_mcp_config,
+        regenerate_mcp_token,
     ])
 }
 
@@ -119,7 +140,22 @@ pub fn run() {
                 AppCoreService::open_production(data_dir)
                     .map_err(|e| std::io::Error::other(e.to_string()))?,
             );
+            let mcp_cfg = core
+                .load_mcp_config()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let mcp_backend: Arc<dyn McpBackend> = core.clone();
+            let mcp_handle = Arc::new(McpServerHandle::new(mcp_cfg.clone(), mcp_backend));
             app.manage(Arc::clone(&core));
+            app.manage(Arc::clone(&mcp_handle));
+
+            if mcp_cfg.enabled {
+                let handle_clone = Arc::clone(&mcp_handle);
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = handle_clone.apply_config(mcp_cfg).await {
+                        tracing::warn!("Failed to auto-start local MCP server: {err}");
+                    }
+                });
+            }
 
             desktop_native::sync_window_privacy(app.handle(), &core);
             desktop_native::start_security_monitors(app.handle().clone(), Arc::clone(&core));
@@ -147,6 +183,9 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            if let Some(mcp) = app_handle.try_state::<Arc<McpServerHandle>>() {
+                mcp.stop();
+            }
             if let Some(core) = app_handle.try_state::<Arc<AppCoreService>>() {
                 core.close_all_dbs_and_wipe_temps();
             }
@@ -660,7 +699,153 @@ mod tests {
 
     #[test]
     fn test_specta_builder_registers_all_commands() {
-        // Ensures tauri-specta command collection compiles cleanly with all 47 commands.
+        // Ensures tauri-specta command collection compiles cleanly with all 65 commands.
         let _builder = build_specta_builder();
+    }
+
+    #[tokio::test]
+    async fn test_real_app_core_mcp_server_and_database_e2e() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, core, _clock) = build_test_core();
+        let core = Arc::new(core);
+        let init = core
+            .init_master_security(InitMasterSecurityInput {
+                master_password: "StrongPassword#2026!".to_string(),
+                pin_code: Some("246810".to_string()),
+                pin_format: Some(PinFormat::Digits6),
+                initial_workspace_name: Some("MCP Space".to_string()),
+                enable_biometric: false,
+                enable_keychain: false,
+            })
+            .unwrap();
+        let ws_id = init.default_workspace_id;
+
+        // Create a multi-view database inside AppCoreService
+        let db = core
+            .create_database(cn_core::CreateDatabaseInput {
+                workspace_id: ws_id.clone(),
+                parent_id: None,
+                page_id: None,
+                title: "🚀 产品待办多维表".to_string(),
+                icon: Some("🚀".to_string()),
+                description: Some("供 MCP 读写测试".to_string()),
+                is_inline: false,
+                auto_id_prefix: Some("PRD".to_string()),
+            })
+            .unwrap();
+
+        let mut cfg = core.load_mcp_config().unwrap();
+        cfg.enabled = true;
+        cfg.port = 0; // Let OS pick a free ephemeral loopback port
+        let token = cfg.auth_token.clone();
+
+        let backend: Arc<dyn McpBackend> = core.clone();
+        let handle = Arc::new(McpServerHandle::new(cfg.clone(), backend));
+        let status = handle.apply_config(cfg).await.unwrap();
+        assert!(status.running);
+        let port: u16 = status
+            .endpoint_url
+            .trim_start_matches("http://127.0.0.1:")
+            .trim_end_matches("/mcp")
+            .parse()
+            .unwrap();
+
+        async fn post_mcp(port: u16, token: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let payload = serde_json::to_string(&body).unwrap();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            let resp_str = String::from_utf8_lossy(&buf);
+            let (head, body_str) = resp_str.split_once("\r\n\r\n").unwrap();
+            let status_code: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let json = serde_json::from_str(body_str).unwrap_or(serde_json::Value::Null);
+            (status_code, json)
+        }
+
+        // 1. tools/call query_database works while unlocked
+        let (code, resp) = post_mcp(
+            port,
+            &token,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_database",
+                    "arguments": {
+                        "workspace_id": ws_id,
+                        "database_id": db.database.id
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(resp["error"].is_null(), "unexpected error: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("产品待办多维表"));
+
+        // 2. tools/call create_database_row works while unlocked
+        let (code, resp) = post_mcp(
+            port,
+            &token,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_database_row",
+                    "arguments": {
+                        "workspace_id": ws_id,
+                        "database_id": db.database.id,
+                        "title": "✨ MCP 写入的任务",
+                        "icon": "✨"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(resp["error"].is_null(), "unexpected error: {resp}");
+        let updated = core.get_database(&ws_id, &db.database.id).unwrap();
+        assert_eq!(updated.rows.len(), 3);
+
+        // 3. Lock CloudNotes -> MCP MUST enforce SecurityGuard (-32001)
+        let _ = core.lock_client(false, "test");
+        let (code, resp) = post_mcp(
+            port,
+            &token,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_workspaces",
+                    "arguments": {}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(resp["error"]["code"].as_i64(), Some(-32001));
+
+        handle.stop();
     }
 }

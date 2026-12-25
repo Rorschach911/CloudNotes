@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Columns2,
   Copy,
+  Database,
   FilePlus2,
   FolderPlus,
   LayoutTemplate,
@@ -20,7 +21,7 @@ import {
   Trash2,
 } from "lucide-react";
 import React, { useMemo, useState } from "react";
-import { formatAppError } from "@/lib/ipc";
+import { createDatabase, formatAppError } from "@/lib/ipc";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -41,6 +42,7 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
   const trash = useWorkspaceStore((s) => s.trash);
   const switchWorkspace = useWorkspaceStore((s) => s.switchWorkspace);
   const createPage = useWorkspaceStore((s) => s.createPage);
+  const loadPageTree = useWorkspaceStore((s) => s.loadPageTree);
   const movePage = useWorkspaceStore((s) => s.movePage);
   const updatePageMeta = useWorkspaceStore((s) => s.updatePageMeta);
   const trashPage = useWorkspaceStore((s) => s.trashPage);
@@ -120,6 +122,34 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
       resetForWorkspace(target.id);
     } catch (err) {
       pushToast({ title: "切换工作空间失败", description: formatAppError(err), variant: "error" });
+    }
+  };
+
+  const handleCreateDatabase = async (parentId: string | null = null) => {
+    if (!activeWorkspaceId) return;
+    try {
+      const created = await createDatabase({
+        workspace_id: activeWorkspaceId,
+        parent_id: parentId,
+        title: "未命名多维表",
+        icon: "🗂️",
+        is_inline: false,
+      });
+      await loadPageTree(activeWorkspaceId);
+      if (parentId) {
+        setExpandedIds((prev) => ({ ...prev, [parentId]: true }));
+      }
+      if (created.database.page_id) {
+        openPage({
+          workspaceId: activeWorkspaceId,
+          pageId: created.database.page_id,
+          title: created.database.title,
+          icon: created.database.icon,
+        });
+      }
+      onSelectPageAfter?.();
+    } catch (err) {
+      pushToast({ title: "新建多维表失败", description: formatAppError(err), variant: "error" });
     }
   };
 
@@ -339,7 +369,12 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
           </button>
 
           <span className="shrink-0 text-sm">
-            {node.icon || (node.node_type === "folder" ? "📁" : "📄")}
+            {node.icon ||
+              (node.node_type === "folder"
+                ? "📁"
+                : node.node_type === "database"
+                  ? "🗂️"
+                  : "📄")}
           </span>
 
           {renamingId === node.id ? (
@@ -614,7 +649,14 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
                       : "text-[var(--cn-text-primary)] hover:bg-[var(--cn-bg-hover)]"
                   }`}
                 >
-                  <span>{node.icon || (node.node_type === "folder" ? "📁" : "📄")}</span>
+                  <span>
+                    {node.icon ||
+                      (node.node_type === "folder"
+                        ? "📁"
+                        : node.node_type === "database"
+                          ? "🗂️"
+                          : "📄")}
+                  </span>
                   <span className="truncate">{node.title}</span>
                 </button>
               ))}
@@ -642,6 +684,13 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
                 onClick={() => void handleCreateNode("folder", null)}
               >
                 <FolderPlus size={13} />
+              </IconButton>
+              <IconButton
+                label="新建多维表"
+                size="xs"
+                onClick={() => void handleCreateDatabase(null)}
+              >
+                <Database size={13} />
               </IconButton>
             </div>
           </div>

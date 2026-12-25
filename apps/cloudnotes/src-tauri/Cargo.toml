@@ -19,6 +19,7 @@ cn-search.workspace = true
 cn-storage.workspace = true
 cn-sync.workspace = true
 cn-port.workspace = true
+cn-mcp.workspace = true
 tauri.workspace = true
 tauri-specta.workspace = true
 specta.workspace = true

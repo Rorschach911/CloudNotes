@@ -12,7 +12,7 @@ import type {
   PageProps,
   TocHeadingItem,
 } from "@cloudnotes/shared-types";
-import { Badge, Button, IconButton, Popover, useToast } from "@cloudnotes/ui";
+import { Badge, Button, EmojiPicker, IconButton, Popover, useToast } from "@cloudnotes/ui";
 import {
   Camera,
   Columns2,
@@ -40,6 +40,7 @@ import {
 } from "@/lib/editorRegistry";
 import {
   applyBlockMutations,
+  createDatabase,
   createPageSnapshot,
   formatAppError,
   getBlockPreview,
@@ -48,6 +49,8 @@ import {
   resolveBlobUrl,
   searchWorkspace,
 } from "@/lib/ipc";
+import { DatabaseView } from "@/features/database/DatabaseView";
+import { RowPropertiesHeader } from "@/features/database/RowPropertiesHeader";
 import { SecureMediaPreviewModal } from "@/features/media/SecureMediaPreviewModal";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
@@ -98,6 +101,7 @@ export function DocumentView({
 }: DocumentViewProps) {
   const { pushToast } = useToast();
   const editorRef = useRef<BlockEditorHandle | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
 
   const pageTree = useWorkspaceStore((s) => s.pageTree);
   const tags = useWorkspaceStore((s) => s.tags);
@@ -217,9 +221,9 @@ export function DocumentView({
     [workspaceId, pageId, pushToast],
   );
 
-  const commitTitle = async () => {
+  const commitTitle = async (overrideTitle?: string) => {
     if (!pageMeta) return;
-    const trimmed = titleDraft.trim() || "无标题文档";
+    const trimmed = (overrideTitle ?? titleDraft).trim() || "无标题文档";
     if (trimmed === pageMeta.title) return;
     try {
       const updated = await updatePageMeta({
@@ -234,6 +238,57 @@ export function DocumentView({
       pushToast({ title: "重命名失败", description: formatAppError(err), variant: "error" });
     }
   };
+
+  const insertEmojiIntoTitle = (emoji: string) => {
+    const input = titleInputRef.current;
+    const start = input?.selectionStart ?? titleDraft.length;
+    const end = input?.selectionEnd ?? titleDraft.length;
+    const nextTitle = `${titleDraft.slice(0, start)}${emoji}${titleDraft.slice(end)}`;
+    setTitleDraft(nextTitle);
+    void commitTitle(nextTitle);
+    window.setTimeout(() => {
+      if (titleInputRef.current) {
+        const pos = start + emoji.length;
+        titleInputRef.current.focus();
+        titleInputRef.current.setSelectionRange(pos, pos);
+      }
+    }, 0);
+  };
+
+  const handleCreateInlineDatabase = useCallback(
+    async (title?: string) => {
+      try {
+        const created = await createDatabase({
+          workspace_id: workspaceId,
+          title: title?.trim() || "内联多维表",
+          icon: "🗂️",
+          is_inline: true,
+        });
+        return { databaseId: created.database.id, title: created.database.title };
+      } catch (err) {
+        pushToast({
+          title: "创建内联多维表失败",
+          description: formatAppError(err),
+          variant: "error",
+        });
+        return null;
+      }
+    },
+    [workspaceId, pushToast],
+  );
+
+  const renderEmbeddedDatabase = useCallback(
+    (databaseId: string, viewId?: string | null) => (
+      <DatabaseView
+        workspaceId={workspaceId}
+        databaseId={databaseId}
+        initialViewId={viewId}
+        pane={pane}
+        inline
+      />
+    ),
+    [workspaceId, pane],
+  );
 
   const patchPageProps = async (partial: Partial<PageProps>) => {
     if (!pageMeta) return;
@@ -744,35 +799,21 @@ export function DocumentView({
                 </button>
               }
               content={(close) => (
-                <div className="w-56 p-1.5">
-                  <div className="grid grid-cols-5 gap-1">
-                    {EMOJI_PRESETS.map((emoji) => (
-                      <button
-                        key={emoji}
-                        type="button"
-                        onClick={() => {
-                          void handleSetIcon(emoji);
+                <EmojiPicker
+                  autoFocusSearch
+                  onSelect={(emoji) => {
+                    void handleSetIcon(emoji);
+                    close();
+                  }}
+                  onRemove={
+                    pageMeta.icon
+                      ? () => {
+                          void handleSetIcon(null);
                           close();
-                        }}
-                        className="flex h-9 w-9 items-center justify-center rounded text-lg hover:bg-[var(--cn-bg-hover)]"
-                      >
-                        {emoji}
-                      </button>
-                    ))}
-                  </div>
-                  {pageMeta.icon && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void handleSetIcon(null);
-                        close();
-                      }}
-                      className="mt-1.5 w-full rounded px-2 py-1 text-center text-xs text-[var(--cn-text-muted)] hover:bg-[var(--cn-bg-hover)]"
-                    >
-                      移除图标
-                    </button>
-                  )}
-                </div>
+                        }
+                      : undefined
+                  }
+                />
               )}
             />
 
@@ -809,10 +850,37 @@ export function DocumentView({
             )}
           </div>
 
-          {/* Icon + Editable Title */}
-          <div className="mb-3 flex items-center gap-3">
-            {pageMeta.icon && <span className="text-3xl leading-none">{pageMeta.icon}</span>}
+          {/* Icon + Editable Title (with inline Title Emoji insertion) */}
+          <div className="mb-3 flex items-center gap-2.5">
+            {pageMeta.icon && (
+              <Popover
+                trigger={
+                  <button
+                    type="button"
+                    title="点击更换页面图标"
+                    disabled={pageProps.read_only_lock}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-3xl leading-none hover:bg-[var(--cn-bg-hover)]"
+                  >
+                    {pageMeta.icon}
+                  </button>
+                }
+                content={(close) => (
+                  <EmojiPicker
+                    autoFocusSearch
+                    onSelect={(emoji) => {
+                      void handleSetIcon(emoji);
+                      close();
+                    }}
+                    onRemove={() => {
+                      void handleSetIcon(null);
+                      close();
+                    }}
+                  />
+                )}
+              />
+            )}
             <input
+              ref={titleInputRef}
               type="text"
               value={titleDraft}
               disabled={pageProps.read_only_lock}
@@ -825,10 +893,48 @@ export function DocumentView({
                   editorRef.current?.getEditor()?.commands.focus("start");
                 }
               }}
-              placeholder="输入页面标题..."
-              className="w-full border-0 bg-transparent text-3xl font-bold tracking-tight text-[var(--cn-text-primary)] outline-none placeholder:text-[var(--cn-text-muted)]"
+              placeholder="输入页面标题（点击右侧 😊 可在标题中插入 Emoji）..."
+              className="min-w-0 flex-1 border-0 bg-transparent text-3xl font-bold tracking-tight text-[var(--cn-text-primary)] outline-none placeholder:text-[var(--cn-text-muted)]"
             />
+            {!pageProps.read_only_lock && (
+              <Popover
+                placement="bottom-end"
+                trigger={
+                  <IconButton
+                    label="在标题中插入 Emoji 表情"
+                    size="sm"
+                    className="shrink-0 text-[var(--cn-text-muted)] hover:text-[var(--cn-accent)]"
+                  >
+                    <Smile size={18} />
+                  </IconButton>
+                }
+                content={(close) => (
+                  <EmojiPicker
+                    autoFocusSearch
+                    onSelect={(emoji) => {
+                      insertEmojiIntoTitle(emoji);
+                      close();
+                    }}
+                  />
+                )}
+              />
+            )}
           </div>
+
+          {/* Database Row Properties Panel (shown automatically when this page is a row of a Multi-View Database) */}
+          <RowPropertiesHeader
+            workspaceId={workspaceId}
+            pageId={pageId}
+            onNavigateDatabasePage={(dbPageId, title, icon) =>
+              openPage({
+                workspaceId,
+                pageId: dbPageId,
+                title,
+                icon,
+                pane,
+              })
+            }
+          />
 
           {/* Assigned Tags Pills */}
           {assignedTags.length > 0 && (
@@ -872,6 +978,8 @@ export function DocumentView({
               pushToast({ title: "已复制块引用链接", variant: "success" });
             }}
             onTocChange={handleTocChange}
+            renderDatabase={renderEmbeddedDatabase}
+            onCreateInlineDatabase={handleCreateInlineDatabase}
           />
         </div>
       </div>

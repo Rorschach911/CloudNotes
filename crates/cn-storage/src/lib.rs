@@ -10,6 +10,7 @@
 pub mod attachments;
 pub mod blocks;
 pub mod cipher;
+pub mod databases;
 pub mod db;
 pub mod fractional;
 pub mod pages;

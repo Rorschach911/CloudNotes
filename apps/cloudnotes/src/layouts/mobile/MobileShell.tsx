@@ -269,7 +269,14 @@ export function MobileShell() {
                 className="flex w-full items-center justify-between gap-3 py-2.5 text-left"
               >
                 <span className="flex min-w-0 items-center gap-2 text-sm text-[var(--cn-text-primary)]">
-                  <span>{node.icon || (node.node_type === "folder" ? "📁" : "📄")}</span>
+                  <span>
+                    {node.icon ||
+                      (node.node_type === "folder"
+                        ? "📁"
+                        : node.node_type === "database"
+                          ? "🗂️"
+                          : "📄")}
+                  </span>
                   <span className="truncate">{node.title}</span>
                 </span>
                 <span className="shrink-0 text-[11px] text-[var(--cn-text-muted)]">

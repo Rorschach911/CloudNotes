@@ -127,7 +127,14 @@ export function TrashModal() {
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 text-sm font-medium text-[var(--cn-text-primary)]">
-                    <span>{item.icon || (item.node_type === "folder" ? "📁" : "📄")}</span>
+                    <span>
+                      {item.icon ||
+                        (item.node_type === "folder"
+                          ? "📁"
+                          : item.node_type === "database"
+                            ? "🗂️"
+                            : "📄")}
+                    </span>
                     <span className="truncate">{item.title || "无标题"}</span>
                   </div>
                   <div className="text-[11px] text-[var(--cn-text-muted)]">

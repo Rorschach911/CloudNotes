@@ -26,6 +26,7 @@ import {
   HardDrive,
   KeyRound,
   Palette,
+  Plug,
   RefreshCw,
   Shield,
   Upload,
@@ -47,6 +48,7 @@ import { useSecurityStore } from "@/stores/securityStore";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore, type SettingsTab } from "@/stores/uiStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
+import { McpSettingsPanel } from "./McpSettingsPanel";
 
 export function SettingsModal() {
   const { pushToast } = useToast();
@@ -410,6 +412,7 @@ export function SettingsModal() {
           items={[
             { key: "security", label: "安全策略", icon: <Shield size={14} /> },
             { key: "sync", label: "云端同步", icon: <Cloud size={14} /> },
+            { key: "mcp", label: "MCP 服务", icon: <Plug size={14} /> },
             { key: "port", label: "导入与导出", icon: <Download size={14} /> },
             { key: "appearance", label: "外观与存储", icon: <Palette size={14} /> },
           ]}
@@ -1115,6 +1118,8 @@ export function SettingsModal() {
             </div>
           </div>
         )}
+        {/* TAB MCP: LOCAL MCP SERVER */}
+        {tab === "mcp" && <McpSettingsPanel workspaces={workspaces} />}
       </div>
     </Modal>
   );

@@ -7,9 +7,7 @@ import {
   mergeAttributes,
   type NodeViewProps,
 } from "@tiptap/react";
-import { WOLAI_HIGHLIGHT_COLORS, getHighlightBgVar } from "@cloudnotes/ui";
-
-const CALLOUT_ICONS = ["💡", "📌", "⚠️", "✅", "🔥", "📝", "🔒", "🚀", "💬", "🎯", "❗", "⭐"];
+import { EmojiPicker, WOLAI_HIGHLIGHT_COLORS, getHighlightBgVar } from "@cloudnotes/ui";
 
 function CalloutBlockView({ node, updateAttributes, editor }: NodeViewProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -35,27 +33,13 @@ function CalloutBlockView({ node, updateAttributes, editor }: NodeViewProps) {
         </button>
 
         {pickerOpen && editor.isEditable && (
-          <div className="cn-callout-picker" onMouseDown={(e) => e.stopPropagation()}>
-            <div className="cn-callout-picker-label">图标</div>
-            <div className="cn-callout-emoji-grid">
-              {CALLOUT_ICONS.map((em) => (
-                <button
-                  key={em}
-                  type="button"
-                  className="cn-callout-emoji-btn"
-                  onClick={() => {
-                    updateAttributes({ icon: em });
-                    setPickerOpen(false);
-                  }}
-                >
-                  {em}
-                </button>
-              ))}
-            </div>
-            <div className="cn-callout-picker-label" style={{ marginTop: 8 }}>
-              Wolai 高亮底色
-            </div>
-            <div className="cn-callout-color-grid">
+          <div
+            className="cn-callout-picker"
+            style={{ width: 328, padding: 8 }}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="cn-callout-picker-label">高亮底色</div>
+            <div className="cn-callout-color-grid" style={{ marginBottom: 8 }}>
               {WOLAI_HIGHLIGHT_COLORS.filter((c) => c.key !== "default").map((c) => (
                 <button
                   key={c.key}
@@ -70,6 +54,12 @@ function CalloutBlockView({ node, updateAttributes, editor }: NodeViewProps) {
                 />
               ))}
             </div>
+            <EmojiPicker
+              onSelect={(em) => {
+                updateAttributes({ icon: em });
+                setPickerOpen(false);
+              }}
+            />
           </div>
         )}
       </div>

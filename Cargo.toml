@@ -8,6 +8,7 @@ members = [
     "crates/cn-storage",
     "crates/cn-sync",
     "crates/cn-port",
+    "crates/cn-mcp",
     "apps/cloudnotes/src-tauri",
 ]
 
@@ -24,6 +25,7 @@ cn-search = { path = "crates/cn-search" }
 cn-storage = { path = "crates/cn-storage" }
 cn-sync = { path = "crates/cn-sync" }
 cn-port = { path = "crates/cn-port" }
+cn-mcp = { path = "crates/cn-mcp" }
 
 # Serialization & Error handling
 serde = { version = "1.0", features = ["derive"] }

@@ -36,3 +36,14 @@ export {
   HighlightColorPicker,
   type HighlightColorPickerProps,
 } from "./components/HighlightColorPicker";
+export { EmojiPicker, type EmojiPickerProps } from "./components/EmojiPicker";
+export {
+  EMOJI_CATALOG,
+  EMOJI_CATEGORIES,
+  searchEmojis,
+  getRecentEmojis,
+  recordRecentEmoji,
+  type EmojiEntry,
+  type EmojiCategoryId,
+  type EmojiCategoryMeta,
+} from "./components/emojiData";

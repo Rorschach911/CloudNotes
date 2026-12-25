@@ -2,7 +2,7 @@ export type LockMode = "quick" | "deep";
 export type LockState = "unlocked" | "quick_locked" | "deep_locked";
 export type PinFormat = "digits4" | "digits6" | "alphanumeric";
 export type KeyMode = "shared_master" | "independent_password";
-export type NodeType = "document" | "folder";
+export type NodeType = "document" | "folder" | "database";
 export type LinkType = "page_link" | "block_ref" | "synced_block";
 export type SearchScope = "all" | "title_only" | "content_only" | "attachment_only";
 export type QuickCaptureTarget = "inbox" | "daily_note";
@@ -455,4 +455,191 @@ export interface EditorUploadResult {
   originalName: string;
   mimeType: string;
   sizeBytes?: number;
+}
+
+// ============================================================================
+// Multi-View Database Types
+// ============================================================================
+
+export type DatabaseFieldType =
+  | "title"
+  | "text"
+  | "number"
+  | "select"
+  | "multi_select"
+  | "checkbox"
+  | "date"
+  | "url"
+  | "email"
+  | "phone"
+  | "created_time"
+  | "updated_time"
+  | "auto_id";
+
+export type DatabaseViewType = "table" | "board" | "calendar" | "gallery" | "list";
+
+export interface DatabaseMeta {
+  id: string;
+  page_id: string | null;
+  title: string;
+  icon: string | null;
+  description: string;
+  is_inline: boolean;
+  auto_id_prefix: string;
+  next_auto_id: number;
+  created_at: number;
+  updated_at: number;
+  hlc: string;
+}
+
+export interface DatabaseFieldDef {
+  id: string;
+  database_id: string;
+  name: string;
+  field_type: DatabaseFieldType;
+  order_key: string;
+  options_json: string;
+  width: number;
+  is_visible: boolean;
+  is_primary: boolean;
+}
+
+export interface DatabaseViewDef {
+  id: string;
+  database_id: string;
+  name: string;
+  view_type: DatabaseViewType;
+  order_key: string;
+  config_json: string;
+}
+
+export interface DatabaseRowItem {
+  id: string;
+  database_id: string;
+  page_id: string;
+  order_key: string;
+  auto_id: number;
+  title: string;
+  icon: string | null;
+  cover_json: string | null;
+  values_json: string;
+  created_at: number;
+  updated_at: number;
+  hlc: string;
+}
+
+export interface DatabaseFullData {
+  database: DatabaseMeta;
+  fields: DatabaseFieldDef[];
+  views: DatabaseViewDef[];
+  rows: DatabaseRowItem[];
+}
+
+export interface RowDatabaseContext {
+  database: DatabaseMeta;
+  fields: DatabaseFieldDef[];
+  row: DatabaseRowItem;
+}
+
+export interface CreateDatabaseInput {
+  workspace_id: string;
+  parent_id?: string | null;
+  page_id?: string | null;
+  title: string;
+  icon?: string | null;
+  description?: string | null;
+  is_inline: boolean;
+  auto_id_prefix?: string | null;
+}
+
+export interface UpdateDatabaseInput {
+  workspace_id: string;
+  database_id: string;
+  title?: string | null;
+  icon?: string | null;
+  description?: string | null;
+  auto_id_prefix?: string | null;
+}
+
+export interface CreateDatabaseFieldInput {
+  workspace_id: string;
+  database_id: string;
+  name: string;
+  field_type: DatabaseFieldType;
+  options_json?: string | null;
+  width?: number | null;
+}
+
+export interface UpdateDatabaseFieldInput {
+  workspace_id: string;
+  database_id: string;
+  field_id: string;
+  name?: string | null;
+  field_type?: DatabaseFieldType | null;
+  order_key?: string | null;
+  options_json?: string | null;
+  width?: number | null;
+  is_visible?: boolean | null;
+}
+
+export interface CreateDatabaseViewInput {
+  workspace_id: string;
+  database_id: string;
+  name: string;
+  view_type: DatabaseViewType;
+  config_json?: string | null;
+}
+
+export interface UpdateDatabaseViewInput {
+  workspace_id: string;
+  database_id: string;
+  view_id: string;
+  name?: string | null;
+  view_type?: DatabaseViewType | null;
+  order_key?: string | null;
+  config_json?: string | null;
+}
+
+export interface CreateDatabaseRowInput {
+  workspace_id: string;
+  database_id: string;
+  title?: string | null;
+  icon?: string | null;
+  values_json?: string | null;
+}
+
+export interface UpdateDatabaseRowInput {
+  workspace_id: string;
+  database_id: string;
+  row_id: string;
+  title?: string | null;
+  icon?: string | null;
+  order_key?: string | null;
+  values_json?: string | null;
+}
+
+// ============================================================================
+// Local MCP Server Types
+// ============================================================================
+
+export interface McpServerConfig {
+  enabled: boolean;
+  port: number;
+  auth_token: string;
+  read_only: boolean;
+  allowed_workspace_ids: string[];
+}
+
+export interface McpServerStatus {
+  running: boolean;
+  endpoint_url: string;
+  config: McpServerConfig;
+  last_error: string | null;
+}
+
+export interface UpdateMcpConfigInput {
+  enabled: boolean;
+  port: number;
+  read_only: boolean;
+  allowed_workspace_ids: string[];
 }

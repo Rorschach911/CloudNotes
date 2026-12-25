@@ -5,14 +5,24 @@ import type {
   AttachmentMeta,
   BacklinkItem,
   BlockPreview,
+  CreateDatabaseFieldInput,
+  CreateDatabaseInput,
+  CreateDatabaseRowInput,
+  CreateDatabaseViewInput,
   CreatePageInput,
   CreateWorkspaceInput,
+  DatabaseFieldDef,
+  DatabaseFullData,
+  DatabaseMeta,
+  DatabaseRowItem,
+  DatabaseViewDef,
   ExportResult,
   FolderItemsResponse,
   ImportResult,
   InitMasterSecurityInput,
   InitMasterSecurityResult,
   LockState,
+  McpServerStatus,
   MovePageCrossWorkspaceInput,
   MovePageInput,
   PageBlocksResponse,
@@ -22,6 +32,7 @@ import type {
   QuickCaptureTarget,
   RotateMasterPasswordInput,
   RotateMasterPasswordResult,
+  RowDatabaseContext,
   SearchHit,
   SearchQuery,
   SecurityStatus,
@@ -30,6 +41,11 @@ import type {
   SyncStateKind,
   SyncStatus,
   UnlockRecoveryInput,
+  UpdateDatabaseFieldInput,
+  UpdateDatabaseInput,
+  UpdateDatabaseRowInput,
+  UpdateDatabaseViewInput,
+  UpdateMcpConfigInput,
   UpdatePageMetaInput,
   UpdateSecurityPolicyInput,
   UpdateWorkspaceInput,
@@ -492,6 +508,104 @@ export function importMarkdownFolder(input: ImportInput): Promise<ImportResult> 
 
 export function importNotionZip(input: ImportInput): Promise<ImportResult> {
   return safeInvoke<ImportResult>("import_notion_zip", { input });
+}
+
+// ============================================================================
+// Multi-View Databases [Unlocked]
+// ============================================================================
+
+export function listDatabases(workspaceId: string): Promise<DatabaseMeta[]> {
+  return safeInvoke<DatabaseMeta[]>("list_databases", { workspaceId });
+}
+
+export function getDatabase(workspaceId: string, databaseId: string): Promise<DatabaseFullData> {
+  return safeInvoke<DatabaseFullData>("get_database", { workspaceId, databaseId });
+}
+
+export function getDatabaseByPageId(
+  workspaceId: string,
+  pageId: string,
+): Promise<DatabaseFullData | null> {
+  return safeInvoke<DatabaseFullData | null>("get_database_by_page_id", { workspaceId, pageId });
+}
+
+export function getRowDatabaseContext(
+  workspaceId: string,
+  pageId: string,
+): Promise<RowDatabaseContext | null> {
+  return safeInvoke<RowDatabaseContext | null>("get_row_database_context", { workspaceId, pageId });
+}
+
+export function createDatabase(input: CreateDatabaseInput): Promise<DatabaseFullData> {
+  return safeInvoke<DatabaseFullData>("create_database", { input });
+}
+
+export function updateDatabase(input: UpdateDatabaseInput): Promise<DatabaseMeta> {
+  return safeInvoke<DatabaseMeta>("update_database", { input });
+}
+
+export function createDatabaseField(input: CreateDatabaseFieldInput): Promise<DatabaseFieldDef> {
+  return safeInvoke<DatabaseFieldDef>("create_database_field", { input });
+}
+
+export function updateDatabaseField(input: UpdateDatabaseFieldInput): Promise<DatabaseFieldDef> {
+  return safeInvoke<DatabaseFieldDef>("update_database_field", { input });
+}
+
+export function deleteDatabaseField(
+  workspaceId: string,
+  databaseId: string,
+  fieldId: string,
+): Promise<void> {
+  return safeInvoke<void>("delete_database_field", { workspaceId, databaseId, fieldId });
+}
+
+export function createDatabaseView(input: CreateDatabaseViewInput): Promise<DatabaseViewDef> {
+  return safeInvoke<DatabaseViewDef>("create_database_view", { input });
+}
+
+export function updateDatabaseView(input: UpdateDatabaseViewInput): Promise<DatabaseViewDef> {
+  return safeInvoke<DatabaseViewDef>("update_database_view", { input });
+}
+
+export function deleteDatabaseView(
+  workspaceId: string,
+  databaseId: string,
+  viewId: string,
+): Promise<void> {
+  return safeInvoke<void>("delete_database_view", { workspaceId, databaseId, viewId });
+}
+
+export function createDatabaseRow(input: CreateDatabaseRowInput): Promise<DatabaseRowItem> {
+  return safeInvoke<DatabaseRowItem>("create_database_row", { input });
+}
+
+export function updateDatabaseRow(input: UpdateDatabaseRowInput): Promise<DatabaseRowItem> {
+  return safeInvoke<DatabaseRowItem>("update_database_row", { input });
+}
+
+export function deleteDatabaseRow(
+  workspaceId: string,
+  databaseId: string,
+  rowId: string,
+): Promise<void> {
+  return safeInvoke<void>("delete_database_row", { workspaceId, databaseId, rowId });
+}
+
+// ============================================================================
+// Local MCP Server [Unlocked]
+// ============================================================================
+
+export function getMcpStatus(): Promise<McpServerStatus> {
+  return safeInvoke<McpServerStatus>("get_mcp_status", {});
+}
+
+export function updateMcpConfig(input: UpdateMcpConfigInput): Promise<McpServerStatus> {
+  return safeInvoke<McpServerStatus>("update_mcp_config", { input });
+}
+
+export function regenerateMcpToken(): Promise<McpServerStatus> {
+  return safeInvoke<McpServerStatus>("regenerate_mcp_token", {});
 }
 
 // ============================================================================

@@ -710,6 +710,7 @@ dependencies = [
  "chrono",
  "cn-core",
  "cn-crypto",
+ "cn-mcp",
  "cn-port",
  "cn-search",
  "cn-security",
@@ -773,6 +774,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cn-mcp"
+version = "0.1.0"
+dependencies = [
+ "cn-core",
+ "hex",
+ "parking_lot",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "cn-port"
 version = "0.1.0"
 dependencies = [
@@ -832,6 +849,7 @@ dependencies = [
 name = "cn-storage"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "cn-core",
  "cn-crypto",
  "cn-search",

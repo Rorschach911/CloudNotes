@@ -8,6 +8,7 @@ use crate::AttachmentMeta;
 pub enum NodeType {
     Document,
     Folder,
+    Database,
 }
 
 impl Default for NodeType {
@@ -21,12 +22,14 @@ impl NodeType {
         match self {
             NodeType::Document => "document",
             NodeType::Folder => "folder",
+            NodeType::Database => "database",
         }
     }
 
     pub fn from_db(s: &str) -> Self {
         match s {
             "folder" => NodeType::Folder,
+            "database" => NodeType::Database,
             _ => NodeType::Document,
         }
     }

@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo, useState } from "react";
 import type { Editor } from "@tiptap/react";
-import { filterSlashMenuItems, type SlashMenuItem } from "./slashMenuItems";
+import {
+  filterSlashMenuItems,
+  type SlashActionContext,
+  type SlashMenuItem,
+} from "./slashMenuItems";
 
 export interface SlashTriggerState {
   active: boolean;
@@ -13,9 +17,15 @@ export interface SlashCommandMenuProps {
   editor: Editor;
   trigger: SlashTriggerState | null;
   onClose: () => void;
+  actionContext?: SlashActionContext;
 }
 
-export function SlashCommandMenu({ editor, trigger, onClose }: SlashCommandMenuProps) {
+export function SlashCommandMenu({
+  editor,
+  trigger,
+  onClose,
+  actionContext,
+}: SlashCommandMenuProps) {
   const [selectedIndex, setSelectedIndex] = useState(0);
 
   const items = useMemo(
@@ -34,8 +44,8 @@ export function SlashCommandMenu({ editor, trigger, onClose }: SlashCommandMenuP
       .focus()
       .deleteRange(trigger.range)
       .run();
-    item.action(editor);
     onClose();
+    item.action(editor, actionContext);
   };
 
   useEffect(() => {

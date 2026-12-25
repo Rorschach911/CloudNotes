@@ -1,9 +1,10 @@
 import { Button, EmptyState, useToast } from "@cloudnotes/ui";
-import { FilePlus2, FolderPlus, Lock, Search, Sparkles } from "lucide-react";
+import { Database, FilePlus2, FolderPlus, Lock, Search, Sparkles } from "lucide-react";
 import React, { useMemo } from "react";
+import { DatabaseView } from "@/features/database/DatabaseView";
 import { DocumentView } from "@/features/document/DocumentView";
 import { FolderView } from "@/features/folder/FolderView";
-import { formatAppError } from "@/lib/ipc";
+import { createDatabase, formatAppError } from "@/lib/ipc";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -25,6 +26,7 @@ export function PaneView({
   const workspaces = useWorkspaceStore((s) => s.workspaces);
   const pageTree = useWorkspaceStore((s) => s.pageTree);
   const createPage = useWorkspaceStore((s) => s.createPage);
+  const loadPageTree = useWorkspaceStore((s) => s.loadPageTree);
   const openPage = useTabsStore((s) => s.openPage);
   const setActivePane = useTabsStore((s) => s.setActivePane);
   const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
@@ -59,6 +61,30 @@ export function PaneView({
       });
     } catch (err) {
       pushToast({ title: "创建失败", description: formatAppError(err), variant: "error" });
+    }
+  };
+
+  const handleQuickCreateDatabase = async () => {
+    if (!workspaceId) return;
+    try {
+      const created = await createDatabase({
+        workspace_id: workspaceId,
+        title: "🗂️ 未命名多维表",
+        icon: "🗂️",
+        is_inline: false,
+      });
+      await loadPageTree(workspaceId);
+      if (created.database.page_id) {
+        openPage({
+          workspaceId,
+          pageId: created.database.page_id,
+          title: created.database.title,
+          icon: created.database.icon,
+          pane,
+        });
+      }
+    } catch (err) {
+      pushToast({ title: "创建多维表失败", description: formatAppError(err), variant: "error" });
     }
   };
 
@@ -118,6 +144,15 @@ export function PaneView({
                 新建文件夹
               </Button>
               <Button
+                variant="secondary"
+                size="sm"
+                leftIcon={<Database size={14} />}
+                onClick={() => void handleQuickCreateDatabase()}
+                disabled={!workspaceId}
+              >
+                新建多维表
+              </Button>
+              <Button
                 variant="ghost"
                 size="sm"
                 leftIcon={<Search size={14} />}
@@ -141,6 +176,7 @@ export function PaneView({
   }
 
   const isFolder = pageNode?.node_type === "folder";
+  const isDatabase = pageNode?.node_type === "database";
 
   return (
     <div
@@ -149,6 +185,8 @@ export function PaneView({
     >
       {isFolder ? (
         <FolderView workspaceId={workspaceId} folderId={pageId} pane={pane} />
+      ) : isDatabase ? (
+        <DatabaseView workspaceId={workspaceId} pageId={pageId} pane={pane} />
       ) : (
         <DocumentView
           workspaceId={workspaceId}

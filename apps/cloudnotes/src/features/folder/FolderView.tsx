@@ -362,10 +362,19 @@ export function FolderView({ workspaceId, folderId, pane }: FolderViewProps) {
                       >
                         <div className="flex w-full items-center justify-between">
                           <span className="text-xl">
-                            {node.icon || (node.node_type === "folder" ? "📁" : "📄")}
+                            {node.icon ||
+                              (node.node_type === "folder"
+                                ? "📁"
+                                : node.node_type === "database"
+                                  ? "🗂️"
+                                  : "📄")}
                           </span>
                           <Badge variant="default" size="sm">
-                            {node.node_type === "folder" ? "文件夹" : "文档"}
+                            {node.node_type === "folder"
+                              ? "文件夹"
+                              : node.node_type === "database"
+                                ? "多维表"
+                                : "文档"}
                           </Badge>
                         </div>
                         <div className="w-full truncate text-sm font-medium text-[var(--cn-text-primary)]">
@@ -396,7 +405,12 @@ export function FolderView({ workspaceId, folderId, pane }: FolderViewProps) {
                       >
                         <div className="flex min-w-0 items-center gap-2.5">
                           <span>
-                            {node.icon || (node.node_type === "folder" ? "📁" : "📄")}
+                            {node.icon ||
+                              (node.node_type === "folder"
+                                ? "📁"
+                                : node.node_type === "database"
+                                  ? "🗂️"
+                                  : "📄")}
                           </span>
                           <span className="truncate text-sm font-medium text-[var(--cn-text-primary)]">
                             {node.title || "无标题"}

@@ -1,8 +1,10 @@
 pub mod attachment;
 pub mod block;
+pub mod database;
 pub mod error;
 pub mod events;
 pub mod hlc;
+pub mod mcp;
 pub mod page;
 pub mod port;
 pub mod search;
@@ -12,9 +14,11 @@ pub mod workspace;
 
 pub use attachment::*;
 pub use block::*;
+pub use database::*;
 pub use error::*;
 pub use events::*;
 pub use hlc::*;
+pub use mcp::*;
 pub use page::*;
 pub use port::*;
 pub use search::*;

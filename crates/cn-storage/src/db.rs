@@ -173,6 +173,70 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
     last_pack_hlc     TEXT NOT NULL DEFAULT '',
     updated_at        INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS databases (
+    id             TEXT PRIMARY KEY,
+    page_id        TEXT,
+    title          TEXT NOT NULL DEFAULT '未命名多维表',
+    icon           TEXT,
+    description    TEXT NOT NULL DEFAULT '',
+    is_inline      INTEGER NOT NULL DEFAULT 0,
+    auto_id_prefix TEXT NOT NULL DEFAULT 'REC-',
+    next_auto_id   INTEGER NOT NULL DEFAULT 1,
+    is_deleted     INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL,
+    hlc            TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_databases_page ON databases(page_id) WHERE is_deleted = 0;
+
+CREATE TABLE IF NOT EXISTS database_fields (
+    id           TEXT PRIMARY KEY,
+    database_id  TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    field_type   TEXT NOT NULL,
+    order_key    TEXT NOT NULL,
+    options_json TEXT NOT NULL DEFAULT '{}',
+    width        INTEGER NOT NULL DEFAULT 180,
+    is_visible   INTEGER NOT NULL DEFAULT 1,
+    is_primary   INTEGER NOT NULL DEFAULT 0,
+    is_deleted   INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (database_id) REFERENCES databases(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_db_fields_db ON database_fields(database_id, order_key) WHERE is_deleted = 0;
+
+CREATE TABLE IF NOT EXISTS database_views (
+    id          TEXT PRIMARY KEY,
+    database_id TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    view_type   TEXT NOT NULL DEFAULT 'table',
+    order_key   TEXT NOT NULL,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    is_deleted  INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (database_id) REFERENCES databases(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_db_views_db ON database_views(database_id, order_key) WHERE is_deleted = 0;
+
+CREATE TABLE IF NOT EXISTS database_rows (
+    id          TEXT PRIMARY KEY,
+    database_id TEXT NOT NULL,
+    page_id     TEXT NOT NULL,
+    order_key   TEXT NOT NULL,
+    auto_id     INTEGER NOT NULL,
+    values_json TEXT NOT NULL DEFAULT '{}',
+    is_deleted  INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    hlc         TEXT NOT NULL,
+    FOREIGN KEY (database_id) REFERENCES databases(id),
+    FOREIGN KEY (page_id) REFERENCES pages(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_db_rows_db   ON database_rows(database_id, order_key) WHERE is_deleted = 0;
+CREATE INDEX IF NOT EXISTS idx_db_rows_page ON database_rows(page_id) WHERE is_deleted = 0;
 "#;
 
 /// Validate and normalize a 256-bit key represented as 64 hex characters.

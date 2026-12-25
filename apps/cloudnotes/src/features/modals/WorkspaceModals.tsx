@@ -1,4 +1,4 @@
-import { Button, Input, Modal, useToast } from "@cloudnotes/ui";
+import { Button, EmojiPicker, Input, Modal, Popover, useToast } from "@cloudnotes/ui";
 import { KeyRound, Lock, Plus } from "lucide-react";
 import React, { useMemo, useState } from "react";
 import { EMOJI_PRESETS, WORKSPACE_ACCENT_PRESETS } from "@/lib/format";
@@ -137,8 +137,8 @@ export function WorkspaceModals() {
             <div className="mb-1.5 text-xs font-medium text-[var(--cn-text-secondary)]">
               图标
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {EMOJI_PRESETS.slice(0, 12).map((em) => (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {EMOJI_PRESETS.slice(0, 10).map((em) => (
                 <button
                   key={em}
                   type="button"
@@ -152,6 +152,26 @@ export function WorkspaceModals() {
                   {em}
                 </button>
               ))}
+              <Popover
+                trigger={
+                  <button
+                    type="button"
+                    className="flex h-8 items-center gap-1 rounded-md border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] px-2 text-xs text-[var(--cn-text-secondary)] hover:border-[var(--cn-accent)]"
+                  >
+                    <span>{icon}</span>
+                    <span>更多 Emoji...</span>
+                  </button>
+                }
+                content={(close) => (
+                  <EmojiPicker
+                    autoFocusSearch
+                    onSelect={(em) => {
+                      setIcon(em);
+                      close();
+                    }}
+                  />
+                )}
+              />
             </div>
           </div>
 

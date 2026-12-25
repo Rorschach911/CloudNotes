@@ -43,4 +43,11 @@ describe("Slash menu Chinese + Pinyin initial matching", () => {
     expect(matchChineseOrPinyin("个人笔记", "biji")).toBe(true);
     expect(matchChineseOrPinyin("个人笔记", "xyz")).toBe(false);
   });
+
+  it("matches /dwb -> 多维表格 and /bq -> 表情符号", () => {
+    expect(filterSlashMenuItems("/dwb")[0].id).toBe("inline_database");
+    expect(filterSlashMenuItems("/database")[0].id).toBe("inline_database");
+    expect(filterSlashMenuItems("/bq")[0].id).toBe("emoji");
+    expect(filterSlashMenuItems("/emoji")[0].id).toBe("emoji");
+  });
 });

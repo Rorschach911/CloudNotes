@@ -706,10 +706,46 @@ export const SubpageRefBlock = Node.create({
 });
 
 // ---------------------------------------------------------------------------
-// Reserved `database_ref` Placeholder (V3+ slot ONLY - no relational DB UI)
+// Embedded Multi-View Database Block (`database_ref`)
 // ---------------------------------------------------------------------------
 
-function DatabaseRefPlaceholderView({ node, selected }: NodeViewProps) {
+function DatabaseRefBlockView({ node, updateAttributes, editor, selected }: NodeViewProps) {
+  const { renderDatabase, onCreateInlineDatabase } = useEditorRuntime();
+  const [creating, setCreating] = useState(false);
+  const databaseId = String(node.attrs.databaseId ?? "");
+  const viewId = node.attrs.viewId ? String(node.attrs.viewId) : null;
+
+  const handleInitInline = async () => {
+    if (!onCreateInlineDatabase || creating) return;
+    setCreating(true);
+    try {
+      const created = await onCreateInlineDatabase(
+        node.attrs.title ? String(node.attrs.title) : "内联多维表",
+      );
+      if (created) {
+        updateAttributes({
+          databaseId: created.databaseId,
+          title: created.title,
+        });
+      }
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  if (databaseId && renderDatabase) {
+    return (
+      <NodeViewWrapper
+        className={`cn-database-ref-embedded ${selected ? "cn-block-selected" : ""}`}
+        data-block-id={node.attrs.blockId}
+      >
+        <div contentEditable={false} style={{ margin: "12px 0" }}>
+          {renderDatabase(databaseId, viewId)}
+        </div>
+      </NodeViewWrapper>
+    );
+  }
+
   return (
     <NodeViewWrapper
       className={`cn-database-ref-placeholder ${selected ? "cn-block-selected" : ""}`}
@@ -717,14 +753,26 @@ function DatabaseRefPlaceholderView({ node, selected }: NodeViewProps) {
     >
       <div contentEditable={false} className="cn-database-ref-inner">
         <Database size={16} />
-        <div>
+        <div style={{ flex: 1 }}>
           <div style={{ fontWeight: 500, fontSize: 13 }}>
-            {node.attrs.title || "多维表格占位块（远期预留）"}
+            {node.attrs.title || "多维表格"}
           </div>
           <div style={{ fontSize: 11.5, color: "var(--cn-text-muted)" }}>
-            database_ref 预留节点（ID: {node.attrs.databaseId || "reserved"}）— 当前版本请使用增强型普通表格。
+            {databaseId
+              ? `关联多维表 ID: ${databaseId}`
+              : "尚未绑定多维表数据源，点击右侧按钮立即初始化内联多维表。"}
           </div>
         </div>
+        {!databaseId && editor.isEditable && onCreateInlineDatabase && (
+          <button
+            type="button"
+            className="cn-code-action-btn"
+            disabled={creating}
+            onClick={() => void handleInitInline()}
+          >
+            {creating ? "创建中..." : "初始化多维表"}
+          </button>
+        )}
       </div>
     </NodeViewWrapper>
   );
@@ -749,6 +797,6 @@ export const DatabaseRefBlock = Node.create({
     return ["div", mergeAttributes(HTMLAttributes, { "data-type": "database-ref" })];
   },
   addNodeView() {
-    return ReactNodeViewRenderer(DatabaseRefPlaceholderView);
+    return ReactNodeViewRenderer(DatabaseRefBlockView);
   },
 });

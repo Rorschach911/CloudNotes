@@ -1,11 +1,13 @@
 import type { SearchHit, SearchScope, ThemeMode } from "@cloudnotes/shared-types";
 import { Badge, useToast } from "@cloudnotes/ui";
 import {
+  Database,
   FilePlus2,
   FolderPlus,
   Loader2,
   Lock,
   Palette,
+  Plug,
   RefreshCw,
   Search,
   Settings,
@@ -14,7 +16,7 @@ import {
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { formatRelativeTime, splitHighlightedSegments } from "@/lib/format";
-import { formatAppError, searchWorkspace } from "@/lib/ipc";
+import { createDatabase, formatAppError, searchWorkspace } from "@/lib/ipc";
 import { useSecurityStore } from "@/stores/securityStore";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
@@ -51,6 +53,7 @@ export function CommandPalette() {
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
   const pageTree = useWorkspaceStore((s) => s.pageTree);
   const createPage = useWorkspaceStore((s) => s.createPage);
+  const loadPageTree = useWorkspaceStore((s) => s.loadPageTree);
   const switchWorkspace = useWorkspaceStore((s) => s.switchWorkspace);
   const triggerSync = useWorkspaceStore((s) => s.triggerSync);
 
@@ -163,6 +166,37 @@ export function CommandPalette() {
             icon: folder.icon,
           });
         },
+      },
+      {
+        id: "new-database",
+        label: "新建多维表",
+        keywords: "new database table kanban duoweibiao dwb 多维表 看板",
+        icon: <Database size={15} />,
+        run: async () => {
+          if (!activeWorkspaceId) return;
+          const db = await createDatabase({
+            workspace_id: activeWorkspaceId,
+            title: "未命名多维表",
+            icon: "🗂️",
+            is_inline: false,
+          });
+          await loadPageTree(activeWorkspaceId);
+          if (db.database.page_id) {
+            openPage({
+              workspaceId: activeWorkspaceId,
+              pageId: db.database.page_id,
+              title: db.database.title,
+              icon: db.database.icon,
+            });
+          }
+        },
+      },
+      {
+        id: "open-mcp-settings",
+        label: "配置本地 MCP Server（AI 工具接入）",
+        keywords: "mcp server ai claude cursor codex antigravity 接入",
+        icon: <Plug size={15} />,
+        run: () => openSettings("mcp"),
       },
       {
         id: "quick-capture",

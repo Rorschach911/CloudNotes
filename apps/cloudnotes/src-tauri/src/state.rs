@@ -11,16 +11,20 @@ use std::sync::Arc;
 use chrono::Local;
 use cn_core::{
     new_id, now_ms, AppError, AppResult, ApplyBlockMutationsInput, ApplyBlockMutationsResult,
-    AttachmentMeta, BacklinkItem, BlockMutation, BlockPreview, CreatePageInput,
-    CreateWorkspaceInput, FolderItemsResponse, HlcClock, IngestAttachmentBytesInput,
+    AttachmentMeta, BacklinkItem, BlockMutation, BlockPreview, CreateDatabaseFieldInput,
+    CreateDatabaseInput, CreateDatabaseRowInput, CreateDatabaseViewInput, CreatePageInput,
+    CreateWorkspaceInput, DatabaseFieldDef, DatabaseFullData, DatabaseMeta, DatabaseRowItem,
+    DatabaseViewDef, FolderItemsResponse, HlcClock, IngestAttachmentBytesInput,
     IngestAttachmentPathInput, InitMasterSecurityInput, InitMasterSecurityResult, KeyMode,
-    LockState, MovePageCrossWorkspaceInput, MovePageInput, NodeType, PageBlocksResponse, PageMeta,
-    PageNode, PageSnapshotMeta, PinFormat, QuickCaptureInput, QuickCaptureResult,
-    QuickCaptureTarget, RotateMasterPasswordInput, RotateMasterPasswordResult, SearchHit,
-    SearchQuery, SecurityLockChangedEvent, SecurityStatus, SyncStateKind, TagItem,
-    UnlockRecoveryInput, UpdatePageMetaInput, UpdateSecurityPolicyInput, UpdateWorkspaceInput,
-    WorkspaceSummary,
+    LockState, McpServerConfig, MovePageCrossWorkspaceInput, MovePageInput, NodeType,
+    PageBlocksResponse, PageMeta, PageNode, PageSnapshotMeta, PinFormat, QuickCaptureInput,
+    QuickCaptureResult, QuickCaptureTarget, RotateMasterPasswordInput, RotateMasterPasswordResult,
+    RowDatabaseContext, SearchHit, SearchQuery, SecurityLockChangedEvent, SecurityStatus,
+    SyncStateKind, TagItem, UnlockRecoveryInput, UpdateDatabaseFieldInput, UpdateDatabaseInput,
+    UpdateDatabaseRowInput, UpdateDatabaseViewInput, UpdatePageMetaInput,
+    UpdateSecurityPolicyInput, UpdateWorkspaceInput, WorkspaceSummary,
 };
+use cn_mcp::{generate_mcp_auth_token, McpBackend};
 use cn_crypto::{
     derive_kek_password, secure_wipe_dir, secure_wipe_file, unwrap_secret_bytes, wrap_secret_bytes,
     write_bytes_atomic, KdfParams, VaultKeys, VaultMeta, WrappedKey,
@@ -1370,6 +1374,220 @@ impl AppCoreService {
             count += 1;
         }
         Ok(count)
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-View Databases (SQLCipher encrypted)
+    // -----------------------------------------------------------------------
+
+    pub fn list_databases(&self, workspace_id: &str) -> AppResult<Vec<DatabaseMeta>> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.list_databases()
+    }
+
+    pub fn get_database(
+        &self,
+        workspace_id: &str,
+        database_id: &str,
+    ) -> AppResult<DatabaseFullData> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.get_database(database_id)
+    }
+
+    pub fn get_database_by_page_id(
+        &self,
+        workspace_id: &str,
+        page_id: &str,
+    ) -> AppResult<Option<DatabaseFullData>> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.get_database_by_page_id(page_id)
+    }
+
+    pub fn get_row_database_context(
+        &self,
+        workspace_id: &str,
+        page_id: &str,
+    ) -> AppResult<Option<RowDatabaseContext>> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.get_row_database_context(page_id)
+    }
+
+    pub fn create_database(&self, input: CreateDatabaseInput) -> AppResult<DatabaseFullData> {
+        let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
+        db.create_database(&input, &self.hlc_clock)
+    }
+
+    pub fn update_database(&self, input: UpdateDatabaseInput) -> AppResult<DatabaseMeta> {
+        let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
+        db.update_database(&input, &self.hlc_clock)
+    }
+
+    pub fn create_database_field(
+        &self,
+        input: CreateDatabaseFieldInput,
+    ) -> AppResult<DatabaseFieldDef> {
+        let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
+        db.create_database_field(&input, &self.hlc_clock)
+    }
+
+    pub fn update_database_field(
+        &self,
+        input: UpdateDatabaseFieldInput,
+    ) -> AppResult<DatabaseFieldDef> {
+        let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
+        db.update_database_field(&input)
+    }
+
+    pub fn delete_database_field(
+        &self,
+        workspace_id: &str,
+        database_id: &str,
+        field_id: &str,
+    ) -> AppResult<()> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.delete_database_field(database_id, field_id)
+    }
+
+    pub fn create_database_view(
+        &self,
+        input: CreateDatabaseViewInput,
+    ) -> AppResult<DatabaseViewDef> {
+        let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
+        db.create_database_view(&input, &self.hlc_clock)
+    }
+
+    pub fn update_database_view(
+        &self,
+        input: UpdateDatabaseViewInput,
+    ) -> AppResult<DatabaseViewDef> {
+        let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
+        db.update_database_view(&input)
+    }
+
+    pub fn delete_database_view(
+        &self,
+        workspace_id: &str,
+        database_id: &str,
+        view_id: &str,
+    ) -> AppResult<()> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.delete_database_view(database_id, view_id)
+    }
+
+    pub fn create_database_row(
+        &self,
+        input: CreateDatabaseRowInput,
+    ) -> AppResult<DatabaseRowItem> {
+        let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
+        db.create_database_row(&input, &self.hlc_clock)
+    }
+
+    pub fn update_database_row(
+        &self,
+        input: UpdateDatabaseRowInput,
+    ) -> AppResult<DatabaseRowItem> {
+        let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
+        db.update_database_row(&input, &self.hlc_clock)
+    }
+
+    pub fn delete_database_row(
+        &self,
+        workspace_id: &str,
+        database_id: &str,
+        row_id: &str,
+    ) -> AppResult<()> {
+        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        db.delete_database_row(database_id, row_id, &self.hlc_clock)
+    }
+
+    // -----------------------------------------------------------------------
+    // Local MCP Server Configuration Persistence
+    // -----------------------------------------------------------------------
+
+    pub fn load_mcp_config(&self) -> AppResult<McpServerConfig> {
+        let path = self.data_dir.join("mcp_config.json");
+        if path.exists() {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(mut cfg) = serde_json::from_str::<McpServerConfig>(&raw) {
+                    if cfg.auth_token.trim().is_empty() {
+                        cfg.auth_token = generate_mcp_auth_token();
+                        let _ = self.save_mcp_config(&cfg);
+                    }
+                    return Ok(cfg);
+                }
+            }
+        }
+        let mut cfg = McpServerConfig::default();
+        cfg.auth_token = generate_mcp_auth_token();
+        let _ = self.save_mcp_config(&cfg);
+        Ok(cfg)
+    }
+
+    pub fn save_mcp_config(&self, cfg: &McpServerConfig) -> AppResult<()> {
+        let path = self.data_dir.join("mcp_config.json");
+        let bytes = serde_json::to_vec_pretty(cfg)?;
+        write_bytes_atomic(&path, &bytes)?;
+        Ok(())
+    }
+}
+
+impl McpBackend for AppCoreService {
+    fn require_unlocked(&self) -> AppResult<()> {
+        self.security.require_unlocked()
+    }
+
+    fn list_workspaces(&self) -> AppResult<Vec<WorkspaceSummary>> {
+        AppCoreService::list_workspaces(self)
+    }
+
+    fn get_page_tree(&self, workspace_id: &str) -> AppResult<Vec<PageNode>> {
+        AppCoreService::get_page_tree(self, workspace_id)
+    }
+
+    fn get_page_blocks(&self, workspace_id: &str, page_id: &str) -> AppResult<PageBlocksResponse> {
+        AppCoreService::get_page_blocks(self, workspace_id, page_id)
+    }
+
+    fn get_backlinks(
+        &self,
+        workspace_id: &str,
+        target_page_id: &str,
+        target_block_id: Option<&str>,
+    ) -> AppResult<Vec<BacklinkItem>> {
+        AppCoreService::get_backlinks(self, workspace_id, target_page_id, target_block_id)
+    }
+
+    fn search_workspace(&self, query: SearchQuery) -> AppResult<Vec<SearchHit>> {
+        AppCoreService::search_workspace(self, query)
+    }
+
+    fn create_page(&self, input: CreatePageInput) -> AppResult<PageMeta> {
+        AppCoreService::create_page(self, input)
+    }
+
+    fn apply_block_mutations(&self, input: ApplyBlockMutationsInput) -> AppResult<u32> {
+        let res = AppCoreService::apply_block_mutations(self, input)?;
+        Ok(res.applied_count)
+    }
+
+    fn quick_capture_append(&self, input: QuickCaptureInput) -> AppResult<QuickCaptureResult> {
+        AppCoreService::quick_capture_append(self, input)
+    }
+
+    fn list_databases(&self, workspace_id: &str) -> AppResult<Vec<DatabaseMeta>> {
+        AppCoreService::list_databases(self, workspace_id)
+    }
+
+    fn get_database(&self, workspace_id: &str, database_id: &str) -> AppResult<DatabaseFullData> {
+        AppCoreService::get_database(self, workspace_id, database_id)
+    }
+
+    fn create_database_row(&self, input: CreateDatabaseRowInput) -> AppResult<DatabaseRowItem> {
+        AppCoreService::create_database_row(self, input)
+    }
+
+    fn update_database_row(&self, input: UpdateDatabaseRowInput) -> AppResult<DatabaseRowItem> {
+        AppCoreService::update_database_row(self, input)
     }
 }
 

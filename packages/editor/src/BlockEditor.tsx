@@ -69,6 +69,10 @@ import {
   type BlockCandidate,
   type LinkTriggerState,
 } from "./components/LinkAutocompletePopup";
+import {
+  EmojiAutocompletePopup,
+  type EmojiTriggerState,
+} from "./components/EmojiAutocompletePopup";
 import { FloatingBubbleMenu } from "./components/FloatingBubbleMenu";
 import { BlockHandle } from "./components/BlockHandle";
 import { MobileEditorToolbar } from "./components/MobileEditorToolbar";
@@ -105,15 +109,18 @@ export interface BlockEditorProps {
   onCopyBlockLink?: (pageId: string, blockId: string) => void;
   onTocChange?: (headings: TocHeadingItem[]) => void;
   onEditorReady?: (editor: Editor | null) => void;
+  renderDatabase?: (databaseId: string, viewId?: string | null) => React.ReactNode;
+  onCreateInlineDatabase?: (title?: string) => Promise<{ databaseId: string; title: string } | null>;
 }
 
 function detectTriggers(editor: Editor): {
   slash: SlashTriggerState | null;
   link: LinkTriggerState | null;
+  emoji: EmojiTriggerState | null;
 } {
   const { selection } = editor.state;
   if (!selection.empty || !editor.isEditable || editor.isActive("codeBlock")) {
-    return { slash: null, link: null };
+    return { slash: null, link: null, emoji: null };
   }
 
   const { $from } = selection;
@@ -137,6 +144,7 @@ function detectTriggers(editor: Editor): {
     const query = pageLinkMatch[1];
     return {
       slash: null,
+      emoji: null,
       link: {
         mode: "pageLink",
         query,
@@ -152,6 +160,7 @@ function detectTriggers(editor: Editor): {
     const query = blockRefMatch[1];
     return {
       slash: null,
+      emoji: null,
       link: {
         mode: "blockRef",
         query,
@@ -174,10 +183,28 @@ function detectTriggers(editor: Editor): {
         coords: getCoords(),
       },
       link: null,
+      emoji: null,
     };
   }
 
-  return { slash: null, link: null };
+  // 4. Check `:keyword` emoji trigger (at start of block or after whitespace, 1+ chars)
+  const emojiMatch = textBefore.match(/(?:^|\s):([^\s:]{1,20})$/);
+  if (emojiMatch) {
+    const query = emojiMatch[1];
+    const tokenLen = query.length + 1;
+    return {
+      slash: null,
+      link: null,
+      emoji: {
+        active: true,
+        query,
+        range: { from: $from.pos - tokenLen, to: $from.pos },
+        coords: getCoords(),
+      },
+    };
+  }
+
+  return { slash: null, link: null, emoji: null };
 }
 
 export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(function BlockEditor(
@@ -201,12 +228,15 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
     onCopyBlockLink,
     onTocChange,
     onEditorReady,
+    renderDatabase,
+    onCreateInlineDatabase,
   },
   ref,
 ) {
   const canvasRef = useRef<HTMLDivElement>(null);
   const [slashTrigger, setSlashTrigger] = useState<SlashTriggerState | null>(null);
   const [linkTrigger, setLinkTrigger] = useState<LinkTriggerState | null>(null);
+  const [emojiTrigger, setEmojiTrigger] = useState<EmojiTriggerState | null>(null);
   const [zoomedBlockId, setZoomedBlockId] = useState<string | null>(null);
 
   const effectiveReadOnly = readOnly || Boolean(pageProps?.read_only_lock);
@@ -365,14 +395,16 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
         const json = ed.getJSON();
         queueRef.current?.schedule(json);
         onTocChangeRef.current?.(extractTocHeadings(json));
-        const { slash, link } = detectTriggers(ed);
+        const { slash, link, emoji } = detectTriggers(ed);
         setSlashTrigger(slash);
         setLinkTrigger(link);
+        setEmojiTrigger(emoji);
       },
       onSelectionUpdate({ editor: ed }) {
-        const { slash, link } = detectTriggers(ed);
+        const { slash, link, emoji } = detectTriggers(ed);
         setSlashTrigger(slash);
         setLinkTrigger(link);
+        setEmojiTrigger(emoji);
       },
     },
     [pageId],
@@ -405,6 +437,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
       setZoomedBlockId(null);
       setSlashTrigger(null);
       setLinkTrigger(null);
+      setEmojiTrigger(null);
       const nextDoc = blocksToTiptapDoc(blocks);
       queueRef.current?.reset(blocks, nextDoc);
       if (editor) {
@@ -525,6 +558,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
       onOpenLightbox,
       onCopyBlockLink,
       onZoomBlock: setZoomedBlockId,
+      renderDatabase,
+      onCreateInlineDatabase,
       zoomedBlockId,
     }),
     [
@@ -539,9 +574,32 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
       onFetchBlockPreview,
       onOpenLightbox,
       onCopyBlockLink,
+      renderDatabase,
+      onCreateInlineDatabase,
       zoomedBlockId,
     ],
   );
+
+  const handleOpenEmojiPickerAtCursor = useCallback(() => {
+    if (!editor) return;
+    const { from } = editor.state.selection;
+    let coords = { top: 140, left: 160 };
+    try {
+      const c = editor.view.coordsAtPos(from);
+      coords = {
+        top: Math.min(c.bottom + 6, Math.max(16, window.innerHeight - 350)),
+        left: Math.min(c.left, Math.max(16, window.innerWidth - 320)),
+      };
+    } catch {
+      // fallback coords
+    }
+    setEmojiTrigger({
+      active: true,
+      query: "",
+      range: { from, to: from },
+      coords,
+    });
+  }, [editor]);
 
   const fontClass =
     pageProps?.font_family === "serif"
@@ -610,6 +668,10 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
                 editor={editor}
                 trigger={slashTrigger}
                 onClose={() => setSlashTrigger(null)}
+                actionContext={{
+                  onCreateInlineDatabase,
+                  onOpenEmojiPicker: handleOpenEmojiPickerAtCursor,
+                }}
               />
             )}
 
@@ -622,6 +684,14 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
                 onCreateLinkedPage={onCreateLinkedPage}
                 onSearchBlocks={onSearchBlocks}
                 onClose={() => setLinkTrigger(null)}
+              />
+            )}
+
+            {editor && emojiTrigger && (
+              <EmojiAutocompletePopup
+                editor={editor}
+                trigger={emojiTrigger}
+                onClose={() => setEmojiTrigger(null)}
               />
             )}
           </div>

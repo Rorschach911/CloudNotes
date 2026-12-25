@@ -1,5 +1,7 @@
 pub mod attachments;
 pub mod blocks;
+pub mod database;
+pub mod mcp;
 pub mod pages;
 pub mod search_tags;
 pub mod security;
@@ -8,6 +10,8 @@ pub mod workspace;
 
 pub use attachments::*;
 pub use blocks::*;
+pub use database::*;
+pub use mcp::*;
 pub use pages::*;
 pub use search_tags::*;
 pub use security::*;

@@ -5,6 +5,11 @@ import { createEmptyTableData, tableDataToTiptapNode } from "../utils/tableClipb
 
 export type SlashItemCategory = "基础块" | "强调与排版" | "专业与表格" | "媒体与高级块";
 
+export interface SlashActionContext {
+  onCreateInlineDatabase?: (title?: string) => Promise<{ databaseId: string; title: string } | null>;
+  onOpenEmojiPicker?: () => void;
+}
+
 export interface SlashMenuItem {
   id: string;
   label: string;
@@ -12,7 +17,7 @@ export interface SlashMenuItem {
   category: SlashItemCategory;
   icon: string;
   keywords: string[];
-  action: (editor: Editor) => void;
+  action: (editor: Editor, ctx?: SlashActionContext) => void;
 }
 
 export const SLASH_MENU_ITEMS: SlashMenuItem[] = [
@@ -193,6 +198,58 @@ export const SLASH_MENU_ITEMS: SlashMenuItem[] = [
     action: (editor) => {
       const tableNode = tableDataToTiptapNode(createEmptyTableData(3, 3));
       editor.chain().focus().insertContent(tableNode).run();
+    },
+  },
+  {
+    id: "inline_database",
+    label: "多维表格",
+    description: "支持表格/看板/日历/画廊/列表多视图、筛选排序与行即页面",
+    category: "专业与表格",
+    icon: "🗂️",
+    keywords: ["dwb", "dwbg", "database", "db", "kanban", "board", "duoweibiao", "duoweibiaoge"],
+    action: (editor, ctx) => {
+      if (ctx?.onCreateInlineDatabase) {
+        void ctx.onCreateInlineDatabase("内联多维表").then((created) => {
+          if (!created) return;
+          editor
+            .chain()
+            .focus()
+            .insertContent({
+              type: "databaseRef",
+              attrs: {
+                blockId: ulid(),
+                databaseId: created.databaseId,
+                viewId: null,
+                title: created.title,
+              },
+            })
+            .run();
+        });
+      } else {
+        editor
+          .chain()
+          .focus()
+          .insertContent({
+            type: "databaseRef",
+            attrs: { blockId: ulid(), databaseId: "", viewId: null, title: "内联多维表" },
+          })
+          .run();
+      }
+    },
+  },
+  {
+    id: "emoji",
+    label: "表情符号 (Emoji)",
+    description: "打开表情选择器（或直接输入 :关键词 快速插入）",
+    category: "基础块",
+    icon: "😊",
+    keywords: ["bq", "bqfh", "emoji", "smile", "face", "biaoqing", "biaoqingfuhao"],
+    action: (editor, ctx) => {
+      if (ctx?.onOpenEmojiPicker) {
+        ctx.onOpenEmojiPicker();
+      } else {
+        editor.chain().focus().insertContent("😊 ").run();
+      }
     },
   },
   {

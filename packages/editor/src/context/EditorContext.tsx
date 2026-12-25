@@ -14,6 +14,8 @@ export interface EditorRuntimeContextValue {
   onOpenLightbox?: (src: string, caption?: string) => void;
   onCopyBlockLink?: (pageId: string, blockId: string) => void;
   onZoomBlock?: (blockId: string | null) => void;
+  renderDatabase?: (databaseId: string, viewId?: string | null) => React.ReactNode;
+  onCreateInlineDatabase?: (title?: string) => Promise<{ databaseId: string; title: string } | null>;
   zoomedBlockId: string | null;
 }
 
