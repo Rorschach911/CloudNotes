@@ -1,108 +1,34 @@
 name: CloudNotes Web
 on:
-  pull_request:
-    branches: [main]
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
-
-permissions:
-  contents: read
 
 concurrency:
   group: cloudnotes-web-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+  packages: write
+
 jobs:
-  test:
-    runs-on: macos-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Build and test shared UI
-        run: |
-          npm install -g pnpm@10.6.5 --registry=https://registry.npmjs.org
-          pnpm install --frozen-lockfile --registry=https://registry.npmjs.org
-          pnpm test
-          pnpm build
-      - name: Test web, desktop and shared core
-        run: |
-          rustup update stable --no-self-update
-          cargo +stable test --locked --workspace
-
-  image:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Prepare image name
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          load: true
-          platforms: linux/${{ matrix.arch }}
-          tags: cloudnotes:check
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=web-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=web-${{ matrix.arch }}
-      - name: Check login, editing and container replacement
-        run: python3 scripts/test-web-image.py cloudnotes:check
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push tested platform image
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-        run: |
-          tag="$IMAGE:build-$GITHUB_RUN_ID-${{ matrix.arch }}"
-          docker tag cloudnotes:check "$tag"
-          docker push "$tag"
-
-  publish:
-    needs: [test, image]
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+  verify:
     runs-on: ubuntu-24.04
-    permissions:
-      packages: write
     steps:
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish the multi-platform manifest
+      - name: Check visibility using an empty image before publishing application data
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          tags=(-t "$image:sha-${GITHUB_SHA::12}")
-          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            tags+=(-t "$image:dev")
-          elif [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            tags+=(-t "$image:$GITHUB_REF_NAME" -t "$image:latest")
-          else
-            echo "Expected a stable vX.Y.Z version"; exit 1
-          fi
-          docker buildx imagetools create "${tags[@]}" \
-            "$image:build-$GITHUB_RUN_ID-amd64" "$image:build-$GITHUB_RUN_ID-arm64"
-          docker buildx imagetools inspect "$image:sha-${GITHUB_SHA::12}"
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          image="ghcr.io/$owner/cloudnotes-web:visibility-check"
+          printf 'FROM scratch\nLABEL purpose=visibility-check\n' | docker build -t "$image" -
+          docker push "$image"
+          visibility=$(gh api "/users/$GITHUB_REPOSITORY_OWNER/packages/container/cloudnotes-web" --jq .visibility)
+          echo "Visibility: $visibility"
+          test "$visibility" = private
