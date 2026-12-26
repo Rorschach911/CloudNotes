@@ -1,6 +1,6 @@
 // Build the same self-contained APK for both modes. Only the signing key differs.
 import { spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import {
   copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
   readdirSync, renameSync, rmSync, statSync, writeFileSync,
@@ -84,15 +84,22 @@ function run(executable, args, env, showLog = false) {
   return result.stdout;
 }
 
-export function checkApk({ metadata, files, certificates }, { mode, targets }, identifier) {
+export function checkApk({ metadata, files, certificates, expectedCertificate }, { mode, targets }, identifier) {
   if (!metadata.includes("package: name='" + identifier + "'") || !metadata.includes("android.permission.INTERNET")
       || metadata.includes("application-debuggable")) throw new Error("Unexpected Android package ID, network permission or debug mode.");
   const libraries = [...files.matchAll(/^lib\/([^/]+)\/libcloudnotes_tauri_lib\.so\r?$/gm)].map((match) => match[1]);
   if (libraries.length !== targets.length || !targets.every((target) => libraries.includes(abis.get(target)))) {
     throw new Error("APK does not contain the selected native architectures.");
   }
-  const debug = /CN\s*=\s*Android Debug(?:,|\s*$)/im.test(certificates);
-  if (debug !== (mode === "debug") || !/Signer #1 certificate SHA-256 digest: [a-f0-9]{64}/i.test(certificates)) {
+  // Use the actual certificate, independent of apksigner's human-readable labels.
+  const pems = certificates.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || [];
+  if (pems.length !== 1) throw new Error("Expected exactly one verified APK signing certificate.");
+  const signer = new X509Certificate(pems[0]);
+  if (!signer.raw.equals(new X509Certificate(expectedCertificate).raw)) {
+    throw new Error("APK signer does not match the selected keystore entry.");
+  }
+  const debug = /^CN=Android Debug$/im.test(signer.subject);
+  if (debug !== (mode === "debug")) {
     throw new Error("APK signer does not match the requested signing mode.");
   }
 }
@@ -137,11 +144,13 @@ export function build(options, env = process.env, root = sourceRoot, exec = run)
     }
     exec(tools.java, ["-jar", tools.signer, "sign", "--ks", store, "--ks-key-alias", key.alias,
       "--ks-pass", "env:CN_STORE_PASS", "--key-pass", "env:CN_KEY_PASS", "--out", signed, aligned], signingEnv);
-    const certificates = exec(tools.java, ["-jar", tools.signer, "verify", "--print-certs", signed], clean);
+    const expectedCertificate = exec(tools.keytool, ["-exportcert", "-rfc", "-alias", key.alias,
+      "-keystore", store, "-storepass:env", "CN_STORE_PASS"], signingEnv);
+    const certificates = exec(tools.java, ["-jar", tools.signer, "verify", "--print-certs-pem", signed], clean);
     exec(tools.align, ["-c", "-P", "16", "4", signed], clean);
     const metadata = exec(tools.aapt, ["dump", "badging", signed], clean);
     const files = exec(tools.jar, ["tf", signed], clean);
-    checkApk({ metadata, files, certificates }, options, config.identifier);
+    checkApk({ metadata, files, certificates, expectedCertificate }, options, config.identifier);
 
     const name = "CloudNotes-" + config.version + "-android-" + targets.join("-") + "-" + mode + ".apk";
     const digest = createHash("sha256").update(readFileSync(signed)).digest("hex");

@@ -15,7 +15,7 @@
 
 ## 本地构建
 
-安装 Node.js 22、pnpm 10、稳定版 Rust 和 [Tauri Android 先决条件](https://v2.tauri.app/start/prerequisites/)。在 SDK Manager 中安装 Android SDK Platform 37、Platform Tools、Build Tools 36.0.0、Command-line Tools 及 NDK 28.2.13676358。CI 使用 JDK 17。以下示例使用 macOS 默认安装路径。
+安装 Node.js 22、pnpm 10、稳定版 Rust 和 [Tauri Android 先决条件](https://v2.tauri.app/start/prerequisites/)。在 SDK Manager 中安装 Android SDK Platform 37.0（`platforms;android-37.0`）、Platform Tools、Build Tools 36.0.0、Command-line Tools 及 NDK 28.2.13676358。CI 使用 JDK 17。以下示例使用 macOS 默认安装路径。
 
 ```sh
 export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"

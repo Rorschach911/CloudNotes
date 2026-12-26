@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { rootCertificates } from "node:tls";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -8,7 +9,20 @@ import { build, options, checkApk } from "./android-apk.mjs";
 
 const metadata = "package: name='app.cloudnotes.desktop' versionCode='1'\nuses-permission: name='android.permission.INTERNET'";
 const files = "lib/arm64-v8a/libcloudnotes_tauri_lib.so\nlib/x86_64/libcloudnotes_tauri_lib.so\n";
-const cert = (cn) => "Signer #1 certificate DN: CN=" + cn + ", O=Test\nSigner #1 certificate SHA-256 digest: " + "0".repeat(64);
+// Public certificate fixtures only. No private signing keys are needed for unit tests.
+const debugCert = `-----BEGIN CERTIFICATE-----
+MIIBwzCCAWmgAwIBAgIUQ5rcg0GNPJ6yQ+JzbsU1KQpo9/gwCgYIKoZIzj0EAwIw
+NzELMAkGA1UEBhMCVVMxEDAOBgNVBAoMB0FuZHJvaWQxFjAUBgNVBAMMDUFuZHJv
+aWQgRGVidWcwHhcNMjYxMjI2MTcxNTAwWhcNMjYxMjMxMTcxNTAwWjA3MQswCQYD
+VQQGEwJVUzEQMA4GA1UECgwHQW5kcm9pZDEWMBQGA1UEAwwNQW5kcm9pZCBEZWJ1
+ZzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABCMGttk4nrt9pHGZcSZbzRHkJaMP
+3OBjNbdP+QS75poZEkMoCkml5+b6jUBCsdpwoDc0RW637/EGcukKaSdHHLijUzBR
+MB0GA1UdDgQWBBRgBbpEOJPelQ2gi5k1RlnqCo6KrjAfBgNVHSMEGDAWgBRgBbpE
+OJPelQ2gi5k1RlnqCo6KrjAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gA
+MEUCIFJIdwO+vXWJrEoW6v5o4ATbBRSKEIfcSUjB00Tx7bzUAiEA1UrUDT+2Nqpv
+ERaeDy9vQRgwmHOylTmMRf/SjExVqek=
+-----END CERTIFICATE-----`;
+const releaseCert = rootCertificates[0];
 
 function setup(t, mode = "debug") {
   const root = mkdtempSync(join(tmpdir(), "cloudnotes-apk-test-"));
@@ -46,6 +60,11 @@ function setup(t, mode = "debug") {
       write(apk, "unsigned");
     }
     if (cmd === "keytool") {
+      if (args[0] === "-exportcert") {
+        assert.ok(args.includes("-rfc"));
+        assert.equal(args[args.indexOf("-keystore") + 1], store);
+        return generated ? debugCert : releaseCert;
+      }
       assert.equal(mode, "debug");
       generated = true;
       write(args[args.indexOf("-keystore") + 1], "test-key");
@@ -60,7 +79,10 @@ function setup(t, mode = "debug") {
       }
       write(args[args.indexOf("--out") + 1], "signed");
     }
-    if (cmd === "java" && args[2] === "verify") return cert(generated ? "Android Debug" : "Release");
+    if (cmd === "java" && args[2] === "verify") {
+      assert.ok(args.includes("--print-certs-pem"));
+      return "Signer information\r\n" + (generated ? debugCert : releaseCert).replaceAll("\n", "\r\n");
+    }
     if (cmd === "aapt") return metadata;
     if (cmd === "jar") return files;
   }
@@ -121,13 +143,17 @@ test("rejects stale outputs and never exports an unverified APK", (t) => {
 
 test("checks identity, permission, signing mode and all requested native libraries", () => {
   const opts = options(["--mode", "release", "--targets", "aarch64,x86_64"]);
-  const valid = { metadata, files, certificates: cert("Release") };
+  const valid = { metadata, files, certificates: releaseCert, expectedCertificate: releaseCert };
+  checkApk(valid, opts, "app.cloudnotes.desktop");
   for (const change of [
     { metadata: metadata.replace("desktop", "other") },
     { metadata: metadata.replace("INTERNET", "NO") },
     { metadata: metadata + "\napplication-debuggable" },
     { files: "lib/arm64-v8a/libcloudnotes_tauri_lib.so" },
-    { certificates: cert("Android Debug") },
+    { certificates: debugCert, expectedCertificate: debugCert },
+    { certificates: rootCertificates[1] },
+    { certificates: releaseCert + "\n" + debugCert },
+    { certificates: "Signer #1 certificate SHA-256 digest: " + "0".repeat(64) },
     { certificates: "" },
   ]) assert.throws(() => checkApk({ ...valid, ...change }, opts, "app.cloudnotes.desktop"));
 });
