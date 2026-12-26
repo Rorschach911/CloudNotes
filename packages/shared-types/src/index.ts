@@ -8,7 +8,7 @@ export type SearchScope = "all" | "title_only" | "content_only" | "attachment_on
 export type QuickCaptureTarget = "inbox" | "daily_note";
 export type SyncProviderKind = "none" | "web_dav" | "s3";
 export type SyncStateKind = "idle" | "pushing" | "pulling" | "conflict_detected" | "error";
-export type ThemeMode = "light" | "warm" | "dark" | "system";
+export type ThemeMode = "light" | "warm" | "dark" | "klein" | "system";
 
 export type AppError =
   | { code: "NotInitialized" }

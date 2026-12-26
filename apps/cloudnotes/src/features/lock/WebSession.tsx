@@ -15,9 +15,10 @@ import { useSecurityStore } from "@/stores/securityStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
+import { AppearanceMenu } from "./AppearanceMenu";
 import { MathChallenge } from "./MathChallenge";
 
-const screen = "grid h-full place-items-center overflow-y-auto bg-[var(--cn-bg-app)] p-5";
+const screen = "cn-auth-screen grid h-full place-items-center overflow-y-auto bg-[var(--cn-bg-app)] p-5";
 
 export function WebSession({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<WebUser | null>();
@@ -74,7 +75,7 @@ export function WebSession({ children }: { children: React.ReactNode }) {
     <WebAccountContext.Provider value={{ user, update }}>
       {user.must_change ? (
         <main className={screen}>
-          <div className="w-full max-w-sm space-y-4">
+          <div className="cn-auth-change w-full max-w-sm space-y-4">
             <h1 className="m-0 flex items-center gap-2 break-all text-lg font-semibold">
               <CloudNotesLogo size={44} /> {user.username}
             </h1>
@@ -128,14 +129,15 @@ function LoginForm({ onLogin, initialError }: { onLogin: (user: WebSessionUser) 
 
   return (
     <main className={screen}>
-      <form className="w-full max-w-sm space-y-5 rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-6 shadow-lg"
+      <form className="cn-auth-card w-full max-w-sm space-y-5 rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-6 shadow-lg"
         onSubmit={login}>
         <div className="flex items-center gap-2.5">
           <CloudNotesLogo size={56} />
-          <div>
+          <div className="flex-1">
             <h1 className="m-0 text-xl font-semibold">CloudNotes</h1>
             <p className={hint}>{challenge ? "登录二次认证" : "登录个人笔记服务器"}</p>
           </div>
+          <AppearanceMenu />
         </div>
         {challenge ? (
           <Input label="动态验证码或恢复码" name="code" autoFocus autoComplete="one-time-code"

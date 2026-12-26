@@ -222,7 +222,7 @@ export function OnboardingWizard() {
   ];
 
   return (
-    <div className="h-full w-full overflow-y-auto bg-[var(--cn-bg-app)]">
+    <div className="cn-auth-screen h-full w-full overflow-y-auto bg-[var(--cn-bg-app)]">
       {/* Dedicated printable 24-word BIP-39 Recovery Card */}
       {recoveryWords.length > 0 && (
         <div className="cn-print-only p-8">
@@ -263,7 +263,7 @@ export function OnboardingWizard() {
 
       {/* Interactive Screen UI */}
       <div className="cn-screen-only flex min-h-full items-center justify-center p-4 sm:p-8">
-        <div className="w-full max-w-2xl rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-6 shadow-lg sm:p-8">
+        <div className="cn-auth-card w-full max-w-2xl rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-6 shadow-lg sm:p-8">
           {/* Header */}
           <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">

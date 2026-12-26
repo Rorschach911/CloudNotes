@@ -1,5 +1,5 @@
 import type { ThemeMode, TocHeadingItem } from "@cloudnotes/shared-types";
-import { applyTheme } from "@cloudnotes/ui";
+import { applyTheme, THEME_OPTIONS } from "@cloudnotes/ui";
 import { create } from "zustand";
 
 export type InspectorTab = "toc" | "backlinks" | "info";
@@ -9,11 +9,12 @@ const THEME_STORAGE_KEY = "cloudnotes.theme.v1";
 
 function loadInitialTheme(): ThemeMode {
   if (typeof window === "undefined") return "light";
-  const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-  if (saved === "light" || saved === "warm" || saved === "dark" || saved === "system") {
-    return saved;
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return THEME_OPTIONS.find(({ mode }) => mode === saved)?.mode ?? "light";
+  } catch {
+    return "light";
   }
-  return "light";
 }
 
 function detectInitialMobile(): boolean {
@@ -95,7 +96,11 @@ export const useUiStore = create<UiStoreState>((set) => ({
 
   setTheme: (theme) => {
     if (typeof window !== "undefined") {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+      } catch {
+        // Storage can be disabled in a private window. Still apply this selection.
+      }
     }
     applyTheme(theme);
     set({ theme });

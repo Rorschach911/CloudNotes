@@ -27,6 +27,7 @@ export const THEME_OPTIONS: ReadonlyArray<{ mode: ThemeMode; label: string; shor
   { mode: "light", label: "纯净白", shortLabel: "浅色" },
   { mode: "warm", label: "暖纸护眼", shortLabel: "暖纸" },
   { mode: "dark", label: "深邃暗夜", shortLabel: "暗夜" },
+  { mode: "klein", label: "雾紫极光", shortLabel: "极光" },
   { mode: "system", label: "跟随系统", shortLabel: "自动" },
 ] as const;
 
@@ -42,7 +43,7 @@ export function getTextColorVar(colorKey?: string | null): string | undefined {
   return found ? found.textVar : colorKey;
 }
 
-export function resolveTheme(mode: ThemeMode): "light" | "warm" | "dark" {
+export function resolveTheme(mode: ThemeMode): Exclude<ThemeMode, "system"> {
   if (mode === "system") {
     if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches) {
       return "dark";
@@ -67,7 +68,7 @@ export function applyTheme(mode: ThemeMode, accentColor?: string): void {
   document.documentElement.dataset.theme = resolved;
   if (accentColor) {
     document.documentElement.style.setProperty("--cn-accent", accentColor);
-    const soft = hexToRgba(accentColor, resolved === "dark" ? 0.18 : 0.12);
+    const soft = hexToRgba(accentColor, resolved === "dark" || resolved === "klein" ? 0.18 : 0.12);
     if (soft) {
       document.documentElement.style.setProperty("--cn-accent-soft", soft);
     }

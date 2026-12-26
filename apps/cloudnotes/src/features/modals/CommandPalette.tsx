@@ -1,5 +1,5 @@
-import type { SearchHit, SearchScope, ThemeMode } from "@cloudnotes/shared-types";
-import { Badge, useToast } from "@cloudnotes/ui";
+import type { SearchHit, SearchScope } from "@cloudnotes/shared-types";
+import { Badge, THEME_OPTIONS, useToast } from "@cloudnotes/ui";
 import {
   Database,
   FilePlus2,
@@ -120,9 +120,8 @@ export function CommandPalette() {
   }, [open, query, scope, activeWorkspaceId]);
 
   const actions = useMemo<QuickAction[]>(() => {
-    const nextThemeOrder: ThemeMode[] = ["light", "warm", "dark", "system"];
-    const nextTheme =
-      nextThemeOrder[(nextThemeOrder.indexOf(theme) + 1) % nextThemeOrder.length];
+    const current = THEME_OPTIONS.findIndex((option) => option.mode === theme);
+    const nextTheme = THEME_OPTIONS[(current + 1) % THEME_OPTIONS.length];
 
     const base: QuickAction[] = [
       {
@@ -216,10 +215,10 @@ export function CommandPalette() {
       },
       {
         id: "theme",
-        label: `切换主题（下一个：${nextTheme}）`,
-        keywords: "theme dark light warm zhuti 主题 深色 暖纸",
+        label: `切换主题 · ${nextTheme.label}`,
+        keywords: "theme dark light warm klein zhuti 主题 深色 暖纸 雾紫极光",
         icon: <Palette size={15} />,
-        run: () => setTheme(nextTheme),
+        run: () => setTheme(nextTheme.mode),
       },
       {
         id: "sync",

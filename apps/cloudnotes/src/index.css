@@ -130,3 +130,20 @@ body,
     max-height: none !important;
   }
 }
+
+@media screen {
+  :root[data-theme="klein"] .cn-auth-screen {
+    background: var(--cn-auth-background);
+  }
+
+  :root[data-theme="klein"] :is(.cn-auth-card, .cn-auth-change) {
+    background: rgba(24, 27, 36, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    box-shadow: var(--cn-shadow-lg);
+  }
+
+  :root[data-theme="klein"] .cn-auth-change {
+    border-radius: var(--cn-radius-xl);
+    padding: 24px;
+  }
+}

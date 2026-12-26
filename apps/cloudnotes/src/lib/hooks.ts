@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
 import { applyTheme } from "@cloudnotes/ui";
 import { useSecurityStore } from "@/stores/securityStore";
 import { useTabsStore } from "@/stores/tabsStore";
@@ -30,7 +30,7 @@ export function useResponsiveMobile(): boolean {
 export function useThemeSync(): void {
   const theme = useUiStore((s) => s.theme);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     applyTheme(theme);
     if (theme !== "system" || typeof window === "undefined") return;
     const mq = window.matchMedia("(prefers-color-scheme: dark)");

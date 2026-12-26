@@ -1138,10 +1138,10 @@ export function SettingsModal() {
                   界面外观主题
                 </div>
                 <div className="text-xs text-[var(--cn-text-secondary)]">
-                  支持浅色、暖纸护眼、深色与跟随系统自动切换
+                  选择配色，或跟随系统自动切换亮色和暗色
                 </div>
               </div>
-              <ThemeSwitcher value={theme} onChange={setTheme} />
+              <ThemeSwitcher value={theme} onChange={setTheme} variant="preview" />
             </div>
 
             {isTauri && (

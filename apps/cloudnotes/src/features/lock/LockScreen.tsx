@@ -15,6 +15,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { authenticatorStatus, formatAppError, loginChallenge, quickCaptureAppend } from "@/lib/ipc";
 import { validPassword, passwordRule, validPin } from "@/lib/password";
+import { AppearanceMenu } from "./AppearanceMenu";
 import { MathChallenge } from "./MathChallenge";
 import { WebLogoutButton } from "./WebSession";
 import { useSecurityStore } from "@/stores/securityStore";
@@ -314,15 +315,16 @@ export function LockScreen() {
       className="fixed inset-0 z-[100] flex flex-col items-center overflow-y-auto p-4"
       style={{
         background:
-          "radial-gradient(circle at top, var(--cn-bg-elevated) 0%, var(--cn-bg-app) 72%)",
+          "var(--cn-auth-background, radial-gradient(circle at top, var(--cn-bg-elevated) 0%, var(--cn-bg-app) 72%))",
       }}
     >
       <div
         key={shakeKey}
-        className={`my-auto w-full max-w-md shrink-0 rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-6 shadow-xl sm:p-7 ${
+        className={`cn-auth-card relative my-auto w-full max-w-md shrink-0 rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-6 shadow-xl sm:p-7 ${
           shakeKey > 0 ? "cn-animate-shake" : ""
         }`}
       >
+        <div className="absolute right-4 top-4"><AppearanceMenu /></div>
         {/* Top lock badge */}
         <div className="mb-5 flex flex-col items-center text-center">
           <CloudNotesLogo size={72} />
