@@ -22,6 +22,7 @@ pub fn router(state: Shared, dist: PathBuf) -> Router {
         .route("/api/activity", post(write))
         .route("/api/devices", get(read))
         .route("/api/devices/revoke", post(write))
+        .route("/api/account/mcp", get(read))
         .route("/api/account/{*action}", post(write))
         .route("/api/admin/backups/download/{name}", get(download))
         .route("/api/admin/{*action}", get(read).post(write))
@@ -35,6 +36,7 @@ pub fn router(state: Shared, dist: PathBuf) -> Router {
     Router::new()
         .merge(private)
         .route("/healthz", get(ok))
+        .route("/mcp", post(mcp).layer(DefaultBodyLimit::max(8192)))
         .route("/api/captcha", get(captcha))
         .route(
             "/api/login/verify",
@@ -52,7 +54,16 @@ pub fn router(state: Shared, dist: PathBuf) -> Router {
 
 async fn security_headers(req: Request, next: Next) -> Response {
     // No CORS. A custom header forces cross-origin fetches to preflight.
-    if req.method() == Method::POST
+    // MCP is a separate bearer-only API for non-browser clients. Never
+    // accept a Web session cookie or calls from a browser origin here.
+    if req.uri().path() == "/mcp" {
+        if req.headers().contains_key(header::ORIGIN)
+            || req.headers().contains_key(header::COOKIE)
+            || req.headers().contains_key("sec-fetch-site")
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    } else if req.method() == Method::POST
         && (req.headers().get("x-cloudnotes").is_none_or(|v| v != "1")
             || req
                 .headers()
@@ -150,6 +161,22 @@ async fn verify(State(state): State<Shared>, h: HeaderMap, Json(input): Json<Ver
         Ok(signed_in(s, login))
     })
     .await
+}
+
+async fn mcp(State(state): State<Shared>, h: HeaderMap, Json(body): Json<Value>) -> Response {
+    if h.get_all(header::AUTHORIZATION).iter().count() != 1 {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(token) = h
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let token = zeroize::Zeroizing::new(token.to_owned());
+    run(state, move |s| Ok(s.mcp(&token, body))).await
 }
 
 async fn logout(State(state): State<Shared>, h: HeaderMap) -> Response {

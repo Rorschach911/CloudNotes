@@ -1,6 +1,8 @@
 # CloudNotes Mobile Native Security Bridges (Android & iOS)
 
-This directory contains the platform-native security bridge implementations specified in **DESIGN-03 §5.4**:
+For regular builds use [the native build guide](../../../../docs/NativeBuild.md). The `native.mjs` entry point installs the Android Keystore bridge (`android/CloudNotesCredentials.java`) that the local vault needs. It also prepares the launcher icons. The iOS client uses the native Apple Keychain provider.
+
+The following optional biometric and privacy integrations are reference implementations for **DESIGN-03 §5.4**. They are not registered automatically.
 
 - **Android (`android/CloudNotesSecurityPlugin.kt`)**:
   - `WindowManager.LayoutParams.FLAG_SECURE` enabled by default (blanks app-switcher snapshots and blocks screenshots/screen recording, toggleable via `policy.android_flag_secure`).
@@ -18,7 +20,7 @@ When building mobile binaries on a host with Android NDK / Xcode installed:
 ### Android (Requires Android SDK + NDK + JDK 17)
 1. Initialize the Tauri Android project:
    ```bash
-   pnpm --filter @cloudnotes/app tauri android init
+   node apps/cloudnotes/src-tauri/mobile-bridges/native.mjs android init
    ```
 2. Copy `android/CloudNotesSecurityPlugin.kt` into:
    `apps/cloudnotes/src-tauri/gen/android/app/src/main/java/app/cloudnotes/mobile/security/CloudNotesSecurityPlugin.kt`
@@ -30,13 +32,13 @@ When building mobile binaries on a host with Android NDK / Xcode installed:
 4. Register `CloudNotesSecurityPlugin` in your Tauri plugin manifest and wire the `backgroundLockTriggered` listener to invoke `lock_client(false)`.
 5. Build APK/AAB:
    ```bash
-   pnpm --filter @cloudnotes/app tauri android build
+   node apps/cloudnotes/src-tauri/mobile-bridges/native.mjs android build
    ```
 
 ### iOS (Requires macOS + Xcode 15+)
 1. Initialize the Tauri iOS project:
    ```bash
-   pnpm --filter @cloudnotes/app tauri ios init
+   node apps/cloudnotes/src-tauri/mobile-bridges/native.mjs ios init
    ```
 2. Add `ios/CloudNotesSecurityPlugin.swift` to the generated Xcode project (`gen/apple/Sources/`).
 3. Add `NSFaceIDUsageDescription` to `gen/apple/cloudnotes_iOS/Info.plist`:
@@ -47,5 +49,5 @@ When building mobile binaries on a host with Android NDK / Xcode installed:
 4. Link `LocalAuthentication.framework` and register the Swift plugin entry symbol `init_plugin_cloudnotes_security`.
 5. Build IPA:
    ```bash
-   pnpm --filter @cloudnotes/app tauri ios build
+   node apps/cloudnotes/src-tauri/mobile-bridges/native.mjs ios build
    ```

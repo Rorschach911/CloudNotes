@@ -1,8 +1,40 @@
-# CloudNotes Web 单容器部署
+# CloudNotes 通用服务器 · 单容器部署
 
-Web 版支持在一台可信主机上管理多个独立账号。一个 Rust 进程同时提供浏览器界面、API 和 SQLCipher 数据库。它与 Tauri 桌面应用复用业务逻辑，**各自使用独立的笔记库**。请勿把桌面应用的数据目录挂入容器。当前 Web 版不会自动读取或同步桌面上的笔记。
+一个 Linux 容器提供浏览器界面、客户端 API、账号管理、SQLCipher 数据库和定时备份，无需单独部署数据库。可以运行在群晖 Container Manager、普通 Linux Docker 主机或使用 Linux 容器的 Docker Desktop 上。在线镜像包含 `linux/amd64` 和 `linux/arm64` 两种架构，Docker 自动选择对应版本。离线安装请按服务器的处理器架构选包，与客户端操作系统无关。
+
+在 macOS、Windows、iOS、Android 客户端选择「连接服务器」，输入同一台服务器的根地址，使用服务器账号登录。「本地使用」继续使用设备自己的笔记库。切换模式不会把本机笔记自动导入服务器。请勿把桌面应用的数据目录挂入容器。
 
 解锁期间，服务器能读取笔记、附件和主密码。请信任服务器管理员和部署的镜像，并在跨设备使用时启用 HTTPS。Web 端的信任边界与桌面端的端到端加密同步不同。
+
+## 离线安装和升级
+
+**已有部署先看这里。** 新版可沿用原来的 Compose 项目、安装密钥、端口、备份目录和数据卷。先备份整个数据卷、配置和旧镜像，再导入新版 `.tar`。只把原项目的 `image` 改为新包内 `docker-compose.yml` 的镜像名，重建服务。请勿用新模板覆盖原部署或重新运行初始化脚本。更换项目名或数据卷可能让系统显示成首次安装，此时先停止服务并核对原卷。
+
+首次安装按服务器选择压缩包。群晖 DS918+ 和其他 Intel、AMD 主机使用 `amd64`，Apple Silicon 和 64 位 ARM 主机使用 `arm64`。解压后进入含有 `docker-compose.yml` 的目录。包内仅含单架构镜像和安装文件，不含密码、密钥或笔记。
+
+1. 核对 `SHA256SUMS`。Linux 执行 `sha256sum -c SHA256SUMS`，macOS 执行 `shasum -a 256 -c SHA256SUMS`。
+2. 在装有 OpenSSL 的电脑上执行 `sh init-web.sh cloudnotes.env`，生成全新的管理员初始密码和安装密钥，单独备份文件。离线模板通过 `env_file` 读取这两项。在线模板使用 `.env`，两种模板的文件名不同。
+3. 默认仅监听宿主机 `127.0.0.1:8080`。如需可信局域网或 VPN 访问，可直接将 `docker-compose.yml` 中的端口映射改成 `"192.168.1.10:18080:8080"`，请用服务器实际内网地址替换示例 IP。默认 HTTP 会明文传输凭据，请限制访问范围。对外服务使用 HTTPS 反向代理，并在 `cloudnotes.env` 增加 `CLOUDNOTES_SECURE_COOKIE=true`。
+4. 普通 Docker 主机在解压目录执行下方命令。ARM 主机请把文件名中的 `amd64` 改为 `arm64`。群晖在 Container Manager 的「映像」导入 `.tar`，把 `cloudnotes.env` 和 `docker-compose.yml` 放在同一项目目录，选「项目」导入此 Compose 文件，不需要 Web Station。
+
+```sh
+docker load -i cloudnotes-server-amd64.tar
+docker compose up -d --pull never
+docker compose ps
+```
+
+5. 访问 `http://服务器内网IP:18080/healthz` 检查服务。客户端填写 `http://服务器内网IP:18080`，不带 `/healthz` 或 `/api`。如果保持默认端口，只能在主机本地访问 <http://127.0.0.1:8080>。
+
+### 本地制作离线包
+
+使用 Python 3 和 Docker，以下命令只在本机生成文件，无需向仓库发布。跨架构构建需要支持目标架构的 Buildx 构建器。ARM 主机可将两条命令里的 `amd64` 一起替换为 `arm64`。
+
+```sh
+docker buildx build --platform linux/amd64 --provenance=false --load -t cloudnotes-server:local-amd64 .
+python3 scripts/package-server.py cloudnotes-server:local-amd64
+```
+
+结果保存在 `target/deploy`，每次发布请使用新标签或传入新目录 `--output`。只打包可信的、通过验证的单平台镜像。安装包与其中的镜像均应私下保管。
 
 ## 首次配置私有发布（仓库所有者）
 
@@ -51,7 +83,17 @@ CLOUDNOTES_IMAGE=cloudnotes:local docker compose up -d --pull never
 - 普通用户数据在 `/data/users/<固定账号 ID>`。改名不会移动笔记。配额按工作区文件统计，0 表示不限量。写入前检查现有用量和请求大小，数据库索引、预览图及日志可能产生额外开销。请另留磁盘余量。
 - 在「二次认证」确认登录密码，使用 Authenticator 扫码或手动输入密钥，再提交 6 位动态码。保存屏幕上仅显示一次的 8 个恢复码，每个可使用一次。日后登录先验证用户名、密码和加法，再提交动态码或恢复码。绑定用过的动态码不能重复用于登录，请等待下一组。确保 NAS 和手机时间同步。遗失验证器时，普通用户可联系管理员，管理员应保留离线恢复码。
 - 在「登录设备」查看或撤销登录。每个账号最多同时保留 24 个登录会话，达到上限时移除最久未活动的一台。不同设备分别解锁。浏览器同一配置的标签页共享 Cookie，换号后原标签页失效。会话最长 12 小时，服务重启后需重新登录。连续 5 次登录失败会触发 30 秒冷却。
-- [终端登录](./Terminal.md)使用同一套服务器账号。[桌面与原生 App 解锁](./LocalSecurity.md)使用本机独立凭据。
+- 终端登录和连接服务器的原生客户端使用同一套服务器账号。原生客户端的本地模式使用本机独立凭据。
+
+## 个人 MCP
+
+1. 登录并解锁目标工作区，打开「账号管理 → 个人 MCP」。每个账号同时保留一枚令牌，每枚令牌只授权一个工作区。
+2. 按需勾选读取（`read`）、写入（`write`）、导出（`export`）中的一项或多项，并设置有效期，最短 1 分钟，最长 365 天。仅授予客户端完成任务所需的权限。
+3. 在受信任的 MCP 客户端中填写服务器根地址加 `/mcp`，并设置 `Authorization: Bearer <令牌>`。服务复用现有端口。反向代理需要转发该请求头，请勿记录令牌。
+
+授权由服务器独立处理，关闭所有终端、锁库、退出登录或重启容器后仍然有效。服务器只为选中的工作区封装数据库密钥。令牌不能登录网页、获取其他工作区或账号的数据、执行系统命令、指定文件路径或管理服务器。写入仅允许新建页面和追加纯文本。导出权限本身就可以获取指定页面的 Markdown 正文。
+
+请使用 HTTPS 或受信的私有网络，避免通过明文 HTTP 传输长期令牌。手动撤销、重新签发、修改登录密码、变更二次认证、重置主密码或停用账号会使原令牌失效。撤销不会删除客户端已取得的内容。授权文件 `mcp-grants.enc` 保存在数据卷中，CloudNotes 整站备份不包含它，恢复后需要重新授权。
 
 ## 定时备份
 
@@ -65,6 +107,7 @@ CLOUDNOTES_IMAGE=cloudnotes:local docker compose up -d --pull never
 | `CLOUDNOTES_KEY` | 32 字节随机安装密钥，使用 64 个十六进制字符表示。加密凭据存储，必须长期保留 |
 | `CLOUDNOTES_IMAGE` | 默认 `ghcr.io/rorschach911/cloudnotes-web:dev`。生产环境建议指定测试过的版本或摘要 |
 | `CLOUDNOTES_LISTEN` | Compose 的主机地址和端口，默认 `127.0.0.1:8080` |
+| `CLOUDNOTES_DATA_SOURCE` | 默认使用项目命名卷 `cloudnotes-data`。新装时也可指定宿主机绝对目录，事先确保 UID 10001 可读写 |
 | `CLOUDNOTES_SECURE_COOKIE` | HTTPS 入口设为 `true`，本机 HTTP 调试默认 `false` |
 
 默认仅在本机提供服务。NAS 或其他设备访问时，建议反向代理将独立 HTTPS 域名的根路径转发到该端口，保留 Host，允许至少 24 MiB 请求体，禁止缓存 API 响应，关闭请求体日志。将 `CLOUDNOTES_SECURE_COOKIE=true` 写入 `.env` 后执行 `docker compose up -d`。也可通过 SSH 转发本机端口访问。不要直接将 HTTP 端口暴露给公网。
@@ -89,7 +132,7 @@ Web 支持工作空间、文档与文件夹、搜索、标签、快照、回收�
 
 编辑器内可将图片插入正文或作为附件。粘贴或拖入的图片默认行内显示，通过「附件」选择可改用文件卡片。上传的视频只保存为附件，下载后查看。粘贴可播放的视频直链，或在视频链接块中放入哔哩哔哩、YouTube 或 Vimeo 链接，可在正文播放。外部内容需要访问对应网站，播放受网络、格式、源站嵌入限制及浏览器安全策略影响。备份中只保存外部视频链接。
 
-系统钥匙串、生物识别、托盘、系统快捷键、宿主机路径导入、WebDAV/S3 同步和 MCP 继续由桌面端提供。Web API 只接受明确允许的命令。
+系统钥匙串、生物识别、托盘、系统快捷键、宿主机路径导入和 WebDAV/S3 同步由本地模式提供。Web API 只接受明确允许的命令。
 
 ## 发布与验证
 
@@ -104,4 +147,4 @@ docker build -t cloudnotes:local .
 python3 scripts/test-web-image.py cloudnotes:local
 ```
 
-镜像测试会创建临时卷和随机凭据，在回环端口验证图片验证码、接口鉴权、重建容器后保留账号数据，并清理测试资源。Rust 测试验证登录、二次认证、会话隔离、写入、锁定、迁移与恢复。
+镜像测试会创建临时卷和随机凭据，在回环端口验证健康检查、图片验证码、MCP 和账号接口鉴权、重建容器后保留账号数据，并清理测试资源。Rust 测试验证登录、二次认证、会话隔离、写入、锁定、迁移与恢复。

@@ -292,6 +292,33 @@ pub struct VaultDb {
 }
 
 impl VaultDb {
+    /// Open a pre-existing, initialized database for a delegated operation.
+    /// No creation or migration. Enforce read-only grants in SQLite as well.
+    pub fn open_existing(
+        db_path: PathBuf,
+        workspace_id: &str,
+        db_key: &[u8; 32],
+        writable: bool,
+    ) -> AppResult<Self> {
+        use rusqlite::OpenFlags;
+        let access = if writable {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        };
+        let conn = Connection::open_with_flags(&db_path, access | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+            .map_err(map_sql_err)?;
+        conn.busy_timeout(Duration::from_secs(5)).map_err(map_sql_err)?;
+        let db_key_hex = Zeroizing::new(hex::encode(db_key));
+        configure_sqlcipher_connection(&conn, &db_key_hex)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            db_path,
+            workspace_id: workspace_id.to_owned(),
+            db_key_hex,
+        })
+    }
+
     /// Open (or create) an encrypted `vault.db` using a raw 256-bit key `[u8; 32]`.
     pub fn open(
         path: impl AsRef<Path>,

@@ -87,6 +87,14 @@ jobs:
           cache-to: type=gha,mode=max,scope=web-${{ matrix.arch }}
       - name: Check login, editing and container replacement
         run: python3 scripts/test-web-image.py cloudnotes:check
+      - name: Verify portable offline installation package locally
+        run: |
+          python3 scripts/package-server.py cloudnotes:check --output "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/CloudNotes-Server-check-${{ matrix.arch }}"
+          sha256sum -c SHA256SUMS
+          sh init-web.sh cloudnotes.env
+          docker compose config --quiet
+          test "$(docker compose config --images)" = cloudnotes:check
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         if: needs.registry.outputs.ready == 'true'
         with:

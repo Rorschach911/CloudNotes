@@ -2,7 +2,8 @@ ARG NODE_IMAGE=node:22-alpine
 ARG RUST_IMAGE=rust:1-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 
-FROM ${NODE_IMAGE} AS ui
+# Browser assets are identical on amd64 and arm64. Run Node on the builder.
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS ui
 WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN npm install -g pnpm@10.6.5 && pnpm fetch --frozen-lockfile
@@ -22,6 +23,8 @@ COPY apps/cloudnotes/src-tauri/src/lib.rs apps/cloudnotes/src-tauri/src/lib.rs
 RUN cargo build --release --locked -p cloudnotes-server && strip target/release/cloudnotes-server
 
 FROM ${RUNTIME_IMAGE}
+LABEL org.opencontainers.image.title="CloudNotes Server" \
+      org.opencontainers.image.description="CloudNotes Web and client API with persistent storage under /data"
 WORKDIR /app
 RUN mkdir /data && chown 10001:10001 /data && chmod 700 /data
 COPY --from=backend /src/target/release/cloudnotes-server /app/cloudnotes-server

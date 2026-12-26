@@ -38,12 +38,15 @@ def container():
 
 
 def api(path, data=None, cookie="", expected=200, csrf=True):
-    headers = {"Content-Type": "application/json", "Cookie": cookie}
+    headers = {"Content-Type": "application/json"}
+    if cookie:
+        headers["Cookie"] = cookie
     if csrf:
         headers["X-CloudNotes"] = "1"
     body = None if data is None else json.dumps(data).encode()
     try:
-        response = urlopen(Request(url + "/api/" + path, body, headers), timeout=60)
+        endpoint = path if path.startswith("/") else "/api/" + path
+        response = urlopen(Request(url + endpoint, body, headers), timeout=60)
     except HTTPError as exc:
         response = exc
     with response:
@@ -58,6 +61,9 @@ def api(path, data=None, cookie="", expected=200, csrf=True):
 docker("volume", "create", name)
 try:
     with container() as url:
+        with urlopen(url + "/healthz", timeout=10) as response:
+            assert response.status == 200
+        assert docker("inspect", "-f", "{{.Config.User}}", name) == "10001:10001"
         with urlopen(url, timeout=10) as response:
             assert b'id="root"' in response.read()
         api("session", expected=401)
@@ -75,6 +81,13 @@ try:
         api("admin/backups/create", {}, expected=401)
         api("admin/backups/download/example.cnserver", expected=401)
         api("account/password", {}, expected=401)
+        api("account/mcp", expected=401)
+        api("account/mcp/enable", {"workspace_id": "missing", "ttl_minutes": 525600,
+                                   "permissions": ["read", "write", "export"]}, expected=401)
+        api("account/mcp/revoke", {}, expected=401)
+        discovery = {"jsonrpc": "2.0", "method": "tools/list", "id": 1}
+        api("/mcp", discovery, expected=401, csrf=False)
+        api("/mcp", discovery, cookie="session=invalid", expected=403, csrf=False)
         registry = docker("exec", name, "sha256sum", "/data/accounts.enc")
         docker("exec", name, "test", "-d", "/data/backups-web")
     # No production test bypass for interactive challenges. Successful account
@@ -84,6 +97,8 @@ try:
         assert registry == docker("exec", name, "sha256sum", "/data/accounts.enc")
         assert challenge["id"] != api("captcha")["id"]
         api("session", expected=401)
+        api("account/mcp", expected=401)
+        api("/mcp", discovery, expected=401, csrf=False)
         api("login", login, expected=400)
     print("Passed: UI, CAPTCHA, API guards and persistent encrypted account registry")
 finally:

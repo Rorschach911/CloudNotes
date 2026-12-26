@@ -359,3 +359,109 @@ async fn http_session_guard_and_backup_download() {
         401
     );
 }
+
+#[tokio::test]
+async fn personal_mcp_is_scoped_read_only_and_revocable() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let tmp = tempdir().unwrap();
+    let mut s = Server::open(tmp.path(), KEY, Some(PASSWORD), false).unwrap();
+    let owner = signin(&mut s, "admin", PASSWORD);
+    let private =
+        s.command(&owner, "init_master_security", init()).unwrap()["default_workspace_id"].clone();
+    let account = json!({"username":"river","password":PASSWORD,"quota_mb":128});
+    s.write(&owner, "admin/users/create", account).unwrap();
+    let user = signin(&mut s, "river", PASSWORD);
+    let change = json!({"password":PASSWORD,"new_password":"River-Account-53"});
+    s.write(&user, "account/password", change).unwrap();
+    assert!(s.read(&user, "admin/devices").is_err());
+    assert!(s.write(&user, "admin/backups/create", json!({})).is_err());
+    let ws =
+        s.command(&user, "init_master_security", init()).unwrap()["default_workspace_id"].clone();
+    assert!(s
+        .write(&user, "account/mcp/enable", json!({"workspace_id":private}))
+        .is_err());
+    let input = json!({"workspace_id":ws});
+    let bearer = s.write(&user, "account/mcp/enable", input.clone()).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let status = s.read(&user, "account/mcp").unwrap();
+    assert_eq!(status["active"], true);
+    assert!(status.get("token").is_none());
+    assert_eq!(s.read(&owner, "account/mcp").unwrap()["active"], false);
+    let original_idle = s.sessions[&user].active;
+    let state = Arc::new(Mutex::new(s));
+    let router = crate::http::router(state.clone(), tmp.path().join("public"));
+    let call = |args: Value| json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":args});
+    let list = call(json!({"name":"list_pages","arguments":{}}));
+    let post = |key: &str, body: Value, browser: bool| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("Authorization", format!("Bearer {key}"))
+            .header("Content-Type", "application/json");
+        if browser {
+            req = req.header("Origin", "https://example.org");
+        }
+        router
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+    };
+    let parse = |response: axum::response::Response| async move {
+        assert_eq!(response.status(), 200);
+        serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+            .unwrap()
+    };
+    assert_eq!(
+        post(&bearer, list.clone(), true).await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        post(&user, list.clone(), false).await.unwrap().status(),
+        401
+    );
+    let pages = parse(post(&bearer, list.clone(), false).await.unwrap()).await;
+    let data: Value =
+        serde_json::from_str(pages["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let read = call(json!({"name":"read_page","arguments":{"page_id":data[0]["page_id"]}}));
+    assert!(parse(post(&bearer, read, false).await.unwrap())
+        .await
+        .get("result")
+        .is_some());
+    for params in [
+        json!({"name":"list_pages","arguments":{"workspace_id":private}}),
+        json!({"name":"create_page","arguments":{}}),
+        json!({"name":"read_page","arguments":{"page_id":"unknown"}}),
+    ] {
+        assert!(parse(post(&bearer, call(params), false).await.unwrap())
+            .await
+            .get("error")
+            .is_some());
+    }
+    let mut s = state.lock().await;
+    assert_eq!(s.sessions[&user].active, original_idle);
+    let next = s.write(&user, "account/mcp/enable", input.clone()).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(s.mcp(&bearer, list.clone()).status(), 401);
+    s.write(&user, "account/mcp/revoke", json!({})).unwrap();
+    assert_eq!(s.mcp(&next, list.clone()).status(), 401);
+    let key = s.write(&user, "account/mcp/enable", input.clone()).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    s.command(&user, "lock_client", json!({"deep":true}))
+        .unwrap();
+    assert!(parse(s.mcp(&key, list.clone()))
+        .await
+        .get("result")
+        .is_some());
+    assert!(s.write(&user, "account/mcp/enable", input).is_err());
+    s.write(&user, "account/mcp/revoke", json!({})).unwrap();
+    assert_eq!(s.mcp(&key, list).status(), 401);
+}

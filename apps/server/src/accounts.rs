@@ -66,6 +66,14 @@ impl Factor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permission {
+    Read,
+    Write,
+    Export,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: String,
@@ -226,6 +234,35 @@ impl Accounts {
         } else {
             self.root.join("users").join(id)
         }
+    }
+    // Resolve from the authenticated account ID and registered workspace only.
+    // Ignore absolute paths stored by another installation during a restore.
+    pub(super) fn mcp_database(&self, id: &str, workspace: &str) -> AppResult<PathBuf> {
+        self.by_id(id)?;
+        let denied = || invalid("授权工作区不可用。");
+        if workspace.len() != 26 || !workspace.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(denied());
+        }
+        let root = self.dir(id);
+        let canonical = self.root.canonicalize()?;
+        let expected = if id == OWNER {
+            canonical
+        } else {
+            canonical.join("users").join(id)
+        };
+        if root.canonicalize()? != expected {
+            return Err(denied());
+        }
+        let registry = cn_storage::WorkspaceRegistry::load(&root)?;
+        registry.get(workspace).ok_or_else(denied)?;
+        let db = registry.default_workspace_dir(workspace).join("vault.db");
+        let canonical_db = db.canonicalize()?;
+        if canonical_db != expected.join("workspaces").join(workspace).join("vault.db")
+            || !db.symlink_metadata()?.is_file()
+        {
+            return Err(denied());
+        }
+        Ok(canonical_db)
     }
     pub fn core(&self, id: &str) -> AppResult<AppCoreService> {
         let key = if id == OWNER {

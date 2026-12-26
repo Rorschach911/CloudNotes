@@ -37,6 +37,7 @@ impl Server {
             return Err(invalid("无权限。"));
         }
         match path {
+            "account/mcp" => Ok(self.grant_info(&user.id)),
             "admin/users" => self
                 .accounts
                 .users
@@ -83,6 +84,8 @@ impl Server {
         }
         match path {
             "activity" => (),
+            "account/mcp/enable" => return self.enable_mcp(token, body),
+            "account/mcp/revoke" => self.grants.revoke(&user.id)?,
             "account/rename" => {
                 user.username = field("username")?.trim().into();
                 self.accounts.save(user)?;
@@ -90,6 +93,7 @@ impl Server {
             }
             "account/password" => {
                 user.change_password(field("new_password")?, false)?;
+                self.grants.revoke(&user.id)?;
                 self.accounts.save(user.clone())?;
                 self.revoke_others(&user.id, Some(token));
                 return self.info(token);
@@ -115,6 +119,7 @@ impl Server {
                 let (factor, codes) =
                     limit.record(Factor::bind(secret.to_string(), field("code")?))?;
                 user.factor = Some(factor);
+                self.grants.revoke(&user.id)?;
                 self.accounts.save(user.clone())?;
                 self.revoke_others(&user.id, Some(token));
                 return Ok(json!({"recovery_codes":codes}));
@@ -125,6 +130,7 @@ impl Server {
                 limit.check()?;
                 limit.record(factor.consume(field("code")?))?;
                 user.factor = None;
+                self.grants.revoke(&user.id)?;
                 self.accounts.save(user.clone())?;
                 self.revoke_others(&user.id, Some(token));
             }
@@ -164,6 +170,9 @@ impl Server {
                 }
                 if reset {
                     target.factor = None
+                }
+                if revoke {
+                    self.grants.revoke(&req.id)?;
                 }
                 self.accounts.save(target)?;
                 if revoke {

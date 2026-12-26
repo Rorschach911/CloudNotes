@@ -107,7 +107,13 @@ fn round_trip_accounts_attachments_and_live_sqlcipher_wal() {
     fs::write(data.path().join(blob), &payload).unwrap();
     fs::write(data.path().join("security.meta"), b"root vault metadata").unwrap();
     fs::write(data.path().join("device.id"), []).unwrap();
-    for excluded in [".env", ".server.lock", "accounts.enc.tmp", "CLOUDNOTES_KEY"] {
+    for excluded in [
+        ".env",
+        ".server.lock",
+        "accounts.enc.tmp",
+        "mcp-grants.enc",
+        "CLOUDNOTES_KEY",
+    ] {
         fs::write(data.path().join(excluded), b"never export this").unwrap();
     }
     let db = VaultDb::open(data.path().join(db_path), "01WS", &[4; 32]).unwrap();
@@ -135,6 +141,7 @@ fn round_trip_accounts_attachments_and_live_sqlcipher_wal() {
     assert!(!dst.join(".env").exists());
     assert!(!dst.join(".server.lock").exists());
     assert!(!dst.join("accounts.enc.tmp").exists());
+    assert!(!dst.join("mcp-grants.enc").exists());
     assert!(!dst.join("CLOUDNOTES_KEY").exists());
     assert!(!dst.join(format!("{db_path}-shm")).exists());
     assert_eq!(

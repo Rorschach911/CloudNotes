@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 mod actions;
+mod mcp;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +33,7 @@ const CHALLENGE_TTL: Duration = Duration::from_secs(180);
 
 pub struct Server {
     accounts: Accounts,
+    grants: mcp::Grants,
     pub backups: Backups,
     pub captcha: CaptchaStore,
     secure_cookie: bool,
@@ -114,6 +116,7 @@ impl Server {
     ) -> AppResult<Self> {
         Ok(Self {
             accounts: Accounts::open(root, key, password)?,
+            grants: mcp::Grants::open(root, &key)?,
             backups: Backups::open(root, key)?,
             secure_cookie,
             captcha: CaptchaStore::default(),
@@ -370,6 +373,9 @@ impl Server {
                     s.core = None;
                 }
             }
+        }
+        if result.is_ok() && matches!(cmd, "rotate_master_password" | "unlock_with_recovery_kit") {
+            self.grants.revoke(&id)?;
         }
         result
     }
