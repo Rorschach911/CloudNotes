@@ -4,6 +4,7 @@ import type {
   TocHeadingItem,
 } from "@cloudnotes/shared-types";
 import type { JSONContent } from "@tiptap/react";
+import { isUploadedVideo, videoAttachment } from "../utils/media";
 import { ulid } from "ulid";
 import { compareOrderKeys, generateOrderKeyBetween } from "../utils/fractionalIndex";
 import {
@@ -520,6 +521,9 @@ function convertSingleBlock(tree: TreeBlock): JSONContent {
       };
 
     case "video":
+      if (isUploadedVideo(props)) {
+        return { type: "fileBlock", attrs: { blockId, ...videoAttachment(props) } };
+      }
       return {
         type: "videoBlock",
         attrs: {
@@ -553,6 +557,7 @@ function convertSingleBlock(tree: TreeBlock): JSONContent {
           originalName: String(props.originalName ?? "未命名文件"),
           mimeType: String(props.mimeType ?? "application/octet-stream"),
           sizeBytes: typeof props.sizeBytes === "number" ? props.sizeBytes : 0,
+          ...(props.caption ? { caption: String(props.caption) } : {}),
         },
       };
 
@@ -921,6 +926,18 @@ function collectRawBlocks(nodes: JSONContent[] | undefined): RawBlockItem[] {
       }
 
       case "videoBlock": {
+        if (node.attrs && isUploadedVideo(node.attrs)) {
+          const props = videoAttachment(node.attrs);
+          items.push({
+            id: ensureId(node.attrs),
+            block_type: "file",
+            props,
+            content: [],
+            plain_text: props.originalName,
+            children: [],
+          });
+          break;
+        }
         items.push({
           id: ensureId(node.attrs),
           block_type: "video",
@@ -964,6 +981,7 @@ function collectRawBlocks(nodes: JSONContent[] | undefined): RawBlockItem[] {
             originalName: String(node.attrs?.originalName ?? ""),
             mimeType: String(node.attrs?.mimeType ?? ""),
             sizeBytes: Number(node.attrs?.sizeBytes ?? 0),
+            ...(node.attrs?.caption ? { caption: String(node.attrs.caption) } : {}),
           },
           content: [],
           plain_text: extractPlainText(node),

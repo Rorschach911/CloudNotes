@@ -3,7 +3,7 @@ import { applyTheme } from "@cloudnotes/ui";
 import { create } from "zustand";
 
 export type InspectorTab = "toc" | "backlinks" | "info";
-export type SettingsTab = "security" | "sync" | "mcp" | "port" | "appearance";
+export type SettingsTab = "security" | "account" | "sync" | "mcp" | "port" | "appearance";
 
 const THEME_STORAGE_KEY = "cloudnotes.theme.v1";
 

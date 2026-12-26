@@ -28,7 +28,8 @@ import TextAlign from "@tiptap/extension-text-align";
 import TextStyle from "@tiptap/extension-text-style";
 import Underline from "@tiptap/extension-underline";
 import { ArrowLeft } from "lucide-react";
-import { ulid } from "ulid";
+import type { EditorView } from "@tiptap/pm/view";
+import { insertMediaFiles, pasteVideoLink } from "./utils/media";
 
 import { blocksToTiptapDoc, extractTocHeadings } from "./codec/blockCodec";
 import { MutationFlushQueue } from "./codec/mutationTracker";
@@ -105,6 +106,7 @@ export interface BlockEditorProps {
   resolveMediaUrl?: (uri: string) => string;
   renderPdf?: (src: string) => React.ReactNode;
   onUploadFile?: (file: File) => Promise<EditorUploadResult | null>;
+  onOpenAttachment?: (file: EditorUploadResult) => void;
   onFetchBlockPreview?: (targetPageId: string, targetBlockId: string) => Promise<BlockPreview | null>;
   onSearchBlocks?: (query: string) => Promise<BlockCandidate[]>;
   onOpenLightbox?: (src: string, caption?: string) => void;
@@ -226,6 +228,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
     resolveMediaUrl,
     renderPdf,
     onUploadFile,
+    onOpenAttachment,
     onFetchBlockPreview,
     onSearchBlocks,
     onOpenLightbox,
@@ -262,6 +265,14 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
 
   const onUploadRef = useRef(onUploadFile);
   onUploadRef.current = onUploadFile;
+
+  function insertFiles(view: EditorView, files?: FileList, pos?: number) {
+    const upload = onUploadRef.current;
+    if (!view.editable || !files?.length || !upload) return false;
+    // Clipboard and drag data are only accessible synchronously within the event.
+    void insertMediaFiles(view, Array.from(files), upload, pos);
+    return true;
+  }
 
   const onTocChangeRef = useRef(onTocChange);
   onTocChangeRef.current = onTocChange;
@@ -324,76 +335,12 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
       editable: !effectiveReadOnly,
       editorProps: {
         handleDrop(view, event) {
-          const files = event.dataTransfer?.files;
-          if (!files || files.length === 0 || !view.editable) return false;
-          const file = files[0];
-          const uploadFn = onUploadRef.current;
-          if (!uploadFn) return false;
-
-          event.preventDefault();
-          void uploadFn(file).then((res) => {
-            if (!res) return;
-            const isImage = res.mimeType.startsWith("image/");
-            const isAudio = res.mimeType.startsWith("audio/");
-            const isVideo = res.mimeType.startsWith("video/");
-            const isPdf = res.mimeType === "application/pdf";
-
-            const nodeJson = isImage
-              ? {
-                  type: "imageBlock",
-                  attrs: {
-                    blockId: ulid(),
-                    attachmentId: res.attachmentId,
-                    src: res.blobUri,
-                    align: "center",
-                    caption: res.originalName,
-                  },
-                }
-              : isAudio
-                ? {
-                    type: "audioBlock",
-                    attrs: {
-                      blockId: ulid(),
-                      attachmentId: res.attachmentId,
-                      src: res.blobUri,
-                      title: res.originalName,
-                    },
-                  }
-                : isVideo
-                  ? {
-                      type: "videoBlock",
-                      attrs: {
-                        blockId: ulid(),
-                        attachmentId: res.attachmentId,
-                        src: res.blobUri,
-                        title: res.originalName,
-                      },
-                    }
-                  : isPdf
-                    ? {
-                        type: "pdfBlock",
-                        attrs: {
-                          blockId: ulid(),
-                          attachmentId: res.attachmentId,
-                          src: res.blobUri,
-                          title: res.originalName,
-                        },
-                      }
-                    : {
-                        type: "fileBlock",
-                        attrs: {
-                          blockId: ulid(),
-                          attachmentId: res.attachmentId,
-                          src: res.blobUri,
-                          originalName: res.originalName,
-                          mimeType: res.mimeType,
-                          sizeBytes: res.sizeBytes ?? file.size,
-                        },
-                      };
-
-            editor?.chain().focus().insertContent(nodeJson).run();
-          });
-          return true;
+          const pos = view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos;
+          return insertFiles(view, event.dataTransfer?.files, pos);
+        },
+        handlePaste(view, event) {
+          if (insertFiles(view, event.clipboardData?.files)) return true;
+          return pasteVideoLink(view, event.clipboardData?.getData("text/plain") ?? "");
         },
       },
       onUpdate({ editor: ed }) {
@@ -575,6 +522,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
       resolveMediaUrl,
       renderPdf,
       onUploadFile,
+      onOpenAttachment,
       onFetchBlockPreview,
       onOpenLightbox,
       onCopyBlockLink,
@@ -594,6 +542,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
       resolveMediaUrl,
       renderPdf,
       onUploadFile,
+      onOpenAttachment,
       onFetchBlockPreview,
       onOpenLightbox,
       onCopyBlockLink,

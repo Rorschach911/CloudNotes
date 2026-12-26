@@ -1,3 +1,7 @@
+mod totp;
+pub use totp::{new_totp, verify_totp};
+mod login;
+pub use login::{validate_password, CaptchaChallenge, CaptchaStore};
 pub mod attachment;
 pub mod block;
 pub mod database;

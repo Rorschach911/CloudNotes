@@ -43,3 +43,4 @@ keyring = { workspace = true, optional = true, features = ["linux-native-sync-pe
 
 [dev-dependencies]
 tempfile.workspace = true
+totp-rs = { version = "5", features = ["otpauth", "zeroize"] }

@@ -1,11 +1,13 @@
-//! Single-user CloudNotes HTTP host. Desktop and web share the same vault service.
+//! Multi-user HTTP host. Desktop and web share the same encrypted vault service.
+mod accounts;
+mod backup;
 mod http;
 mod rpc;
 mod session;
 
-use cn_service::AppCoreService;
-use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::{env, error::Error, fs, path::PathBuf, time::Duration};
+use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -22,6 +24,18 @@ fn secret(name: &str) -> Result<Zeroizing<String>> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(secret("CLOUDNOTES_KEY")?.trim(), key.as_mut())
+        .map_err(|_| "CLOUDNOTES_KEY must contain 64 hex characters")?;
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        if args.len() != 4 || args[0] != "--restore" || args[2] != "--target" {
+            return Err("usage: cloudnotes-server --restore ARCHIVE --target EMPTY_DIR".into());
+        }
+        backup::restore(args[1].as_ref(), args[3].as_ref(), *key)?;
+        println!("CloudNotes restored successfully.");
+        return Ok(());
+    }
     let bind = env::var("CLOUDNOTES_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let data = PathBuf::from(
         env::var_os("CLOUDNOTES_DATA_DIR").unwrap_or_else(|| ".cloudnotes-web".into()),
@@ -38,6 +52,13 @@ async fn main() -> Result<()> {
     if data.starts_with(&dist) || dist.starts_with(&data) {
         return Err("static files and vault must use separate directories".into());
     }
+    if let Some(backup) = env::var_os("CLOUDNOTES_BACKUP_DIR").filter(|v| !v.is_empty()) {
+        fs::create_dir_all(&backup)?;
+        let backup = fs::canonicalize(backup)?;
+        if backup.starts_with(&dist) || dist.starts_with(&backup) {
+            return Err("static files and backups must use separate directories".into());
+        }
+    }
     // One writer per vault, even if multiple containers mount the same volume.
     let lock = fs::File::options()
         .write(true)
@@ -46,26 +67,39 @@ async fn main() -> Result<()> {
         .open(data.join(".server.lock"))?;
     lock.try_lock()
         .map_err(|_| "cannot lock data directory (another server running?)")?;
-    let password = secret("CLOUDNOTES_PASSWORD")?;
-    let password = password.trim_end_matches(['\r', '\n']);
-    if password.trim().chars().count() < 16 {
-        return Err("CLOUDNOTES_PASSWORD must be at least 16 characters".into());
-    }
-    let mut key = Zeroizing::new([0u8; 32]);
-    hex::decode_to_slice(secret("CLOUDNOTES_KEY")?.trim(), key.as_mut())
-        .map_err(|_| "CLOUDNOTES_KEY must contain 64 hex characters")?;
+    let password = if data.join(accounts::FILE).try_exists()? {
+        None
+    } else {
+        Some(secret("CLOUDNOTES_PASSWORD")?)
+    };
     let secure = env::var("CLOUDNOTES_SECURE_COOKIE")
         .unwrap_or_else(|_| "false".into())
         .parse()?;
-    let core = AppCoreService::open_web(data, *key)?;
-    let state = session::Server::new(core, Sha256::digest(password).into(), secure);
+    let server = session::Server::open(
+        &data,
+        *key,
+        password.as_ref().map(|v| v.trim_end_matches(['\r', '\n'])),
+        secure,
+    )?;
+    drop(password);
+    drop(key);
+    let state = Arc::new(Mutex::new(server));
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     println!("CloudNotes listening on {}", listener.local_addr()?);
     let timer = state.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            timer.lock().await.expire();
+            let mut server = timer.clone().lock_owned().await;
+            if tokio::task::spawn_blocking(move || {
+                server.expire();
+                server.backups.tick();
+            })
+            .await
+            .is_err()
+            {
+                eprintln!("CloudNotes maintenance interrupted");
+            }
         }
     });
     axum::serve(listener, http::router(state, dist))

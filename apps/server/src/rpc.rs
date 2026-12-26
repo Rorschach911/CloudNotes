@@ -47,13 +47,6 @@ macro_rules! params {
     };
 }
 
-fn check_new_password(password: &str) -> AppResult<()> {
-    if password.chars().count() < 8 || password.trim().is_empty() {
-        return Err(AppError::InvalidInput("主密码至少需要 8 个字符".into()));
-    }
-    Ok(())
-}
-
 fn unsupported() -> AppError {
     AppError::InvalidInput("网页版不支持该操作".into())
 }
@@ -77,18 +70,23 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
             if core.get_security_status().initialized {
                 return Err(AppError::InvalidInput("已完成初始化".into()));
             }
-            if request.pin_code.is_some() || request.enable_biometric {
+            if request.enable_biometric {
                 return Err(unsupported());
             }
-            check_new_password(&request.master_password)?;
+            cn_core::validate_password(&request.master_password)?;
             request.enable_keychain = false;
             encode(core.init_master_security(request)?)
         }
         "lock_client" => {
             params!(args; deep: bool);
-            // There is no quick unlock on the Web. Always release the vault keys.
-            let _ = deep;
-            encode(core.lock_client(true, "manual").1)
+            encode(core.lock_client(deep, "manual").1)
+        }
+        "unlock_with_pin" => {
+            params!(args; pin:String);
+            if core.get_security_status().lock_state != LockState::QuickLocked {
+                return Err(AppError::InvalidInput("请使用主密码解锁。".into()));
+            }
+            encode(core.unlock_with_pin(&pin)?)
         }
         "unlock_with_password" => {
             params!(args; master_password: String);
@@ -96,10 +94,7 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
         }
         "unlock_with_recovery_kit" => {
             let request: UnlockRecoveryInput = input(args)?;
-            if request.new_pin.is_some() {
-                return Err(unsupported());
-            }
-            check_new_password(&request.new_master_password)?;
+            cn_core::validate_password(&request.new_master_password)?;
             // Never reset credentials without verifying the recovery kit against
             // an existing shared vault. Fail closed on incomplete data volumes.
             require_vault_metas(core)?;
@@ -107,20 +102,17 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
         }
         "update_security_policy" => {
             let mut request: UpdateSecurityPolicyInput = input(args)?;
-            if request.new_pin.is_some()
-                || request.policy.pin_enabled
-                || request.policy.biometric_enabled
-            {
+            if request.policy.biometric_enabled {
                 return Err(unsupported());
             }
             request.policy.keychain_enabled = false;
             request.policy.blind_quick_capture_when_locked = false;
-            request.policy.immediate_deep_lock = true;
+            request.policy.pin_format = cn_core::PinFormat::Digits6;
             encode(core.update_security_policy(request)?)
         }
         "rotate_master_password" => {
             let request: RotateMasterPasswordInput = input(args)?;
-            check_new_password(&request.new_master_password)?;
+            cn_core::validate_password(&request.new_master_password)?;
             require_vault_metas(core)?;
             encode(core.rotate_master_password(request)?)
         }
@@ -146,12 +138,8 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
             if request.custom_path.is_some() {
                 return Err(unsupported());
             }
-            if request
-                .independent_password
-                .as_ref()
-                .is_some_and(|p| p.trim().chars().count() < 6)
-            {
-                return Err(AppError::InvalidInput("独立密码至少需要 6 个字符".into()));
+            if let Some(password) = &request.independent_password {
+                cn_core::validate_password(password)?;
             }
             encode(summary(core.create_workspace(request)?))
         }

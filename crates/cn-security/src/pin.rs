@@ -48,30 +48,10 @@ pub enum PinFailureAction {
     RevokePinAndPurgeKeyring,
 }
 
-/// Validate a PIN string against the configured [`PinFormat`] (DESIGN-03 §5.5).
+/// Existing credentials are verified against their stored digest without applying new policy.
 pub fn validate_pin_format(pin: &str, format: PinFormat) -> AppResult<()> {
-    match format {
-        PinFormat::Digits4 => {
-            if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(AppError::InvalidInput(
-                    "PIN must be exactly 4 numeric digits".to_string(),
-                ));
-            }
-        }
-        PinFormat::Digits6 => {
-            if pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(AppError::InvalidInput(
-                    "PIN must be exactly 6 numeric digits".to_string(),
-                ));
-            }
-        }
-        PinFormat::Alphanumeric => {
-            if !(6..=16).contains(&pin.len()) || !pin.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return Err(AppError::InvalidInput(
-                    "Alphanumeric PIN must be 6-16 ASCII letters or digits".to_string(),
-                ));
-            }
-        }
+    if format != PinFormat::Digits6 || pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::InvalidInput("PIN 必须为 6 位数字。".into()));
     }
     Ok(())
 }

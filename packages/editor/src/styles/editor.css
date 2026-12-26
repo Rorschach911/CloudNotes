@@ -1712,3 +1712,41 @@
   color: var(--cn-danger);
   border-color: var(--cn-danger);
 }
+
+.cn-media-hint, .cn-media-error {
+  flex-basis: 100%;
+  color: var(--cn-text-muted);
+  font-size: 12px;
+}
+.cn-media-error { color: var(--cn-danger); }
+.cn-video-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cn-video-player, .cn-video-load {
+  width: 100%;
+  margin-top: 10px;
+  border: 0;
+  border-radius: var(--cn-radius-sm);
+}
+.cn-video-player {
+  aspect-ratio: 16 / 9;
+  background: #101318;
+}
+.cn-video-load {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 26px 12px;
+  background: var(--cn-bg-elevated);
+  color: var(--cn-accent);
+  font-size: 13px;
+  cursor: pointer;
+}
+.cn-video-load:hover { background: var(--cn-bg-hover); }
+button.cn-file-card { width: 100%; text-align: left; cursor: pointer; }
+.cn-file-card-name { display: block; }

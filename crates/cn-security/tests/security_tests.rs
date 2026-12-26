@@ -34,15 +34,15 @@ fn build_test_manager(
 
 #[test]
 fn pin_format_validation_rules() {
-    assert!(validate_pin_format("1234", PinFormat::Digits4).is_ok());
+    assert!(validate_pin_format("1234", PinFormat::Digits4).is_err());
     assert!(validate_pin_format("123456", PinFormat::Digits4).is_err());
     assert!(validate_pin_format("12ab", PinFormat::Digits4).is_err());
 
     assert!(validate_pin_format("019283", PinFormat::Digits6).is_ok());
     assert!(validate_pin_format("1234", PinFormat::Digits6).is_err());
 
-    assert!(validate_pin_format("Abc123", PinFormat::Alphanumeric).is_ok());
-    assert!(validate_pin_format("Abc1234567890123", PinFormat::Alphanumeric).is_ok());
+    assert!(validate_pin_format("Abc123", PinFormat::Alphanumeric).is_err());
+    assert!(validate_pin_format("Abc1234567890123", PinFormat::Alphanumeric).is_err());
     assert!(validate_pin_format("short", PinFormat::Alphanumeric).is_err());
     assert!(validate_pin_format("bad-pin!", PinFormat::Alphanumeric).is_err());
 }
@@ -296,7 +296,7 @@ fn security_meta_hmac_tamper_detection() {
 
     {
         let mgr = build_test_manager(dir.path(), keyring.clone(), clock.clone(), false, false);
-        mgr.init_master_security("Master#1", Some("123456"), PinFormat::Digits6, false, true)
+        mgr.init_master_security("MasterPass#1", Some("123456"), PinFormat::Digits6, false, true)
             .unwrap();
         mgr.lock_client(false, "manual");
         let _ = mgr.unlock_with_pin("999999", &[]);
@@ -332,12 +332,12 @@ fn recovery_kit_and_password_rotation_via_security_manager() {
     let mgr = build_test_manager(dir.path(), keyring.clone(), clock.clone(), false, false);
 
     let (recovery_words, _) = mgr
-        .init_master_security("OldMaster!1", Some("4321"), PinFormat::Digits4, false, true)
+        .init_master_security("OldMasterPass!1", Some("654321"), PinFormat::Digits6, false, true)
         .unwrap();
     let (ws_meta, ws_keys) = VaultMeta::create_new(
         "ws_rot",
         KeyMode::SharedMaster,
-        "OldMaster!1",
+        "OldMasterPass!1",
         &recovery_words,
         Some(KdfParams::fast_for_tests()),
     )
@@ -347,14 +347,14 @@ fn recovery_kit_and_password_rotation_via_security_manager() {
 
     // Rotate master password via SecurityManager
     let (rotated_metas, report) = mgr
-        .rotate_master_password("OldMaster!1", "NewMaster!2", &[ws_meta])
+        .rotate_master_password("OldMasterPass!1", "NewMasterPass!2", &[ws_meta])
         .unwrap();
     assert_eq!(report.workspaces_rotated, 1);
     assert!(report.elapsed_ms < 500);
 
     // Deep lock, then verify PIN unlock from DeepLocked STILL works with the rotated password!
     mgr.lock_client(true, "manual_deep");
-    mgr.unlock_with_pin("4321", &rotated_metas).unwrap();
+    mgr.unlock_with_pin("654321", &rotated_metas).unwrap();
     assert_eq!(
         mgr.require_workspace_unlocked("ws_rot").unwrap().dek,
         expected_dek
@@ -394,7 +394,7 @@ fn blind_quick_capture_encrypted_buffer_policy_and_zero_plaintext() {
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let mgr = build_test_manager(dir.path(), keyring, clock.clone(), false, false);
 
-    mgr.init_master_security("Master!1", Some("123456"), PinFormat::Digits6, false, true)
+    mgr.init_master_security("MasterPass!1", Some("123456"), PinFormat::Digits6, false, true)
         .unwrap();
 
     // Default policy has blind_quick_capture_when_locked = false -> rejected while locked
@@ -407,7 +407,7 @@ fn blind_quick_capture_encrypted_buffer_policy_and_zero_plaintext() {
     ));
 
     // Unlock and enable blind_quick_capture_when_locked
-    mgr.unlock_with_password("Master!1", &[]).unwrap();
+    mgr.unlock_with_password("MasterPass!1", &[]).unwrap();
     let mut policy = mgr.get_security_status().policy;
     policy.blind_quick_capture_when_locked = true;
     mgr.update_security_policy(UpdateSecurityPolicyInput {
@@ -449,7 +449,7 @@ fn blind_quick_capture_encrypted_buffer_policy_and_zero_plaintext() {
     ));
 
     // Unlock -> drain decrypts in chronological order and wipes files from disk
-    mgr.unlock_with_password("Master!1", &[]).unwrap();
+    mgr.unlock_with_password("MasterPass!1", &[]).unwrap();
     let drained = mgr.drain_blind_captures().unwrap();
     assert_eq!(drained.len(), 2);
     assert_eq!(drained[0].content, canary);
@@ -479,7 +479,7 @@ fn windows_native_hooks_and_system_event_routing() {
     let keyring = Arc::new(MemoryKeyringStore::new());
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let mgr = build_test_manager(dir.path(), keyring, clock, false, false);
-    mgr.init_master_security("Master!1", Some("123456"), PinFormat::Digits6, false, true)
+    mgr.init_master_security("MasterPass!1", Some("123456"), PinFormat::Digits6, false, true)
         .unwrap();
 
     let ev = mgr
@@ -498,4 +498,82 @@ fn windows_native_hooks_and_system_event_routing() {
     // Background Win32 session monitor starts and stops cleanly
     let monitor = start_session_monitor(Arc::new(|_ev| {})).unwrap();
     monitor.stop();
+}
+
+#[test]
+fn new_credentials_obey_policy_and_recovery_resets_local_authenticator() {
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = Arc::new(MemoryKeyringStore::new());
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let mgr = build_test_manager(dir.path(), keyring.clone(), clock.clone(), false, false);
+    let password = "MasterPass123";
+    for weak in ["Master1", "longlowercase", "nodigitshere!"] {
+        assert!(mgr.init_master_security(weak, None, PinFormat::Digits6, false, false).is_err());
+    }
+    assert!(mgr.init_master_security(password, Some("1234"), PinFormat::Digits4, false, false).is_err());
+    let (words, _) = mgr.init_master_security(password, None, PinFormat::Digits6, false, false).unwrap();
+    let (vault, _) = VaultMeta::create_new(
+        "shared", KeyMode::SharedMaster, password, &words, Some(KdfParams::fast_for_tests()),
+    ).unwrap();
+    assert!(mgr.rotate_master_password(password, "too-short", &[]).is_err());
+    let (secret, uri) = mgr.begin_authenticator().unwrap();
+    let app = totp_rs::TOTP::from_url(uri).unwrap();
+    let code = app.generate_current().unwrap();
+    assert!(mgr.bind_authenticator("incorrect", &code).is_err());
+    assert!(mgr.bind_authenticator(password, "1234").is_err());
+    mgr.bind_authenticator(password, &code).unwrap();
+    assert!(mgr.authenticator_enabled());
+    assert!(mgr.begin_authenticator().is_err());
+    let raw = std::fs::read_to_string(security_meta_path(dir.path())).unwrap();
+    assert!(!raw.contains(&secret));
+    drop(mgr);
+
+    let mgr = build_test_manager(dir.path(), keyring, clock, false, false);
+    assert!(mgr.authenticator_enabled());
+    assert!(mgr.begin_authenticator().is_err());
+    assert!(mgr.verify_authenticator(&code).is_err());
+    assert!(mgr.verify_authenticator("").is_err());
+    assert!(mgr.unlock_with_recovery_kit(&words, password, None, None, &[]).is_err());
+    assert!(mgr.unlock_with_recovery_kit(&words, "short", None, None, std::slice::from_ref(&vault)).is_err());
+    assert!(mgr.authenticator_enabled());
+    mgr.unlock_with_recovery_kit(&words, password, None, None, &[vault]).unwrap();
+    assert!(!mgr.authenticator_enabled());
+    mgr.verify_authenticator("").unwrap();
+}
+
+#[test]
+fn legacy_password_and_pin_still_unlock_until_replaced() {
+    use cn_security::{pin::hash_secret_argon2, save_security_meta, PinHashRecord, SecurityMetaPayload};
+
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = Arc::new(MemoryKeyringStore::new());
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let mut meta = SecurityMetaPayload::uninitialized(0);
+    meta.initialized = true;
+    meta.master_verifier = Some(hash_secret_argon2("legacy", Some(KdfParams::fast_for_tests())).unwrap().0);
+    let pin = hash_secret_argon2("0923", Some(KdfParams::fast_for_tests())).unwrap().0;
+    meta.pin_record = Some(PinHashRecord {
+        format: PinFormat::Digits4,
+        kdf: pin.kdf,
+        hash_b64: pin.hash_b64,
+    });
+    meta.policy.pin_format = PinFormat::Digits4;
+    meta.policy.pin_enabled = true;
+    meta.policy.keychain_enabled = false;
+    save_security_meta(dir.path(), &meta, keyring.as_ref()).unwrap();
+    let mgr = build_test_manager(dir.path(), keyring, clock, false, false);
+    mgr.unlock_with_password("legacy", &[]).unwrap();
+    let mut input = UpdateSecurityPolicyInput {
+        policy: meta.policy, new_pin: None, clear_pin: None, current_master_password: None,
+    };
+    input.policy.pin_format = PinFormat::Digits6;
+    assert_eq!(mgr.update_security_policy(input.clone()).unwrap().pin_format, PinFormat::Digits4);
+    mgr.lock_client(false, "test");
+    mgr.unlock_with_pin("0923", &[]).unwrap();
+    input.new_pin = Some("6543".into());
+    assert!(mgr.update_security_policy(input.clone()).is_err());
+    input.new_pin = Some("065432".into());
+    assert_eq!(mgr.update_security_policy(input).unwrap().pin_format, PinFormat::Digits6);
+    mgr.lock_client(false, "test");
+    mgr.unlock_with_pin("065432", &[]).unwrap();
 }

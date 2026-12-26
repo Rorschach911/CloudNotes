@@ -31,7 +31,8 @@ export interface SecureMediaPreviewModalProps {
   open: boolean;
   onClose: () => void;
   workspaceId: string;
-  attachment?: AttachmentMeta | null;
+  attachment?: (Pick<AttachmentMeta, "id" | "blob_uri" | "original_name" | "mime_type" | "size_bytes"> &
+    Partial<Pick<AttachmentMeta, "created_at">>) | null;
   /** Optional standalone image lightbox mode (e.g., triggered from BlockEditor image click). */
   standaloneImage?: { src: string; caption?: string } | null;
 }
@@ -268,7 +269,7 @@ export function SecureMediaPreviewModal({
             {category === "video" && <Film size={16} className="shrink-0 text-[var(--cn-warning)]" />}
             <span className="truncate">{titleText}</span>
             <Badge variant="success" size="sm">
-              {isTauriRuntime() ? "零明文内存预览" : "附件预览"}
+              {category === "video" ? "视频附件" : isTauriRuntime() ? "零明文内存预览" : "附件预览"}
             </Badge>
           </div>
         }
@@ -276,7 +277,8 @@ export function SecureMediaPreviewModal({
           <div className="flex w-full flex-wrap items-center justify-between gap-2">
             <div className="text-xs text-[var(--cn-text-muted)]">
               {attachment
-                ? `${attachment.mime_type} · ${formatBytes(attachment.size_bytes)} · ${formatDateTime(attachment.created_at)}`
+                ? `${[attachment.mime_type, attachment.size_bytes ? formatBytes(attachment.size_bytes) : null,
+                    attachment.created_at ? formatDateTime(attachment.created_at) : null].filter(Boolean).join(" · ")}`
                 : isTauriRuntime() ? "端到端加密流式读取" : "图片预览"}
             </div>
             <div className="flex items-center gap-2">
@@ -352,21 +354,12 @@ export function SecureMediaPreviewModal({
           </div>
         )}
 
-        {category === "video" && (
-          <div className="flex items-center justify-center rounded-xl border border-[var(--cn-border)] bg-black p-2">
-            <video
-              controls
-              src={resolvedUrl}
-              className="max-h-[62vh] max-w-full rounded"
-            />
-          </div>
-        )}
-
-        {category === "other" && (
+        {(category === "video" || category === "other") && (
           <div className="flex flex-col items-center justify-center gap-3 py-10 text-center">
-            <FileText size={38} className="text-[var(--cn-text-muted)]" />
+            {category === "video" ? <Film size={38} className="text-[var(--cn-text-muted)]" /> :
+              <FileText size={38} className="text-[var(--cn-text-muted)]" />}
             <div className="text-sm font-medium text-[var(--cn-text-primary)]">
-              暂不支持内置预览此格式文件
+              {category === "video" ? "上传的视频以附件保存" : "暂不支持内置预览此格式文件"}
             </div>
             <p className="max-w-md text-xs text-[var(--cn-text-secondary)]">
               {isTauriRuntime() ? "该文件以 AES-256-GCM 分块流式加密保存在本地保险库中。如需编辑或查看，请点击下方“用外部程序打开”。" : "下载后可在本机查看。下载的文件为明文，请妥善保管。"}

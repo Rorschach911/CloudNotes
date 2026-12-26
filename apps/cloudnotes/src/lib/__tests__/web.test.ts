@@ -1,23 +1,31 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { exportVaultBackup, getPageTree, resolveBlobUrl, uploadAttachment } from "../ipc";
-import { hasWebSession, logoutWeb, SESSION_ENDED, VAULT_LOCKED, webPost } from "../web";
+import {
+  hasWebSession, loginWeb, logoutWeb, SESSION_ENDED, setWebSession, VAULT_LOCKED, watchWebSession, webGet, webPost,
+} from "../web";
 import { useSecurityStore } from "../../stores/securityStore";
 
 describe("Web client", () => {
   const http = vi.fn<typeof fetch>();
+  const user = {
+    session_id: "session-a", id: "a", username: "alice", admin: false, must_change: false,
+    totp: true, quota_mb: 10, used_bytes: 0,
+  };
   beforeEach(() => {
     vi.stubGlobal("fetch", http);
     vi.stubGlobal("window", new EventTarget());
+    setWebSession(user);
   });
   afterEach(() => {
     vi.unstubAllGlobals();
     http.mockReset();
+    setWebSession(null);
     useSecurityStore.setState(useSecurityStore.getInitialState());
   });
 
   it("checks the cookie without accepting a standalone Vite preview as a session", async () => {
     http.mockResolvedValueOnce(new Response(null, { status: 401 }))
-      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(Response.json(user))
       .mockResolvedValueOnce(new Response("<html>", { headers: { "Content-Type": "text/html" } }));
     expect(await hasWebSession()).toBe(false);
     expect(await hasWebSession()).toBe(true);
@@ -32,7 +40,7 @@ describe("Web client", () => {
       method: "POST",
       mode: "same-origin",
       redirect: "error",
-      headers: { "Content-Type": "application/json", "X-CloudNotes": "1" },
+      headers: { "Content-Type": "application/json", "X-CloudNotes": "1", "X-CloudNotes-Session": "session-a" },
       body: JSON.stringify({ workspaceId: "ws" }),
     }));
   });
@@ -47,7 +55,7 @@ describe("Web client", () => {
       .mockResolvedValueOnce(Response.json(error, { status: 423 }))
       .mockResolvedValueOnce(new Response(null, { status: 401 }))
       .mockResolvedValueOnce(Response.json({}));
-    await expect(webPost("login", { password: "wrong" })).rejects.toThrow("访问口令错误");
+    await expect(webPost("login", { password: "wrong" })).rejects.toThrow("用户名、密码或验证码错误");
     await expect(getPageTree("ws")).rejects.toEqual(error);
     expect(locked).toHaveBeenCalledOnce();
     expect(expired).not.toHaveBeenCalled();
@@ -57,12 +65,65 @@ describe("Web client", () => {
     expect(expired).toHaveBeenCalledTimes(2);
   });
 
-  it("loads real vault status and always requests a deep lock on Web", async () => {
+  it("verifies a captcha and OTP before announcing a login to other tabs", async () => {
+    setWebSession(null);
+    const postMessage = vi.fn();
+    const channel = class { postMessage = postMessage; close() {} };
+    vi.stubGlobal("BroadcastChannel", channel);
+    Object.assign(window, { BroadcastChannel: channel });
+    const stopWatching = watchWebSession();
+    const credentials = { username: "alice", password: "example", captcha_id: "abc", answer: "12" };
+    const verification = { challenge: "one-time", code: "123456" };
+    http.mockResolvedValueOnce(Response.json({ id: "abc", image: "image" }))
+      .mockResolvedValueOnce(Response.json({ challenge: "one-time" }))
+      .mockResolvedValueOnce(Response.json(user))
+      .mockResolvedValueOnce(Response.json(user));
+    try {
+      expect(await webGet("captcha")).toEqual({ id: "abc", image: "image" });
+      expect(await loginWeb(credentials)).toEqual({ challenge: "one-time" });
+      expect(postMessage).not.toHaveBeenCalled();
+      await expect(webGet("devices")).rejects.toThrow("请重新登录");
+      expect(await loginWeb(verification)).toEqual(user);
+      expect(postMessage).toHaveBeenCalledWith(SESSION_ENDED);
+      expect(http.mock.calls.map(([url]) => url)).toEqual([
+        "/api/captcha", "/api/login", "/api/login/verify", "/api/session",
+      ]);
+      expect(http.mock.calls[1][1]?.body).toBe(JSON.stringify(credentials));
+      expect(http.mock.calls[2][1]?.body).toBe(JSON.stringify(verification));
+      for (const [, init] of http.mock.calls) {
+        expect(new Headers(init?.headers).has("X-CloudNotes-Session")).toBe(false);
+      }
+    } finally {
+      stopWatching();
+    }
+  });
+
+  it("never adopts another tab's cookie on a poll or accepts a late response from an old account", async () => {
+    const other = { ...user, session_id: "session-b", id: "b" };
+    http.mockResolvedValueOnce(Response.json(other)).mockResolvedValueOnce(Response.json([]));
+    expect(await hasWebSession()).toBe(false);
+    const devices = webGet("devices");
+    expect(http).toHaveBeenLastCalledWith("/api/devices", expect.objectContaining({
+      headers: expect.objectContaining({ "X-CloudNotes-Session": "session-a" }),
+    }));
+    setWebSession(other);
+    await expect(devices).rejects.toThrow("登录会话已切换");
+    http.mockResolvedValueOnce(Response.json(user)).mockResolvedValueOnce(Response.json(other));
+    await expect(loginWeb({ challenge: "a", code: "123456" })).rejects.toThrow("无法保存登录会话");
+  });
+
+  it("honors quick and deep Web lock requests and the returned server state", async () => {
     const status = { initialized: true, lock_state: "unlocked" };
     http.mockResolvedValueOnce(Response.json(status))
+      .mockResolvedValueOnce(Response.json({ ...status, lock_state: "quick_locked" }))
       .mockResolvedValueOnce(Response.json({ ...status, lock_state: "deep_locked" }));
     expect(await useSecurityStore.getState().refreshStatus()).toEqual(status);
     await useSecurityStore.getState().lock(false);
+    expect(http).toHaveBeenLastCalledWith("/api/rpc/lock_client", expect.objectContaining({
+      body: JSON.stringify({ deep: false }),
+    }));
+    expect(useSecurityStore.getState().status?.lock_state).toBe("quick_locked");
+    await useSecurityStore.getState().lock(true);
     expect(http).toHaveBeenLastCalledWith("/api/rpc/lock_client", expect.objectContaining({
       body: JSON.stringify({ deep: true }),
     }));

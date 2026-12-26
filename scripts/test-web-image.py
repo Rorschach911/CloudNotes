@@ -11,8 +11,7 @@ from urllib.request import Request, urlopen
 
 image = sys.argv[1]
 name = "cloudnotes-check-" + secrets.token_hex(8)
-password = secrets.token_hex(16)
-master = secrets.token_hex(16)
+password = secrets.token_hex(16) + "Aa1!"
 env = dict(os.environ, CLOUDNOTES_KEY=secrets.token_hex(32), CLOUDNOTES_PASSWORD=password)
 
 
@@ -52,16 +51,8 @@ def api(path, data=None, cookie="", expected=200, csrf=True):
             raise AssertionError(f"{path} returned {response.status}, expected {expected}")
         if expected != 200:
             return
-        if path == "login":
-            value = response.headers["Set-Cookie"]
-            assert "HttpOnly" in value and "SameSite=Strict" in value
-            return value.split(";")[0]
         assert response.headers["Cache-Control"] == "no-store"
         return json.load(response)
-
-
-def rpc(cmd, args=None):
-    return api("rpc/" + cmd, args or {}, session)
 
 
 docker("volume", "create", name)
@@ -72,28 +63,28 @@ try:
         api("session", expected=401)
         api("rpc/get_security_status", {}, expected=401)
         api("login", {"password": password}, csrf=False, expected=403)
-        api("login", {"password": "incorrect"}, expected=401)
-        session = api("login", {"password": password})
-        ws = rpc("init_master_security", {"input": {
-            "master_password": master, "enable_biometric": False, "enable_keychain": False,
-        }})["default_workspace_id"]
-        page = rpc("create_page", {"input": {
-            "workspace_id": ws, "node_type": "document", "title": "Smoke test",
-        }})
-        previous = session
-        session = api("login", {"password": password})
-        api("rpc/list_workspaces", {}, previous, expected=401)
-        assert rpc("get_security_status")["lock_state"] == "deep_locked"
-        api("rpc/get_page_tree", {"workspaceId": ws}, session, expected=423)
+        api("login", {"password": password}, expected=422)
+        challenge = api("captcha")
+        assert set(challenge) == {"id", "image"}
+        assert challenge["image"].startswith("data:image/png;base64,iVBOR")
+        login = {"username": "admin", "password": password,
+                 "captcha_id": challenge["id"], "answer": "not-a-number"}
+        api("login", login, expected=400)
+        api("login/verify", {"challenge": "invalid", "code": "000000"}, expected=400)
+        api("admin/users", expected=401)
+        api("admin/backups/create", {}, expected=401)
+        api("admin/backups/download/example.cnserver", expected=401)
+        api("account/password", {}, expected=401)
+        registry = docker("exec", name, "sha256sum", "/data/accounts.enc")
+        docker("exec", name, "test", "-d", "/data/backups-web")
+    # No production test bypass for interactive challenges. Successful account
+    # and vault operations run in the Rust integration tests on every build.
+    env["CLOUDNOTES_PASSWORD"] = "unused"
     with container() as url:
-        api("session", cookie=session, expected=401)
-        session = api("login", {"password": password})
-        assert rpc("get_security_status")["lock_state"] == "deep_locked"
-        rpc("unlock_with_password", {"masterPassword": master})
-        tree = rpc("get_page_tree", {"workspaceId": ws})
-        assert any(item["id"] == page["id"] and item["title"] == "Smoke test" for item in tree)
-        api("logout", {}, session)
-        api("session", cookie=session, expected=401)
-    print("Passed: static UI, auth, session isolation, vault lock and container replacement")
+        assert registry == docker("exec", name, "sha256sum", "/data/accounts.enc")
+        assert challenge["id"] != api("captcha")["id"]
+        api("session", expected=401)
+        api("login", login, expected=400)
+    print("Passed: UI, CAPTCHA, API guards and persistent encrypted account registry")
 finally:
     docker("volume", "rm", name)

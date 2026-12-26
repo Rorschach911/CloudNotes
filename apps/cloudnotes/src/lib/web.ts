@@ -1,16 +1,40 @@
 import type { AppError, ExportResult } from "@cloudnotes/shared-types";
 
+export interface WebUser {
+  id: string;
+  username: string;
+  admin: boolean;
+  totp: boolean;
+  must_change: boolean;
+  quota_mb: number;
+  used_bytes: number;
+}
+
+export interface WebSessionUser extends WebUser {
+  session_id: string;
+}
+
 export const SESSION_ENDED = "cloudnotes:session-ended";
 export const VAULT_LOCKED = "cloudnotes:vault-locked";
+export const VAULT_QUICK_LOCKED = "cloudnotes:vault-quick-locked";
 
-// Only send lifecycle notifications to other tabs. Never broadcast user content or credentials.
+// Bind this tab's requests to the session opened here. Cookies alone can switch
+// accounts when the same browser logs in on a different tab.
+let sessionId: string | null = null;
 let lifecycleChannel: BroadcastChannel | undefined;
 
+export function setWebSession(user: WebSessionUser | null) {
+  sessionId = user?.session_id ?? null;
+}
+
+// Only send lifecycle notifications to other tabs. Never broadcast user content or credentials.
 export function watchWebSession(): () => void {
   if (!window.BroadcastChannel) return () => {};
   lifecycleChannel = new BroadcastChannel("cloudnotes-web");
   lifecycleChannel.onmessage = ({ data }) => {
-    if (data === SESSION_ENDED || data === VAULT_LOCKED) window.dispatchEvent(new Event(data));
+    if (data === SESSION_ENDED || data === VAULT_LOCKED || data === VAULT_QUICK_LOCKED) {
+      window.dispatchEvent(new Event(data));
+    }
   };
   return () => {
     lifecycleChannel?.close();
@@ -18,42 +42,87 @@ export function watchWebSession(): () => void {
   };
 }
 
-export async function hasWebSession(): Promise<boolean> {
-  const response = await fetch("/api/session", {
-    mode: "same-origin", cache: "no-store", redirect: "error",
-  });
-  if (response.status === 401) return false;
+const options: RequestInit = { mode: "same-origin", cache: "no-store", redirect: "error" };
+
+export async function readWebSession(): Promise<WebSessionUser | null> {
+  const response = await fetch("/api/session", options);
+  if (response.status === 401) return null;
   // A standalone Vite preview may serve index.html for missing endpoints.
   if (!response.ok || response.headers.get("content-type")?.includes("text/html")) {
     throw new Error("无法连接 CloudNotes Web 服务，请检查部署地址。");
   }
-  return true;
+  const user = await response.json();
+  if (!user?.session_id) throw new Error("服务器返回了无效会话，请检查 CloudNotes 版本。");
+  return user;
 }
 
-export async function webPost<T>(path: string, body: unknown = {}): Promise<T> {
+export async function hasWebSession(): Promise<boolean> {
+  const current = await readWebSession();
+  return current !== null && current.session_id === sessionId;
+}
+
+export async function loginWeb(credentials: { username: string; password: string; captcha_id: string; answer: string }
+  | { challenge: string; code: string }): Promise<WebSessionUser | { challenge: string }> {
+  const result = await webPost<WebSessionUser | { challenge: string }>(
+    "challenge" in credentials ? "login/verify" : "login", credentials,
+  );
+  if ("challenge" in result) return result;
+  const current = await readWebSession();
+  if (!current || current.session_id !== result.session_id) {
+    throw new Error("无法保存登录会话，请检查浏览器的 Cookie 设置和服务器的 HTTPS 配置。");
+  }
+  lifecycleChannel?.postMessage(SESSION_ENDED);
+  return current;
+}
+
+export function webGet<T>(path: string): Promise<T> {
+  return webRequest(path, "GET");
+}
+
+export function webPost<T>(path: string, body: unknown = {}): Promise<T> {
+  return webRequest(path, "POST", body);
+}
+
+async function webRequest<T>(path: string, method: "GET" | "POST", body?: unknown): Promise<T> {
+  const login = path === "login" || path === "login/verify";
+  const authenticated = !login && path !== "captcha";
+  const expected = sessionId;
+  const headers: Record<string, string> = { "X-CloudNotes": "1" };
+  if (method === "POST") headers["Content-Type"] = "application/json";
+  if (authenticated) {
+    if (!expected) throw new Error("请重新登录。");
+    headers["X-CloudNotes-Session"] = expected;
+  }
   const response = await fetch("/api/" + path, {
-    method: "POST",
-    mode: "same-origin",
-    redirect: "error",
-    cache: "no-store",
-    headers: { "Content-Type": "application/json", "X-CloudNotes": "1" },
-    body: JSON.stringify(body),
+    ...options, method, headers, body: JSON.stringify(body),
   });
+  const data = await response.json().catch(() => {
+    if (response.ok) throw new Error("服务器返回了无效响应，请检查部署地址。");
+    return null;
+  });
+  if (authenticated && expected !== sessionId) throw new Error("登录会话已切换。");
   if (response.status === 401) {
-    if (path === "login") throw new Error("访问口令错误，请重新输入。");
+    if (login) throw new Error(path === "login" ? "用户名、密码或验证码错误。" : "二次认证失败，请重新登录。");
     window.dispatchEvent(new Event(SESSION_ENDED));
-    throw new Error("登录已失效，请重新输入访问口令。");
+    throw new Error("登录已失效，请重新登录。");
   }
   if (!response.ok) {
-    const error: AppError | null = await response.json().catch(() => null);
-    if (error?.code === "ClientLocked") window.dispatchEvent(new Event(VAULT_LOCKED));
+    const error: AppError | null = data;
+    if (error?.code === "ClientLocked") {
+      window.dispatchEvent(new Event(error.detail.mode === "quick" ? VAULT_QUICK_LOCKED : VAULT_LOCKED));
+    }
     if (response.status === 429) throw new Error("尝试次数过多，请稍后重试。");
     if (error?.code) throw error;
     throw new Error(`服务器请求失败（HTTP ${response.status}）。`);
   }
-  if (path === "rpc/lock_client" || path === "login") lifecycleChannel?.postMessage(VAULT_LOCKED);
+  if (response.headers.get("content-type")?.includes("text/html")) {
+    throw new Error("无法连接 CloudNotes Web 服务，请检查部署地址。");
+  }
+  if (path === "rpc/lock_client") {
+    lifecycleChannel?.postMessage(data?.lock_state === "quick_locked" ? VAULT_QUICK_LOCKED : VAULT_LOCKED);
+  }
   if (path === "logout") lifecycleChannel?.postMessage(SESSION_ENDED);
-  return response.json();
+  return data;
 }
 
 export async function logoutWeb(): Promise<void> {

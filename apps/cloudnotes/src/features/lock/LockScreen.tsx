@@ -1,4 +1,4 @@
-import type { PinFormat, QuickCaptureTarget } from "@cloudnotes/shared-types";
+import type { QuickCaptureTarget } from "@cloudnotes/shared-types";
 import { Badge, Button, Input, useToast } from "@cloudnotes/ui";
 import {
   AlertTriangle,
@@ -11,9 +11,11 @@ import {
   Sparkles,
   Unlock,
 } from "lucide-react";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
-import { formatAppError, quickCaptureAppend } from "@/lib/ipc";
+import { authenticatorStatus, formatAppError, loginChallenge, quickCaptureAppend } from "@/lib/ipc";
+import { validPassword, passwordRule, validPin } from "@/lib/password";
+import { MathChallenge } from "./MathChallenge";
 import { WebLogoutButton } from "./WebSession";
 import { useSecurityStore } from "@/stores/securityStore";
 
@@ -33,9 +35,9 @@ export function LockScreen() {
   const isTauri = useSecurityStore((s) => s.isTauri);
   const policy = status?.policy;
   const mustUseMaster = Boolean(
-    !isTauri || !status?.pin_enabled ||
+    !status?.pin_enabled ||
       status?.pin_disabled_require_master ||
-      (status?.lock_state === "deep_locked" && !policy?.keychain_enabled),
+      (status?.lock_state === "deep_locked" && (!isTauri || !policy?.keychain_enabled)),
   );
 
   const [mode, setMode] = useState<UnlockMode>(mustUseMaster ? "password" : "pin");
@@ -56,7 +58,50 @@ export function LockScreen() {
   const [mnemonicInput, setMnemonicInput] = useState("");
   const [newMasterPassword, setNewMasterPassword] = useState("");
   const [newPin, setNewPin] = useState("");
-  const [newPinFormat, setNewPinFormat] = useState<PinFormat>("digits6");
+  const [challenge, setChallenge] = useState<{ id: string; image: string } | null>(null);
+  const [answer, setAnswer] = useState("");
+  const [code, setCode] = useState("");
+  const [bound, setBound] = useState(false);
+  const requestId = useRef(0);
+  const refreshChallenge = useCallback(async () => {
+    if (!isTauri) return;
+    const current = ++requestId.current;
+    setAnswer("");
+    setCode("");
+    setChallenge(null);
+    try {
+      const [image, enabled] = await Promise.all([loginChallenge(), authenticatorStatus()]);
+      if (current === requestId.current) {
+        setChallenge(image);
+        setBound(enabled);
+      }
+    } catch (err) {
+      if (current === requestId.current) setLocalError(formatAppError(err));
+    }
+  }, [isTauri]);
+
+  useEffect(() => {
+    void refreshChallenge();
+    return () => { requestId.current++; };
+  }, [refreshChallenge]);
+
+  const verification = challenge ? { id: challenge.id, answer, code } : undefined;
+  const canSubmit = !isTauri || Boolean(challenge && answer.trim() && (
+    !bound || mode === "recovery" || validPin(code)
+  ));
+  const verificationFields = isTauri && (
+    <div className="space-y-3">
+      <MathChallenge image={challenge?.image ?? ""} answer={answer} onAnswer={setAnswer}
+        onRefresh={() => void refreshChallenge()} disabled={loading} />
+      {bound && (mode === "recovery" ? (
+        <p className="text-xs text-[var(--cn-warning)]">恢复成功后将解除本机 Authenticator 绑定，请重新绑定。</p>
+      ) : (
+        <Input label="Authenticator 动态验证码" inputMode="numeric" maxLength={6}
+          autoComplete="one-time-code" placeholder="6 位数字" value={code}
+          onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} />
+      ))}
+    </div>
+  );
 
   // Blind Quick Capture state
   const [blindOpen, setBlindOpen] = useState(false);
@@ -101,12 +146,13 @@ export function LockScreen() {
   const triggerShake = () => setShakeKey((k) => k + 1);
 
   const submitPinCode = async (pinValue: string) => {
-    if (lockoutRemaining > 0) return;
+    if (lockoutRemaining > 0 || !canSubmit || loading) return;
     setLocalError(null);
     clearError();
     try {
-      await unlockPin(pinValue);
+      await unlockPin(pinValue, verification);
     } catch (err) {
+      void refreshChallenge();
       setLocalError(formatAppError(err));
       triggerShake();
       setPinDigits(Array(pinLen).fill(""));
@@ -132,7 +178,7 @@ export function LockScreen() {
         .fill("")
         .map((_, i) => chars[i] ?? "");
       setPinDigits(next);
-      if (chars.length >= pinLen) {
+      if (chars.length >= pinLen && !isTauri) {
         void submitPinCode(next.join(""));
       } else {
         digitRefs.current[chars.length]?.focus();
@@ -146,7 +192,7 @@ export function LockScreen() {
 
     if (idx < pinLen - 1) {
       digitRefs.current[idx + 1]?.focus();
-    } else if (next.every((d) => d.length === 1)) {
+    } else if (!isTauri && next.every((d) => d.length === 1)) {
       void submitPinCode(next.join(""));
     }
   };
@@ -163,13 +209,14 @@ export function LockScreen() {
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!masterPassword) return;
+    if (!masterPassword || !canSubmit || loading) return;
     setLocalError(null);
     clearError();
     try {
-      await unlockPassword(masterPassword);
+      await unlockPassword(masterPassword, verification);
       setMasterPassword("");
     } catch (err) {
+      void refreshChallenge();
       setLocalError(formatAppError(err));
       triggerShake();
     }
@@ -179,8 +226,9 @@ export function LockScreen() {
     setLocalError(null);
     clearError();
     try {
-      await unlockBiometric("使用系统生物识别解锁 CloudNotes");
+      await unlockBiometric("使用系统生物识别解锁 CloudNotes", verification);
     } catch (err) {
+      void refreshChallenge();
       setLocalError(formatAppError(err));
     }
   };
@@ -200,8 +248,13 @@ export function LockScreen() {
       setLocalError(`需要 24 个 BIP-39 英文恢复词，当前识别到 ${words.length} 个。`);
       return;
     }
-    if (newMasterPassword.length < 8) {
-      setLocalError("新主密码长度至少需要 8 位。");
+    if (!canSubmit || loading) return;
+    if (newPin && !validPin(newPin)) {
+      setLocalError("PIN 必须为 6 位数字。");
+      return;
+    }
+    if (!validPassword(newMasterPassword)) {
+      setLocalError(passwordRule);
       return;
     }
 
@@ -209,15 +262,16 @@ export function LockScreen() {
       await unlockRecovery({
         mnemonic_words: words,
         new_master_password: newMasterPassword,
-        new_pin: newPin.trim() ? newPin.trim() : null,
-        new_pin_format: newPin.trim() ? newPinFormat : null,
-      });
+        new_pin: newPin || null,
+        new_pin_format: newPin ? "digits6" : null,
+      }, verification);
       pushToast({
         title: "恢复套件验证成功",
         description: "已重置主密码并解锁您的加密工作空间。",
         variant: "success",
       });
     } catch (err) {
+      void refreshChallenge();
       setLocalError(formatAppError(err));
       triggerShake();
     }
@@ -257,7 +311,7 @@ export function LockScreen() {
 
   return (
     <div
-      className="fixed inset-0 z-[100] flex flex-col items-center justify-center overflow-y-auto p-4"
+      className="fixed inset-0 z-[100] flex flex-col items-center overflow-y-auto p-4"
       style={{
         background:
           "radial-gradient(circle at top, var(--cn-bg-elevated) 0%, var(--cn-bg-app) 72%)",
@@ -265,7 +319,7 @@ export function LockScreen() {
     >
       <div
         key={shakeKey}
-        className={`w-full max-w-md rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-6 shadow-xl sm:p-7 ${
+        className={`my-auto w-full max-w-md shrink-0 rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-6 shadow-xl sm:p-7 ${
           shakeKey > 0 ? "cn-animate-shake" : ""
         }`}
       >
@@ -283,7 +337,7 @@ export function LockScreen() {
               <Lock size={11} aria-hidden />
               {!isTauri ? "请解锁服务器保险库" : status?.lock_state === "deep_locked" ? "深度锁定（密钥已清空）" : "快速锁定"}
             </Badge>
-            {isTauri && status?.pin_enabled && !status.pin_disabled_require_master && (status.failed_pin_attempts ?? 0) > 0 && (
+            {status?.pin_enabled && !status.pin_disabled_require_master && (status.failed_pin_attempts ?? 0) > 0 && (
               <Badge variant="danger" size="sm">
                 剩余尝试 {remainingAttempts} 次
               </Badge>
@@ -303,7 +357,7 @@ export function LockScreen() {
         )}
 
         {/* PIN Disabled Warning */}
-        {isTauri && status?.pin_disabled_require_master && (
+        {status?.pin_disabled_require_master && (
           <div className="mb-4 flex items-start gap-2.5 rounded-lg border border-[var(--cn-danger)] bg-[var(--cn-danger-soft)] px-3 py-2.5 text-xs text-[var(--cn-danger)]">
             <ShieldAlert size={16} className="mt-0.5 shrink-0" />
             <span>
@@ -326,9 +380,9 @@ export function LockScreen() {
             {isDigitPin ? (
               <div>
                 <div className="mb-2 text-center text-xs text-[var(--cn-text-secondary)]">
-                  请输入 {pinLen} 位数字 PIN（输入完成自动解锁）
+                  请输入 {pinLen} 位数字 PIN{!isTauri && "（输入完成自动解锁）"}
                 </div>
-                <div className="flex justify-center gap-2.5">
+                <div className="flex justify-center gap-1.5 sm:gap-2.5">
                   {pinDigits.map((digit, idx) => (
                     <input
                       key={idx}
@@ -337,16 +391,28 @@ export function LockScreen() {
                       }}
                       type="password"
                       inputMode="numeric"
-                      autoComplete="one-time-code"
+                      autoComplete="off"
                       disabled={loading || lockoutRemaining > 0}
                       value={digit}
                       onChange={(e) => handleDigitChange(idx, e.target.value)}
                       onKeyDown={(e) => handleDigitKeyDown(idx, e)}
                       aria-label={`PIN 第 ${idx + 1} 位`}
-                      className="h-12 w-11 rounded-xl border border-[var(--cn-border-strong)] bg-[var(--cn-bg-elevated)] text-center font-mono text-xl font-bold text-[var(--cn-text-primary)] outline-none transition-all focus:border-[var(--cn-accent)] focus:ring-2 focus:ring-[var(--cn-accent-soft)] disabled:opacity-50"
+                      className="h-12 w-9 min-w-0 rounded-xl sm:w-11 border border-[var(--cn-border-strong)] bg-[var(--cn-bg-elevated)] text-center font-mono text-xl font-bold text-[var(--cn-text-primary)] outline-none transition-all focus:border-[var(--cn-accent)] focus:ring-2 focus:ring-[var(--cn-accent-soft)] disabled:opacity-50"
                     />
                   ))}
                 </div>
+                {isTauri && (
+                  <form className="mt-4 space-y-3" onSubmit={(e) => {
+                    e.preventDefault();
+                    if (pinDigits.every(Boolean)) void submitPinCode(pinDigits.join(""));
+                  }}>
+                    {verificationFields}
+                    <Button type="submit" variant="primary" className="w-full" loading={loading}
+                      disabled={!pinDigits.every(Boolean) || !canSubmit || lockoutRemaining > 0}>
+                      使用 PIN 解锁
+                    </Button>
+                  </form>
+                )}
               </div>
             ) : (
               <form
@@ -365,13 +431,14 @@ export function LockScreen() {
                   placeholder="输入您的 PIN"
                   autoFocus
                 />
+                {verificationFields}
                 <Button
                   type="submit"
                   variant="primary"
                   size="lg"
                   className="w-full"
                   loading={loading}
-                  disabled={!alphaPin || lockoutRemaining > 0}
+                  disabled={!canSubmit || !alphaPin || lockoutRemaining > 0}
                   leftIcon={<Unlock size={16} />}
                 >
                   解锁
@@ -385,7 +452,7 @@ export function LockScreen() {
                 size="md"
                 className="w-full"
                 loading={loading}
-                disabled={lockoutRemaining > 0}
+                disabled={!canSubmit || lockoutRemaining > 0}
                 leftIcon={<Fingerprint size={17} />}
                 onClick={() => void handleBiometricClick()}
               >
@@ -433,6 +500,7 @@ export function LockScreen() {
               leftIcon={<KeyRound size={15} />}
               autoFocus
             />
+            {verificationFields}
 
             <Button
               type="submit"
@@ -440,7 +508,7 @@ export function LockScreen() {
               size="lg"
               className="w-full"
               loading={loading}
-              disabled={!masterPassword || lockoutRemaining > 0}
+              disabled={!canSubmit || !masterPassword || lockoutRemaining > 0}
               leftIcon={<Unlock size={16} />}
             >
               使用主密码解锁
@@ -452,7 +520,7 @@ export function LockScreen() {
                 size="md"
                 className="w-full"
                 loading={loading}
-                disabled={lockoutRemaining > 0}
+                disabled={!canSubmit || lockoutRemaining > 0}
                 leftIcon={<Fingerprint size={17} />}
                 onClick={() => void handleBiometricClick()}
               >
@@ -512,32 +580,19 @@ export function LockScreen() {
               type="password"
               value={newMasterPassword}
               onChange={(e) => setNewMasterPassword(e.target.value)}
-              placeholder="至少 8 位新主密码"
+              placeholder="至少 12 个字符"
             />
-
-            {isTauri && <div className="grid grid-cols-2 gap-2">
-              <Input
-                label="新 PIN（可选）"
-                type="password"
-                value={newPin}
-                onChange={(e) => setNewPin(e.target.value)}
-                placeholder="留空则不设置"
-              />
-              <div className="flex flex-col gap-1">
-                <label className="text-xs font-medium text-[var(--cn-text-secondary)]">
-                  PIN 格式
-                </label>
-                <select
-                  value={newPinFormat}
-                  onChange={(e) => setNewPinFormat(e.target.value as PinFormat)}
-                  className="h-9 rounded-md border border-[var(--cn-border-strong)] bg-[var(--cn-bg-surface)] px-2 text-xs text-[var(--cn-text-primary)] outline-none"
-                >
-                  <option value="digits4">4 位数字</option>
-                  <option value="digits6">6 位数字</option>
-                  <option value="alphanumeric">字母数字混合</option>
-                </select>
-              </div>
-            </div>}
+            <p className="text-xs text-[var(--cn-text-secondary)]">{passwordRule}</p>
+            <Input
+              label="新 PIN（可选）"
+              type="password"
+              inputMode="numeric"
+              maxLength={6}
+              value={newPin}
+              onChange={(e) => setNewPin(e.target.value)}
+              placeholder="6 位数字，留空则不设置"
+            />
+            {verificationFields}
 
             <div className="flex items-center justify-between pt-2">
               <Button
@@ -551,7 +606,7 @@ export function LockScreen() {
               >
                 返回解锁
               </Button>
-              <Button type="submit" variant="primary" size="md" loading={loading}>
+              <Button type="submit" variant="primary" size="md" loading={loading} disabled={!canSubmit}>
                 验证恢复套件并重置密码
               </Button>
             </div>
@@ -562,7 +617,7 @@ export function LockScreen() {
 
       {/* Blind Quick Capture Box when enabled by security policy */}
       {isTauri && policy?.blind_quick_capture_when_locked && (
-        <div className="mt-4 w-full max-w-md rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-4 shadow-md">
+        <div className="mt-4 my-auto w-full max-w-md shrink-0 rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-4 shadow-md">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-xs font-semibold text-[var(--cn-text-primary)]">
               <Sparkles size={15} className="text-[var(--cn-accent)]" />

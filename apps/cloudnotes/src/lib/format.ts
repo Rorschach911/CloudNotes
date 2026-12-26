@@ -1,3 +1,4 @@
+import { passwordClasses } from "./password";
 import type { HighlightSpan } from "@cloudnotes/shared-types";
 
 export function formatBytes(bytes: number): string {
@@ -89,43 +90,23 @@ export interface PasswordStrength {
   score: 0 | 1 | 2 | 3 | 4;
   label: string;
   color: string;
-  checks: {
-    minLength: boolean;
-    hasMixedCase: boolean;
-    hasNumber: boolean;
-    hasSymbol: boolean;
-  };
+  checks: ReturnType<typeof passwordClasses>;
 }
 
 export function evaluatePasswordStrength(password: string): PasswordStrength {
-  const checks = {
-    minLength: password.length >= 10,
-    hasMixedCase: /[a-z]/.test(password) && /[A-Z]/.test(password),
-    hasNumber: /\d/.test(password),
-    hasSymbol: /[^A-Za-z0-9]/.test(password),
-  };
-
+  const checks = passwordClasses(password);
+  const { minLength, ...classes } = checks;
+  const count = Object.values(classes).filter(Boolean).length;
   if (!password) {
     return { score: 0, label: "请输入主密码", color: "var(--cn-text-muted)", checks };
   }
-
-  let pts = 0;
-  if (password.length >= 8) pts++;
-  if (password.length >= 12) pts++;
-  if (checks.hasMixedCase) pts++;
-  if (checks.hasNumber) pts++;
-  if (checks.hasSymbol) pts++;
-
-  if (password.length < 8) {
-    return { score: 1, label: "过短（至少 8 位）", color: "var(--cn-danger)", checks };
+  if (!minLength) {
+    return { score: 1, label: "至少 12 个字符", color: "var(--cn-danger)", checks };
   }
-  if (pts <= 2) {
-    return { score: 2, label: "一般", color: "var(--cn-warning)", checks };
+  if (count < 3) {
+    return { score: 2, label: "至少包含三类字符", color: "var(--cn-warning)", checks };
   }
-  if (pts <= 4) {
-    return { score: 3, label: "良好", color: "var(--cn-accent)", checks };
-  }
-  return { score: 4, label: "强加密推荐", color: "var(--cn-success)", checks };
+  return { score: count === 4 ? 4 : 3, label: "符合要求", color: "var(--cn-success)", checks };
 }
 
 export type MediaCategory = "pdf" | "image" | "audio" | "video" | "other";

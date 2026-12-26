@@ -1,0 +1,48 @@
+# 从终端登录 CloudNotes Web
+
+使用仓库中的 `scripts/cloudnotes-cli.py` 登录 Web 账号，查看在线设备、更新登录密码或下载整站加密备份。可在自己的电脑上运行，无需在群晖或 Docker 容器中安装 Python。脚本不会解锁保险库，也不需要主密码、PIN 或安装密钥。
+
+## 准备
+
+在项目根目录打开交互终端，使用 Python 3.10 或更高版本创建独立环境。下面的命令适用于 macOS 和 Linux。
+
+```sh
+python3 -m venv ~/.cloudnotes-cli
+~/.cloudnotes-cli/bin/python -m pip install --upgrade Pillow
+~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py --help
+```
+
+## 登录和查看设备
+
+将示例地址换成自己群晖反向代理对外提供的 HTTPS 根地址。证书必须受本机信任。请直接使用最终地址，脚本会拒绝重定向，以及非回环地址的明文 HTTP 连接。
+
+```sh
+~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py https://notes.example.com devices
+```
+
+1. 输入用户名和账号密码。首次使用系统内置管理员时，默认用户名为 `admin`。密码输入不回显。
+2. 终端以字符图显示带干扰的加法验证码。输入计算结果，直接按回车可换题。若图案换行，先加宽终端再换题。
+3. 已绑定 Authenticator 时，按提示输入新的六位动态验证码，或一份未使用的 Web 账号恢复码。恢复码只能用一次。
+4. 使用初始密码或重置密码时，如系统要求改密，按提示输入并确认新密码。新密码至少 12 个字符，大写字母、小写字母、数字、标点中至少包含三类。修改后该账号的其他登录会话将失效。
+
+设备列表会显示账号、最近活跃时间（终端本地时区）和客户端名称。当前终端会话标记为“当前”。若只希望验证登录凭据，可将 `devices` 换为 `login`。每次命令结束会自动注销，密码、验证码、Cookie 和会话凭据均不写入文件。如果网络中断导致无法确认注销，可在 Web 端设备列表中撤销对应的 CloudNotes CLI 会话。
+
+管理员可查看全部账号的登录设备。任何用户都可以主动修改自己的账号密码。
+
+```sh
+~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py https://notes.example.com devices --all
+~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py https://notes.example.com password
+```
+
+如果服务只在本机调试，可使用 `http://127.0.0.1:8080`。开启 Secure Cookie 时，请始终使用 HTTPS。
+
+## 管理员导出整站加密备份
+
+下面的命令会在服务器上创建一份新备份，并将其下载到本机已有目录。创建备份会按服务器的保留数量轮换旧文件。若只需下载最新的已有备份，或创建后下载中断，使用第二条命令。
+
+```sh
+~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py https://notes.example.com backup --output "$HOME/Downloads"
+~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py https://notes.example.com backup --latest --output "$HOME/Downloads"
+```
+
+下载目录默认为当前目录。建议使用本地磁盘上支持硬链接的目录。脚本检验文件长度后才生成最终的 `.cnserver` 文件，并拒绝覆盖同名文件。恢复另需原始安装密钥，请与备份分开保管。详见[整站备份与恢复](Backups.md)。

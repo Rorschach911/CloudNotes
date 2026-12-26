@@ -129,7 +129,7 @@ pnpm tauri:build
 
 ### Self-hosted Web app
 
-Run the single-user browser app in one Docker container. The server decrypts notes while unlocked and uses its own data volume. Use a trusted host and HTTPS. See the [Docker deployment guide](./docs/Docker.md) for GHCR login, configuration, backups and limitations.
+Run the multi-user browser app in one Docker container. An administrator provisions accounts and can schedule encrypted backups. The server decrypts notes while unlocked and uses its own data volume. Use a trusted host and HTTPS. See the [Docker deployment guide](./docs/Docker.md) for GHCR login, configuration, backups and limitations.
 
 ### 🐳 Self-Hosting Sync Server (Optional)
 
@@ -245,9 +245,9 @@ pnpm tauri:build
 
 ### Web 版单容器部署
 
-使用单个镜像在可信服务器上运行 Web 版。浏览器先登录，再用主密码解锁。Web 版有独立的数据卷，服务器在解锁期间能读取明文。跨设备使用请配置 HTTPS。
+使用单个镜像在可信服务器上运行多用户 Web 版。管理员创建账号，用户可自行改名，绑定 Authenticator 并管理登录设备。浏览器先登录，再用主密码解锁。Web 版有独立的数据卷，服务器在解锁期间能读取明文。跨设备使用请配置 HTTPS。
 
-首次安装请阅读 [Docker 部署与备份指南](./docs/Docker.md)。推送 main 后，GitHub Actions 构建 amd64 和 arm64 镜像。仅在确认 GHCR 的 `cloudnotes-web` 包已存在且为私有时才发布 `dev` 标签。
+首次安装请阅读 [Docker 部署指南](./docs/Docker.md)。另见[自动备份与恢复](./docs/Backups.md)、[终端登录](./docs/Terminal.md)和[本机安全设置](./docs/LocalSecurity.md)。推送 main 后，GitHub Actions 构建 amd64 和 arm64 镜像。仅在确认 GHCR 的 `cloudnotes-web` 包已存在且为私有时才发布 `dev` 标签。
 
 ### 🐳 桌面客户端同步存储（群晖 NAS / 云服务器）
 

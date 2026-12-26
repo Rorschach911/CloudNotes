@@ -1,8 +1,9 @@
+import { NativeAuthenticator } from "@/features/lock/NativeAuthenticator";
+import { passwordRule, validPassword, validPin } from "@/lib/password";
 import type {
   BackgroundRunConfig,
   ExportResult,
   ImportResult,
-  PinFormat,
   RotateMasterPasswordResult,
   SecurityPolicy,
   SyncConfigInput,
@@ -31,6 +32,7 @@ import {
   RefreshCw,
   Shield,
   Upload,
+  UserRound,
   Zap,
 } from "lucide-react";
 import React, { useEffect, useState } from "react";
@@ -53,6 +55,8 @@ import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore, type SettingsTab } from "@/stores/uiStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
 import { WebLogoutButton } from "../lock/WebSession";
+import { AccountPanel } from "../account/AccountPanel";
+import { ServerBackups } from "../account/Backups";
 import { McpSettingsPanel } from "./McpSettingsPanel";
 
 export function SettingsModal() {
@@ -161,11 +165,11 @@ export function SettingsModal() {
     if (open && securityStatus) {
       setPolicyDraft(isTauri ? { ...securityStatus.policy } : {
         ...securityStatus.policy,
-        pin_enabled: false,
+        pin_format: "digits6",
         biometric_enabled: false,
         keychain_enabled: false,
         blind_quick_capture_when_locked: false,
-        immediate_deep_lock: true,
+        immediate_deep_lock: false,
       });
       setNewPin("");
       setClearPin(false);
@@ -181,17 +185,22 @@ export function SettingsModal() {
 
   const handleSavePolicy = async () => {
     if (!policyDraft) return;
+    if (!clearPin && newPin && !validPin(newPin)) {
+      pushToast({ title: "PIN 必须为 6 位数字。", variant: "warning" });
+      return;
+    }
     setSavingPolicy(true);
     try {
       await updatePolicy({
-        new_pin: !clearPin && newPin.trim() ? newPin.trim() : null,
+        new_pin: !clearPin && newPin ? newPin : null,
         clear_pin: clearPin ? true : null,
         current_master_password: policyMasterPwd.trim() ? policyMasterPwd : null,
         policy: {
           ...policyDraft,
+          pin_format: newPin && !clearPin ? "digits6" : policyDraft.pin_format,
           pin_enabled: clearPin
             ? false
-            : newPin.trim()
+            : newPin
               ? true
               : policyDraft.pin_enabled,
         },
@@ -209,8 +218,8 @@ export function SettingsModal() {
 
   const handleRotatePassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!rotCurrentPwd || rotNewPwd.length < 8) {
-      pushToast({ title: "请输入当前主密码及至少 8 位新主密码", variant: "warning" });
+    if (!rotCurrentPwd || !validPassword(rotNewPwd)) {
+      pushToast({ title: !rotCurrentPwd ? "请输入当前主密码" : passwordRule, variant: "warning" });
       return;
     }
     if (rotNewPwd !== rotConfirmPwd) {
@@ -459,15 +468,19 @@ export function SettingsModal() {
       <div className="space-y-4">
         <Tabs
           activeKey={tab}
+          className="flex-wrap"
           onChange={(k) => setTab(k as SettingsTab)}
           items={[
             { key: "security", label: "安全策略", icon: <Shield size={14} /> },
+            ...(!isTauri ? [{ key: "account", label: "账号管理", icon: <UserRound size={14} /> }] : []),
             { key: "sync", label: "云端同步", icon: <Cloud size={14} /> },
             { key: "mcp", label: "MCP 服务", icon: <Plug size={14} /> },
             { key: "port", label: isTauri ? "导入与导出" : "导出与备份", icon: <Download size={14} /> },
             { key: "appearance", label: "外观与存储", icon: <Palette size={14} /> },
           ].filter(({ key }) => isTauri || (key !== "sync" && key !== "mcp"))}
         />
+
+        {!isTauri && tab === "account" && <AccountPanel />}
 
         {/* TAB 1: SECURITY POLICY & MASTER PASSWORD ROTATION */}
         {tab === "security" && policyDraft && (
@@ -493,13 +506,35 @@ export function SettingsModal() {
                       <option key={minutes} value={minutes * 60}>{minutes} 分钟</option>
                     ))}
                   </select>
+                  <label htmlFor="web-grace">快速锁定宽限期</label>
+                  <select id="web-grace" value={policyDraft.deep_lock_grace_secs}
+                    onChange={(event) => setPolicyDraft({
+                      ...policyDraft, deep_lock_grace_secs: Number(event.target.value),
+                    })}
+                    className="h-9 rounded-md border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] px-2">
+                    {[1, 3, 5, 15, 30].map((minutes) => (
+                      <option key={minutes} value={minutes * 60}>{minutes} 分钟</option>
+                    ))}
+                  </select>
+                </div>
+                <Input label={securityStatus?.pin_enabled ? "修改 PIN（留空保持不变）" : "启用 PIN（可选）"}
+                  type="password" autoComplete="new-password" inputMode="numeric" maxLength={6}
+                  placeholder="输入 6 位数字" value={newPin} disabled={clearPin}
+                  onChange={(event) => setNewPin(event.target.value.replace(/\D/g, ""))} />
+                <p className="m-0 text-xs text-[var(--cn-text-secondary)]">
+                  启用 PIN 后，在本次登录中使用主密码解锁过的保险库，可在快速锁定宽限期内用 PIN 解锁。超时或重新登录后仍需主密码。
+                </p>
+                <div className="flex flex-wrap items-center gap-3">
+                  {securityStatus?.pin_enabled && (
+                    <label className="flex items-center gap-2 text-xs text-[var(--cn-danger)]">
+                      <input type="checkbox" checked={clearPin} onChange={(event) => setClearPin(event.target.checked)} />
+                      清除并禁用 PIN
+                    </label>
+                  )}
                   <Button variant="primary" size="sm" loading={savingPolicy} onClick={() => void handleSavePolicy()}>
-                    保存
+                    保存安全策略
                   </Button>
                 </div>
-                <p className="m-0 text-xs text-[var(--cn-text-secondary)]">
-                  锁定后需重新输入主密码。退出登录后还需要输入服务器访问口令。
-                </p>
               </section>
             ) : (
             <section className="space-y-3 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
@@ -513,25 +548,11 @@ export function SettingsModal() {
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs font-medium text-[var(--cn-text-secondary)]">
-                    PIN 格式
-                  </label>
-                  <select
-                    value={policyDraft.pin_format}
-                    onChange={(e) =>
-                      setPolicyDraft({
-                        ...policyDraft,
-                        pin_format: e.target.value as PinFormat,
-                      })
-                    }
-                    className="h-9 rounded-md border border-[var(--cn-border-strong)] bg-[var(--cn-bg-surface)] px-2 text-xs text-[var(--cn-text-primary)]"
-                  >
-                    <option value="digits4">4 位数字</option>
-                    <option value="digits6">6 位数字</option>
-                    <option value="alphanumeric">字母数字混合</option>
-                  </select>
-                </div>
+                <p className="text-xs text-[var(--cn-text-secondary)]">
+                  {securityStatus?.pin_enabled && securityStatus.pin_format !== "digits6"
+                    ? "正在使用旧版 PIN，请在下方改为 6 位数字。"
+                    : "PIN 为 6 位数字。"}
+                </p>
 
                 <div className="flex flex-col gap-1">
                   <label className="text-xs font-medium text-[var(--cn-text-secondary)]">
@@ -619,7 +640,9 @@ export function SettingsModal() {
                   value={newPin}
                   disabled={clearPin}
                   onChange={(e) => setNewPin(e.target.value)}
-                  placeholder="输入新 PIN"
+                  placeholder="6 位数字"
+                  inputMode="numeric"
+                  maxLength={6}
                 />
                 <Input
                   label="当前主密码（修改 PIN 时可能需要）"
@@ -652,6 +675,8 @@ export function SettingsModal() {
             </section>
             )}
 
+            {isTauri && open && <NativeAuthenticator />}
+
             {/* Instant Master Password Rotation */}
             <form
               onSubmit={(e) => void handleRotatePassword(e)}
@@ -675,9 +700,10 @@ export function SettingsModal() {
               <p className="m-0 text-xs text-[var(--cn-text-secondary)]">
                 {isTauri
                   ? "采用信封加密架构，更换主密码只需毫秒级重新封装主密钥信封，无需解密重加密 GB 级本地数据库与附件。"
-                  : "更改主密码不会修改服务器访问口令。"}
+                  : "更改保险库主密码后，账号登录密码保持不变。"}
               </p>
 
+              <p className="text-xs text-[var(--cn-text-secondary)]">{passwordRule}</p>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <Input
                   label="当前主密码"
@@ -690,7 +716,7 @@ export function SettingsModal() {
                   type="password"
                   value={rotNewPwd}
                   onChange={(e) => setRotNewPwd(e.target.value)}
-                  placeholder="至少 8 位"
+                  placeholder="至少 12 个字符"
                 />
                 <Input
                   label="确认新主密码"
@@ -926,6 +952,7 @@ export function SettingsModal() {
         {/* TAB 3: IMPORT & EXPORT */}
         {tab === "port" && (
           <div className="space-y-4">
+            {!isTauri && <ServerBackups />}
             {/* Export Markdown */}
             <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
               <div className="flex items-center gap-2 text-sm font-semibold text-[var(--cn-text-primary)]">

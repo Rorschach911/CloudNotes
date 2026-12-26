@@ -1,0 +1,34 @@
+import { Tabs } from "@cloudnotes/ui";
+import { useState } from "react";
+import { Devices, Users } from "./Administration";
+import { ServerBackups } from "./Backups";
+import { Authenticator, PersonalAccount } from "./PersonalAccount";
+import { hint, usage, useWebAccount } from "./shared";
+
+export function AccountPanel() {
+  const { user } = useWebAccount();
+  const [tab, setTab] = useState("profile");
+  return (
+    <div className="space-y-4 text-left">
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        <strong className="break-all">{user.username}</strong>
+        <span className={hint}>{user.admin ? "管理员" : "普通用户"} · {usage(user)}</span>
+      </div>
+      <Tabs activeKey={tab} onChange={setTab} variant="pills" className="flex-wrap"
+        items={[
+          { key: "profile", label: "个人账号" },
+          { key: "totp", label: "二次认证" },
+          { key: "devices", label: "登录设备" },
+          ...(user.admin ? [
+            { key: "users", label: "用户管理" },
+            { key: "backups", label: "服务器备份" },
+          ] : []),
+        ]} />
+      {tab === "profile" && <PersonalAccount />}
+      {tab === "totp" && <Authenticator />}
+      {tab === "devices" && <Devices />}
+      {user.admin && tab === "users" && <Users />}
+      {user.admin && tab === "backups" && <ServerBackups />}
+    </div>
+  );
+}

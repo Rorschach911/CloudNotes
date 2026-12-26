@@ -11,6 +11,7 @@ use crate::desktop_native::{
     apply_lock_side_effects, mark_user_active_unlock, sync_window_privacy,
 };
 use crate::state::AppCoreService;
+use super::native_login::{NativeLogin, NativeVerification};
 
 #[tauri::command]
 pub fn get_security_status(core: State<'_, Arc<AppCoreService>>) -> AppResult<SecurityStatus> {
@@ -54,7 +55,10 @@ pub fn unlock_with_pin(
     app: AppHandle,
     core: State<'_, Arc<AppCoreService>>,
     pin: String,
+    login: State<'_, NativeLogin>,
+    verification: NativeVerification,
 ) -> AppResult<SecurityStatus> {
+    login.verify(&core, verification, false)?;
     mark_user_active_unlock();
     let status = core.unlock_with_pin(&pin)?;
     mark_user_active_unlock();
@@ -75,7 +79,10 @@ pub fn unlock_with_password(
     app: AppHandle,
     core: State<'_, Arc<AppCoreService>>,
     master_password: String,
+    login: State<'_, NativeLogin>,
+    verification: NativeVerification,
 ) -> AppResult<SecurityStatus> {
+    login.verify(&core, verification, false)?;
     mark_user_active_unlock();
     let status = core.unlock_with_password(&master_password)?;
     mark_user_active_unlock();
@@ -96,7 +103,10 @@ pub fn unlock_with_biometric(
     app: AppHandle,
     core: State<'_, Arc<AppCoreService>>,
     reason: Option<String>,
+    login: State<'_, NativeLogin>,
+    verification: NativeVerification,
 ) -> AppResult<SecurityStatus> {
+    login.verify(&core, verification, false)?;
     mark_user_active_unlock();
     let prompt = reason
         .as_deref()
@@ -121,7 +131,10 @@ pub fn unlock_with_recovery_kit(
     app: AppHandle,
     core: State<'_, Arc<AppCoreService>>,
     input: UnlockRecoveryInput,
+    login: State<'_, NativeLogin>,
+    verification: NativeVerification,
 ) -> AppResult<SecurityStatus> {
+    login.verify(&core, verification, true)?;
     mark_user_active_unlock();
     let status = core.unlock_with_recovery_kit(input)?;
     mark_user_active_unlock();

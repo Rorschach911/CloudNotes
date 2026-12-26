@@ -8,6 +8,8 @@ import {
   Heading1,
   Heading2,
   Image as ImageIcon,
+  Paperclip,
+  FileVideo,
   IndentDecrease,
   IndentIncrease,
   KeyboardOff,
@@ -19,6 +21,7 @@ import {
   Trash2,
   Undo2,
 } from "lucide-react";
+import { uploadedMediaNode } from "../utils/media";
 import { ulid } from "ulid";
 import { createEmptyTableData, tableDataToTiptapNode } from "../utils/tableClipboard";
 
@@ -40,47 +43,19 @@ export function MobileEditorToolbar({
   className = "",
 }: MobileEditorToolbarProps) {
   const [actionsOpen, setActionsOpen] = useState(false);
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   if (!editor || !editor.isEditable) return null;
 
-  const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePick = async (e: React.ChangeEvent<HTMLInputElement>, asAttachment: boolean) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    if (onUploadFile) {
-      const res = await onUploadFile(file);
-      if (res) {
-        editor
-          .chain()
-          .focus()
-          .insertContent({
-            type: "imageBlock",
-            attrs: {
-              blockId: ulid(),
-              attachmentId: res.attachmentId,
-              src: res.blobUri,
-              align: "center",
-              caption: res.originalName,
-            },
-          })
-          .run();
-      }
-    } else {
-      editor
-        .chain()
-        .focus()
-        .insertContent({
-          type: "imageBlock",
-          attrs: {
-            blockId: ulid(),
-            src: URL.createObjectURL(file),
-            align: "center",
-            caption: file.name,
-          },
-        })
-        .run();
-    }
     e.target.value = "";
+    if (!file || !onUploadFile) return;
+    const result = await onUploadFile(file);
+    if (result && !editor.isDestroyed && editor.isEditable) {
+      editor.chain().focus().insertContent(uploadedMediaNode(result, asAttachment)).run();
+    }
   };
 
   const handleIndent = () => {
@@ -114,13 +89,10 @@ export function MobileEditorToolbar({
       className={`cn-mobile-toolbar ${className}`.trim()}
       onMouseDown={(e) => e.preventDefault()}
     >
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/*"
-        style={{ display: "none" }}
-        onChange={(e) => void handleImagePick(e)}
-      />
+      <input ref={imageInputRef} type="file" accept="image/*" hidden
+        onChange={(e) => void handlePick(e, false)} />
+      <input ref={fileInputRef} type="file" hidden
+        onChange={(e) => void handlePick(e, true)} />
 
       {actionsOpen && (
         <div className="cn-mobile-actions-sheet">
@@ -248,9 +220,20 @@ export function MobileEditorToolbar({
           type="button"
           className="cn-mobile-tool-btn"
           aria-label="插入图片"
-          onClick={() => fileInputRef.current?.click()}
+          disabled={!onUploadFile}
+          onClick={() => imageInputRef.current?.click()}
         >
           <ImageIcon size={16} />
+        </button>
+        <button type="button" className="cn-mobile-tool-btn" aria-label="上传文件附件"
+          disabled={!onUploadFile} onClick={() => fileInputRef.current?.click()}>
+          <Paperclip size={16} />
+        </button>
+        <button type="button" className="cn-mobile-tool-btn" aria-label="插入视频链接"
+          onClick={() => editor.chain().focus().insertContent({
+            type: "videoBlock", attrs: { blockId: ulid(), src: "" },
+          }).run()}>
+          <FileVideo size={16} />
         </button>
         <button
           type="button"

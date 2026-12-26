@@ -306,7 +306,7 @@ export const SLASH_MENU_ITEMS: SlashMenuItem[] = [
   {
     id: "image",
     label: "图片",
-    description: "上传加密图片或嵌入图片链接",
+    description: "直接在正文中显示上传的图片",
     category: "媒体与高级块",
     icon: "🖼",
     keywords: ["tp", "img", "image", "photo", "tupian"],
@@ -342,10 +342,10 @@ export const SLASH_MENU_ITEMS: SlashMenuItem[] = [
   {
     id: "file",
     label: "文件附件",
-    description: "上传任意加密本地文件卡片",
+    description: "图片、视频等文件以附件卡片保存",
     category: "媒体与高级块",
     icon: "📎",
-    keywords: ["wj", "fj", "file", "attachment", "fujian"],
+    keywords: ["wj", "fj", "file", "attachment", "fujian", "图片附件", "上传视频"],
     action: (editor) => {
       editor
         .chain()
@@ -377,11 +377,11 @@ export const SLASH_MENU_ITEMS: SlashMenuItem[] = [
   },
   {
     id: "video",
-    label: "视频播放器",
-    description: "内嵌加密视频流播放",
+    label: "视频链接",
+    description: "嵌入视频直链、哔哩哔哩、YouTube 或 Vimeo",
     category: "媒体与高级块",
     icon: "🎬",
-    keywords: ["sp", "video", "shipin"],
+    keywords: ["sp", "video", "shipin", "bilibili", "youtube", "vimeo"],
     action: (editor) => {
       editor
         .chain()

@@ -44,6 +44,9 @@ pub struct SecurityMetaPayload {
     pub wrapped_master_pin: Option<WrappedKey>,
     /// Master credential wrapped with `HKDF(DeviceSecret, "cn-v1-biometric")` for biometric unlock.
     pub wrapped_master_biometric: Option<WrappedKey>,
+    // Local Authenticator secret wrapped with a dedicated OS keyring-derived key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) authenticator: Option<(WrappedKey, u64)>,
     pub active_workspace_id: Option<String>,
     pub updated_at: i64,
 }
@@ -62,6 +65,7 @@ impl SecurityMetaPayload {
             pin_disabled_require_master: false,
             wrapped_master_pin: None,
             wrapped_master_biometric: None,
+            authenticator: None,
             active_workspace_id: None,
             updated_at: now_ms,
         }

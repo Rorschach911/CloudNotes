@@ -17,6 +17,7 @@ import {
   FileAudio,
   FileText,
   FileVideo,
+  Play,
   Image as ImageIcon,
   ListTree,
   Maximize2,
@@ -25,6 +26,7 @@ import {
   Upload,
 } from "lucide-react";
 import { extractTocHeadings } from "../codec/blockCodec";
+import { isUploadedVideo, uploadedMediaNode, videoAttachment, videoSource } from "../utils/media";
 import { useEditorRuntime } from "../context/EditorContext";
 
 function formatBytes(bytes: number): string {
@@ -40,7 +42,7 @@ function formatBytes(bytes: number): string {
 
 function ImageBlockView({ node, updateAttributes, editor, selected }: NodeViewProps) {
   const { onUploadFile, onOpenLightbox, resolveMediaUrl } = useEditorRuntime();
-  const [urlDraft, setUrlDraft] = useState("");
+  const [error, setError] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const rawSrc = String(node.attrs.src ?? "");
@@ -51,21 +53,22 @@ function ImageBlockView({ node, updateAttributes, editor, selected }: NodeViewPr
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    if (onUploadFile) {
-      const res = await onUploadFile(file);
-      if (res) {
-        updateAttributes({
-          attachmentId: res.attachmentId,
-          src: res.blobUri,
-          caption: caption || res.originalName,
-        });
-      }
-    } else {
-      const objectUrl = URL.createObjectURL(file);
-      updateAttributes({ src: objectUrl, caption: caption || file.name });
-    }
     e.target.value = "";
+    if (!file || !editor.isEditable) return;
+    setError("");
+    if (!file.type.startsWith("image/")) {
+      setError("请选择图片文件，视频请使用文件附件。");
+      return;
+    }
+    if (!onUploadFile) return;
+    const result = await onUploadFile(file);
+    if (result && !editor.isDestroyed && editor.isEditable) {
+      if (uploadedMediaNode(result).type !== "imageBlock") {
+        setError("无法显示此图片，请使用文件附件。");
+        return;
+      }
+      updateAttributes({ attachmentId: result.attachmentId, src: result.blobUri, caption: caption || result.originalName });
+    }
   };
 
   const startResize = (e: React.MouseEvent) => {
@@ -96,35 +99,18 @@ function ImageBlockView({ node, updateAttributes, editor, selected }: NodeViewPr
       {!src ? (
         <div className="cn-media-empty" contentEditable={false}>
           <ImageIcon size={20} />
-          <span>插入图片</span>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            style={{ display: "none" }}
-            onChange={(e) => void handleFileChange(e)}
-          />
-          <button
-            type="button"
-            className="cn-code-action-btn"
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <Upload size={13} /> 上传加密图片
-          </button>
-          <input
-            type="url"
-            className="cn-media-url-input"
-            value={urlDraft}
-            placeholder="或粘贴图片链接后回车..."
-            onChange={(e) => setUrlDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && urlDraft.trim()) {
-                e.preventDefault();
-                updateAttributes({ src: urlDraft.trim() });
-                setUrlDraft("");
-              }
-            }}
-          />
+          <span>正文图片</span>
+          {editor.isEditable && onUploadFile && (
+            <>
+              <input ref={fileInputRef} type="file" accept="image/*" hidden
+                onChange={(e) => void handleFileChange(e)} />
+              <button type="button" className="cn-code-action-btn" onClick={() => fileInputRef.current?.click()}>
+                <Upload size={13} /> 选择图片
+              </button>
+              <span>如需按文件保存，请使用「文件附件」</span>
+              {error && <span role="alert" className="cn-media-error">{error}</span>}
+            </>
+          )}
         </div>
       ) : (
         <figure className="cn-image-figure" contentEditable={false}>
@@ -230,51 +216,71 @@ export const ImageBlock = Node.create({
 // Audio / Video / PDF / File Attachment Blocks
 // ---------------------------------------------------------------------------
 
-function createMediaAttachmentView(kind: "audio" | "video" | "pdf" | "file") {
-  const acceptMap = {
-    audio: "audio/*",
-    video: "video/*",
-    pdf: "application/pdf,.pdf",
-    file: "*/*",
+function FileCard({ attrs }: { attrs: Record<string, unknown> }) {
+  const { resolveMediaUrl, onOpenAttachment } = useEditorRuntime();
+  const file = {
+    attachmentId: String(attrs.attachmentId ?? ""),
+    blobUri: String(attrs.src ?? ""),
+    originalName: String(attrs.originalName || "加密文件附件"),
+    mimeType: String(attrs.mimeType || "application/octet-stream"),
+    sizeBytes: Number(attrs.sizeBytes || 0),
   };
-  const labelMap = {
-    audio: "上传加密音频",
-    video: "上传加密视频",
-    pdf: "上传加密 PDF",
-    file: "上传加密附件",
-  };
+  const src = resolveMediaUrl?.(file.blobUri) ?? file.blobUri;
+  const info = (
+    <>
+      <Paperclip size={18} />
+      <span className="cn-file-card-info">
+        <span className="cn-file-card-name">{file.originalName}</span>
+        <span className="cn-file-card-meta">
+          {file.mimeType} {formatBytes(file.sizeBytes)}
+          {attrs.caption && attrs.caption !== file.originalName ? " · " + String(attrs.caption) : ""}
+        </span>
+      </span>
+      <ExternalLink size={14} />
+    </>
+  );
+  if (onOpenAttachment && file.attachmentId) {
+    return (
+      <button type="button" className="cn-file-card" title="查看附件"
+        onClick={() => onOpenAttachment(file)}>{info}</button>
+    );
+  }
+  return (
+    <a className="cn-file-card" href={src} download={file.originalName}
+      title="下载附件" rel="noreferrer">{info}</a>
+  );
+}
+
+function createMediaAttachmentView(kind: "audio" | "pdf" | "file") {
+  const acceptMap = { audio: "audio/*", pdf: "application/pdf,.pdf", file: "*/*" };
+  const labelMap = { audio: "上传加密音频", pdf: "上传加密 PDF", file: "文件附件（可选图片、视频等）" };
 
   return function AttachmentBlockView({ node, updateAttributes, editor, selected }: NodeViewProps) {
     const { onUploadFile, resolveMediaUrl, renderPdf } = useEditorRuntime();
     const inputRef = useRef<HTMLInputElement>(null);
+    const [error, setError] = useState("");
     const rawSrc = String(node.attrs.src ?? "");
     const src = resolveMediaUrl?.(rawSrc) ?? rawSrc;
-    const title = String(node.attrs.title ?? node.attrs.originalName ?? "");
-    const caption = String(node.attrs.caption ?? "");
+    const title = String(node.attrs.title ?? "");
 
     const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
-      if (!file) return;
-      if (onUploadFile) {
-        const res = await onUploadFile(file);
-        if (res) {
-          updateAttributes({
-            attachmentId: res.attachmentId,
-            src: res.blobUri,
-            ...(kind === "file"
-              ? { originalName: res.originalName, mimeType: res.mimeType, sizeBytes: res.sizeBytes ?? file.size }
-              : { title: res.originalName }),
-          });
-        }
-      } else {
-        updateAttributes({
-          src: URL.createObjectURL(file),
-          ...(kind === "file"
-            ? { originalName: file.name, mimeType: file.type, sizeBytes: file.size }
-            : { title: file.name }),
-        });
-      }
       e.target.value = "";
+      if (!file || !onUploadFile || !editor.isEditable) return;
+      setError("");
+      if ((kind === "pdf" && file.type !== "application/pdf" && !/\.pdf$/i.test(file.name)) ||
+          (kind === "audio" && !file.type.startsWith("audio/"))) {
+        setError("文件类型不匹配，请使用文件附件。");
+        return;
+      }
+      const result = await onUploadFile(file);
+      if (!result || editor.isDestroyed || !editor.isEditable) return;
+      const media = uploadedMediaNode(result, kind === "file");
+      if (media.type !== node.type.name) {
+        setError("文件类型不匹配，请使用文件附件。");
+        return;
+      }
+      updateAttributes({ ...media.attrs, blockId: node.attrs.blockId });
     };
 
     return (
@@ -283,28 +289,21 @@ function createMediaAttachmentView(kind: "audio" | "video" | "pdf" | "file") {
         data-block-id={node.attrs.blockId}
       >
         <div contentEditable={false}>
-          <input
-            ref={inputRef}
-            type="file"
-            accept={acceptMap[kind]}
-            style={{ display: "none" }}
-            onChange={(e) => void handleUpload(e)}
-          />
           {!src ? (
             <div className="cn-media-empty">
               {kind === "audio" && <FileAudio size={18} />}
-              {kind === "video" && <FileVideo size={18} />}
               {kind === "pdf" && <FileText size={18} />}
               {kind === "file" && <Paperclip size={18} />}
               <span>{labelMap[kind]}</span>
-              {editor.isEditable && (
-                <button
-                  type="button"
-                  className="cn-code-action-btn"
-                  onClick={() => inputRef.current?.click()}
-                >
-                  <Upload size={13} /> 选择文件
-                </button>
+              {editor.isEditable && onUploadFile && (
+                <>
+                  <input ref={inputRef} type="file" accept={acceptMap[kind]} hidden
+                    onChange={(e) => void handleUpload(e)} />
+                  <button type="button" className="cn-code-action-btn" onClick={() => inputRef.current?.click()}>
+                    <Upload size={13} /> 选择文件
+                  </button>
+                  {error && <span role="alert" className="cn-media-error">{error}</span>}
+                </>
               )}
             </div>
           ) : kind === "audio" ? (
@@ -315,45 +314,102 @@ function createMediaAttachmentView(kind: "audio" | "video" | "pdf" | "file") {
               </div>
               <audio controls src={src} style={{ width: "100%", marginTop: 8 }} />
             </div>
-          ) : kind === "video" ? (
-            <div className="cn-attachment-card">
-              <video controls src={src} style={{ width: "100%", maxHeight: 420, borderRadius: 6 }} />
-              {caption && <div className="cn-attachment-meta">{caption}</div>}
-            </div>
           ) : kind === "pdf" ? (
             <div className="cn-attachment-card">
               <div className="cn-attachment-header">
                 <FileText size={16} />
                 <span>{title || "PDF 文档"}</span>
-                <a
-                  href={src}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="cn-code-action-btn"
-                  style={{ marginLeft: "auto" }}
-                >
+                <a href={src} target="_blank" rel="noreferrer" className="cn-code-action-btn"
+                  style={{ marginLeft: "auto" }}>
                   <ExternalLink size={12} /> {renderPdf ? "下载 PDF" : "新窗口查看"}
                 </a>
               </div>
               {renderPdf ? renderPdf(src) : <iframe title={title || "PDF"} src={src} className="cn-pdf-frame" />}
             </div>
-          ) : (
-            <a href={src} target="_blank" rel="noreferrer" className="cn-file-card"
-              download={src.startsWith("/api/blob/") ? node.attrs.originalName : undefined}>
-              <Paperclip size={18} />
-              <div className="cn-file-card-info">
-                <div className="cn-file-card-name">{node.attrs.originalName || "加密文件附件"}</div>
-                <div className="cn-file-card-meta">
-                  {node.attrs.mimeType || "file"} {formatBytes(Number(node.attrs.sizeBytes || 0))}
-                </div>
-              </div>
-              <ExternalLink size={14} />
-            </a>
-          )}
+          ) : <FileCard attrs={node.attrs} />}
         </div>
       </NodeViewWrapper>
     );
   };
+}
+
+function VideoBlockView({ node, updateAttributes, editor, selected }: NodeViewProps) {
+  const src = String(node.attrs.src ?? "");
+  const source = videoSource(src);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(src);
+  const [error, setError] = useState("");
+  const [loaded, setLoaded] = useState("");
+  const title = String(node.attrs.title || "视频链接");
+  const caption = String(node.attrs.caption || "");
+  const submit = () => {
+    const next = draft.trim();
+    if (!videoSource(next)) {
+      setError("请使用 HTTP 或 HTTPS 视频直链，或完整的哔哩哔哩、YouTube、Vimeo 视频链接。");
+      return;
+    }
+    updateAttributes({ src: next, attachmentId: null });
+    setLoaded("");
+    setEditing(false);
+    setError("");
+  };
+
+  return (
+    <NodeViewWrapper className={`cn-attachment-block ${selected ? "cn-block-selected" : ""}`}
+      data-block-id={node.attrs.blockId}>
+      <div contentEditable={false}>
+        {isUploadedVideo(node.attrs) ? (
+          <FileCard attrs={videoAttachment(node.attrs)} />
+        ) : (!source || editing) && editor.isEditable ? (
+          <div className="cn-media-empty">
+            <FileVideo size={18} /> 视频链接
+            <input type="url" className="cn-media-url-input" aria-label="视频链接"
+              value={draft} placeholder="视频直链、哔哩哔哩、YouTube、Vimeo"
+              onChange={(event) => { setDraft(event.target.value); setError(""); }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  submit();
+                }
+              }} />
+            <button type="button" className="cn-code-action-btn" onClick={submit}>插入视频</button>
+            {source && <button type="button" className="cn-code-action-btn"
+              onClick={() => { setEditing(false); setError(""); }}>取消</button>}
+            <span className={error ? "cn-media-error" : "cn-media-hint"} role={error ? "alert" : undefined}>
+              {error || "本地视频请通过「文件附件」上传"}
+            </span>
+          </div>
+        ) : source ? (
+          <div className="cn-attachment-card">
+            <div className="cn-attachment-header">
+              <FileVideo size={16} />
+              <span className="cn-video-title">{title} · {new URL(src).hostname}</span>
+              {editor.isEditable && <button type="button" className="cn-code-action-btn"
+                onClick={() => { setDraft(src); setEditing(true); setError(""); }}>修改链接</button>}
+              <a href={src} target="_blank" rel="noopener noreferrer" className="cn-code-action-btn"
+                title="打开原链接" aria-label="打开原链接"><ExternalLink size={13} /></a>
+            </div>
+            {source.type === "direct" ? (
+              <video key={src} className="cn-video-player" controls playsInline preload="none"
+                src={source.url} onError={() => setError("无法播放，请检查视频格式或打开原链接。")}
+                onPlaying={() => setError("")} />
+            ) : loaded === src ? (
+              <iframe title={title} className="cn-video-player" src={source.url}
+                allow="fullscreen; picture-in-picture; encrypted-media" allowFullScreen
+                sandbox="allow-scripts allow-same-origin allow-presentation"
+                referrerPolicy="strict-origin" />
+            ) : (
+              <button type="button" className="cn-video-load" onClick={() => setLoaded(src)}>
+                <Play size={18} /> 加载外部视频
+              </button>
+            )}
+            {error && <span role="alert" className="cn-media-error">{error}</span>}
+            {caption && <div className="cn-attachment-meta">{caption}</div>}
+          </div>
+        ) : <div className="cn-media-empty">视频链接不可用</div>}
+      </div>
+    </NodeViewWrapper>
+  );
 }
 
 export const AudioBlock = Node.create({
@@ -390,7 +446,7 @@ export const VideoBlock = Node.create({
     return ["div", mergeAttributes(HTMLAttributes, { "data-type": "video-block" })];
   },
   addNodeView() {
-    return ReactNodeViewRenderer(createMediaAttachmentView("video"));
+    return ReactNodeViewRenderer(VideoBlockView);
   },
 });
 
@@ -425,6 +481,7 @@ export const FileBlock = Node.create({
       originalName: { default: "未命名文件" },
       mimeType: { default: "application/octet-stream" },
       sizeBytes: { default: 0 },
+      caption: { default: "" },
     };
   },
   parseHTML() {

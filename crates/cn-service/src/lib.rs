@@ -406,11 +406,7 @@ impl AppCoreService {
         input: InitMasterSecurityInput,
     ) -> AppResult<InitMasterSecurityResult> {
         let pin_format = input.pin_format.unwrap_or(PinFormat::Digits6);
-        let pin_ref = input
-            .pin_code
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let pin_ref = input.pin_code.as_deref();
 
         let (recovery_words, _status) = self.security.init_master_security(
             &input.master_password,
@@ -531,11 +527,7 @@ impl AppCoreService {
 
     pub fn unlock_with_recovery_kit(&self, input: UnlockRecoveryInput) -> AppResult<SecurityStatus> {
         let metas = self.load_all_vault_metas();
-        let pin_ref = input
-            .new_pin
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let pin_ref = input.new_pin.as_deref();
         let (updated_metas, status) = self.security.unlock_with_recovery_kit(
             &input.mnemonic_words,
             &input.new_master_password,
@@ -672,16 +664,11 @@ impl AppCoreService {
             .to_string();
 
         let workspace_id = new_id();
-        let (key_mode, vault_password) = match input
-            .independent_password
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(ind_pw) => (
-                KeyMode::IndependentPassword,
-                Zeroizing::new(ind_pw.to_string()),
-            ),
+        let (key_mode, vault_password) = match input.independent_password.as_deref() {
+            Some(ind_pw) => {
+                cn_core::validate_password(ind_pw)?;
+                (KeyMode::IndependentPassword, Zeroizing::new(ind_pw.to_string()))
+            }
             None => (
                 KeyMode::SharedMaster,
                 self.security.get_cached_master_password()?,

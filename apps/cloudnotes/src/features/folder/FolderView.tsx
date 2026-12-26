@@ -432,7 +432,7 @@ export function FolderView({ workspaceId, folderId, pane }: FolderViewProps) {
                 <EmptyState
                   icon={<Folder size={22} />}
                   title="当前筛选下暂无加密附件"
-                  description="拖拽 PDF、图片、音视频或其他文件到窗口中，即可零明文加密归档并随时内置预览。"
+                  description="将文件拖到窗口中即可加密归档。图片、音频和 PDF 支持预览，视频以附件保存。"
                   action={
                     <Button
                       variant="secondary"

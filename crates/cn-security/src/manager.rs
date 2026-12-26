@@ -1,5 +1,7 @@
 //! Core three-state lock machine, defense-in-depth `SecurityGuard`, and in-memory `VaultKeys` ring.
 
+mod authenticator;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,6 +45,7 @@ pub trait SecurityGuard: Send + Sync {
 
 struct RuntimeState {
     meta: SecurityMetaPayload,
+    pending_totp: Option<(Zeroizing<String>, Instant)>,
     lock_state: LockState,
     quick_locked_at: Option<i64>,
     /// In-memory key ring of unlocked workspaces. Evicted & zeroized immediately on `DeepLocked`.
@@ -116,6 +119,7 @@ impl SecurityManager {
                     blind_queue,
                     state: RwLock::new(RuntimeState {
                         meta,
+                        pending_totp: None,
                         lock_state: LockState::DeepLocked,
                         quick_locked_at: None,
                         vault_keys: HashMap::new(),
@@ -145,6 +149,7 @@ impl SecurityManager {
         // Cold startup ALWAYS starts DeepLocked with zero keys in memory (DESIGN-03 §5.1).
         let runtime = RuntimeState {
             meta,
+            pending_totp: None,
             lock_state: LockState::DeepLocked,
             quick_locked_at: None,
             vault_keys: HashMap::new(),
@@ -183,11 +188,7 @@ impl SecurityManager {
         enable_biometric: bool,
         enable_keychain: bool,
     ) -> AppResult<(Vec<String>, SecurityStatus)> {
-        if master_password.is_empty() {
-            return Err(AppError::InvalidInput(
-                "master password must not be empty".to_string(),
-            ));
-        }
+        cn_core::validate_password(master_password)?;
 
         let recovery_words = generate_recovery_words()?;
         let (master_verifier, _) = hash_secret_argon2(master_password, self.kdf_override.clone())?;
@@ -240,7 +241,7 @@ impl SecurityManager {
 
         let policy = SecurityPolicy {
             pin_enabled,
-            pin_format,
+            pin_format: PinFormat::Digits6,
             biometric_enabled: enable_biometric,
             keychain_enabled: enable_keychain,
             ..Default::default()
@@ -353,6 +354,7 @@ impl SecurityManager {
         let now = self.clock.now_ms();
         let mut guard = self.state.write();
 
+        guard.pending_totp = None;
         let force_deep = deep
             || !guard.meta.initialized
             || guard.meta.policy.immediate_deep_lock
@@ -718,16 +720,20 @@ impl SecurityManager {
         new_pin_format: Option<PinFormat>,
         workspace_metas: &[VaultMeta],
     ) -> AppResult<(Vec<VaultMeta>, SecurityStatus)> {
-        if new_master_password.is_empty() {
-            return Err(AppError::InvalidInput(
-                "new master password must not be empty".to_string(),
-            ));
-        }
+        cn_core::validate_password(new_master_password)?;
         if !self.state.read().meta.initialized {
             return Err(AppError::NotInitialized);
         }
 
-        // Validate recovery phrase upfront even if workspace_metas is empty.
+        // A valid BIP-39 checksum alone never proves ownership of this installation.
+        if !workspace_metas
+            .iter()
+            .any(|m| m.key_mode == KeyMode::SharedMaster)
+        {
+            return Err(AppError::InvalidInput(
+                "找不到可验证恢复词的共享主密码保险库。".into(),
+            ));
+        }
         let _ = cn_crypto::validate_recovery_words(recovery_words)?;
 
         let mut updated_metas = Vec::with_capacity(workspace_metas.len());
@@ -753,7 +759,7 @@ impl SecurityManager {
         let mut guard = self.state.write();
         let device_id = guard.meta.device_id.clone();
 
-        let pin_fmt = new_pin_format.unwrap_or(guard.meta.policy.pin_format);
+        let pin_fmt = new_pin_format.unwrap_or(PinFormat::Digits6);
         let (pin_record, pin_hash_opt) = match new_pin {
             Some(pin) => {
                 let (rec, digest) = hash_pin(pin, pin_fmt, self.kdf_override.clone())?;
@@ -795,14 +801,17 @@ impl SecurityManager {
             guard.meta.wrapped_master_biometric = None;
         }
 
-        guard.meta.master_verifier = Some(master_verifier);
-        guard.meta.pin_record = pin_record;
-        guard.meta.failed_pin_attempts = 0;
-        guard.meta.lockout_until = None;
-        guard.meta.pin_disabled_require_master = false;
-        guard.meta.updated_at = now;
-        save_security_meta(&self.data_dir, &guard.meta, self.keyring.as_ref())?;
-
+        let mut recovered = guard.meta.clone();
+        recovered.master_verifier = Some(master_verifier);
+        recovered.pin_record = pin_record;
+        recovered.failed_pin_attempts = 0;
+        recovered.lockout_until = None;
+        recovered.pin_disabled_require_master = false;
+        recovered.authenticator = None;
+        recovered.updated_at = now;
+        save_security_meta(&self.data_dir, &recovered, self.keyring.as_ref())?;
+        guard.meta = recovered;
+        guard.pending_totp = None;
         guard.vault_keys.extend(unlocked_keys);
         guard.cached_master_password = Some(Zeroizing::new(new_master_password.to_string()));
         guard.lock_state = LockState::Unlocked;
@@ -821,11 +830,7 @@ impl SecurityManager {
         workspace_metas: &[VaultMeta],
     ) -> AppResult<(Vec<VaultMeta>, RotateMasterPasswordResult)> {
         self.require_unlocked()?;
-        if new_master_password.is_empty() {
-            return Err(AppError::InvalidInput(
-                "new master password must not be empty".to_string(),
-            ));
-        }
+        cn_core::validate_password(new_master_password)?;
 
         let started = Instant::now();
         let verifier = self.state.read().meta.master_verifier.clone();
@@ -922,13 +927,28 @@ impl SecurityManager {
         let mut guard = self.state.write();
         let device_id = guard.meta.device_id.clone();
 
-        // Resolve master password for keychain wrapping if needed.
+        // Never wrap an unverified password, which would break the next keychain unlock.
+        if let (Some(password), Some(verifier)) = (
+            input.current_master_password.as_deref(),
+            guard.meta.master_verifier.as_ref(),
+        ) {
+            if verify_secret_argon2(password, &verifier.kdf, &verifier.hash_b64)?.is_none() {
+                return Err(AppError::InvalidInput("主密码错误。".into()));
+            }
+        }
         let master_pw: Option<Zeroizing<String>> = input
             .current_master_password
             .map(Zeroizing::new)
             .or_else(|| guard.cached_master_password.clone());
 
         guard.meta.policy = input.policy;
+        // Retain the format needed to unlock with an existing PIN until it is replaced.
+        guard.meta.policy.pin_format =
+            if new_pin_hashed.is_none() && !input.clear_pin.unwrap_or(false) {
+                guard.meta.pin_record.as_ref().map(|p| p.format).unwrap_or(PinFormat::Digits6)
+            } else {
+                PinFormat::Digits6
+            };
 
         if input.clear_pin.unwrap_or(false) {
             guard.meta.pin_record = None;

@@ -108,7 +108,7 @@ fn encrypted_web_round_trip() {
         dispatch(
             &core,
             "update_security_policy",
-            json!({"input":{"policy":policy, "new_pin":"123456"}})
+            json!({"input":{"policy":policy, "new_pin":"1234"}})
         ),
         Err(AppError::InvalidInput(_))
     ));

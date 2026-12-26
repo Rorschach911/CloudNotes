@@ -24,6 +24,11 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
         // [Public] Security & Quick Capture
         get_security_status,
+        login_challenge,
+        authenticator_status,
+        begin_authenticator,
+        bind_authenticator,
+        disable_authenticator,
         init_master_security,
         lock_client,
         unlock_with_pin,
@@ -154,6 +159,7 @@ pub fn run() {
             let mcp_backend: Arc<dyn McpBackend> = core.clone();
             let mcp_handle = Arc::new(McpServerHandle::new(mcp_cfg.clone(), mcp_backend));
             app.manage(Arc::clone(&core));
+            app.manage(NativeLogin::default());
             app.manage(Arc::clone(&mcp_handle));
 
             if mcp_cfg.enabled {
@@ -571,8 +577,8 @@ mod tests {
         let init = core
             .init_master_security(InitMasterSecurityInput {
                 master_password: "InitialPassword#2026!".to_string(),
-                pin_code: Some("2468".to_string()),
-                pin_format: Some(PinFormat::Digits4),
+                pin_code: Some("246810".to_string()),
+                pin_format: Some(PinFormat::Digits6),
                 enable_biometric: false,
                 enable_keychain: true,
                 initial_workspace_name: Some("安全测试空间".to_string()),

@@ -1,3 +1,4 @@
+import { passwordRule, validPassword } from "@/lib/password";
 import { Button, EmojiPicker, Input, Modal, Popover, useToast } from "@cloudnotes/ui";
 import { KeyRound, Lock, Plus } from "lucide-react";
 import React, { useMemo, useState } from "react";
@@ -41,8 +42,8 @@ export function WorkspaceModals() {
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
-    if (useIndependentPwd && independentPassword.length < 6) {
-      pushToast({ title: "独立密码至少需要 6 位字符", variant: "warning" });
+    if (useIndependentPwd && !validPassword(independentPassword)) {
+      pushToast({ title: passwordRule, variant: "warning" });
       return;
     }
 
@@ -219,11 +220,11 @@ export function WorkspaceModals() {
             {useIndependentPwd && (
               <div className="mt-3">
                 <Input
-                  label="独立密码"
+                  label={`独立密码 · ${passwordRule}`}
                   type="password"
                   value={independentPassword}
                   onChange={(e) => setIndependentPassword(e.target.value)}
-                  placeholder="至少 6 位，请妥善记住"
+                  placeholder="至少 12 个字符"
                   leftIcon={<KeyRound size={14} />}
                 />
               </div>

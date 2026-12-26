@@ -1,5 +1,6 @@
 import {
   BlockEditor,
+  SLASH_MENU_ITEMS,
   type BlockCandidate,
   type BlockEditorHandle,
 } from "@cloudnotes/editor";
@@ -24,6 +25,8 @@ import {
   FileText,
   Hash,
   Image as ImageIcon,
+  FileVideo,
+  Paperclip,
   Loader2,
   Lock,
   Maximize2,
@@ -147,6 +150,7 @@ export function DocumentView({
   const [newTagName, setNewTagName] = useState("");
 
   // Image lightbox state
+  const [attachment, setAttachment] = useState<EditorUploadResult | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; caption?: string } | null>(null);
 
   const lastLocalHlcRef = useRef<string | null>(null);
@@ -963,6 +967,37 @@ export function DocumentView({
                 )}
               />
             )}
+            {!pageProps.read_only_lock && (
+              <Popover
+                trigger={
+                  <button type="button"
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--cn-bg-hover)] hover:text-[var(--cn-text-primary)]">
+                    <Paperclip size={13} /> 插入媒体
+                  </button>
+                }
+                content={(close) => (
+                  <div className="w-64 space-y-1 p-1">
+                    {SLASH_MENU_ITEMS.filter(({ id }) => ["image", "file", "video"].includes(id)).map((item) => {
+                      const Icon = item.id === "image" ? ImageIcon : item.id === "video" ? FileVideo : Paperclip;
+                      return (
+                        <button key={item.id} type="button" className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--cn-bg-hover)]"
+                          onClick={() => {
+                            const editor = editorRef.current?.getEditor();
+                            close();
+                            if (editor?.isEditable) item.action(editor);
+                          }}>
+                          <Icon size={16} className="shrink-0" />
+                          <span className="text-sm">
+                            {item.label}
+                            <span className="block text-xs text-[var(--cn-text-muted)]">{item.description}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              />
+            )}
           </div>
 
           {/* Icon + Editable Title (with inline Title Emoji insertion) */}
@@ -1085,6 +1120,7 @@ export function DocumentView({
             onNavigatePage={handleNavigatePage}
             onCreateLinkedPage={handleCreateLinkedPage}
             onUploadFile={handleUploadFile}
+            onOpenAttachment={isTauriRuntime() ? setAttachment : undefined}
             resolveMediaUrl={resolveBlobUrl}
             renderPdf={isTauriRuntime() ? undefined : renderWebPdf}
             onFetchBlockPreview={handleFetchBlockPreview}
@@ -1107,8 +1143,15 @@ export function DocumentView({
 
       {/* Standalone Image Lightbox Modal */}
       <SecureMediaPreviewModal
-        open={Boolean(lightbox)}
-        onClose={() => setLightbox(null)}
+        open={Boolean(lightbox || attachment)}
+        onClose={() => { setLightbox(null); setAttachment(null); }}
+        attachment={attachment ? {
+          id: attachment.attachmentId,
+          blob_uri: attachment.blobUri,
+          original_name: attachment.originalName,
+          mime_type: attachment.mimeType,
+          size_bytes: attachment.sizeBytes ?? 0,
+        } : null}
         workspaceId={workspaceId}
         standaloneImage={lightbox}
       />

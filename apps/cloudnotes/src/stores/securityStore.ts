@@ -16,6 +16,7 @@ import {
   isTauriRuntime,
   lockClient,
   rotateMasterPassword as ipcRotateMasterPassword,
+  type NativeVerification,
   unlockWithBiometric,
   unlockWithPassword,
   unlockWithPin,
@@ -37,10 +38,10 @@ interface SecurityStoreState {
   initMaster: (input: InitMasterSecurityInput) => Promise<InitMasterSecurityResult>;
   completeOnboarding: () => void;
   lock: (deep?: boolean) => Promise<void>;
-  unlockPin: (pin: string) => Promise<SecurityStatus>;
-  unlockPassword: (masterPassword: string) => Promise<SecurityStatus>;
-  unlockBiometric: (reason?: string | null) => Promise<SecurityStatus>;
-  unlockRecovery: (input: UnlockRecoveryInput) => Promise<SecurityStatus>;
+  unlockPin: (pin: string, verification?: NativeVerification) => Promise<SecurityStatus>;
+  unlockPassword: (masterPassword: string, verification?: NativeVerification) => Promise<SecurityStatus>;
+  unlockBiometric: (reason?: string | null, verification?: NativeVerification) => Promise<SecurityStatus>;
+  unlockRecovery: (input: UnlockRecoveryInput, verification?: NativeVerification) => Promise<SecurityStatus>;
   updatePolicy: (input: UpdateSecurityPolicyInput) => Promise<SecurityStatus>;
   rotateMasterPassword: (
     input: RotateMasterPasswordInput,
@@ -101,7 +102,6 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
   },
 
   lock: async (deep = false) => {
-    if (!isTauriRuntime()) deep = true;
     // Always flush pending debounced editor mutations before locking!
     await flushAllEditors();
     set({ loading: true, error: null });
@@ -122,10 +122,10 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
     }
   },
 
-  unlockPin: async (pin) => {
+  unlockPin: async (pin, verification) => {
     set({ loading: true, error: null });
     try {
-      const status = await unlockWithPin(pin);
+      const status = await unlockWithPin(pin, verification);
       set({ status, loading: false, error: null });
       return status;
     } catch (err) {
@@ -142,10 +142,10 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
     }
   },
 
-  unlockPassword: async (masterPassword) => {
+  unlockPassword: async (masterPassword, verification) => {
     set({ loading: true, error: null });
     try {
-      const status = await unlockWithPassword(masterPassword);
+      const status = await unlockWithPassword(masterPassword, verification);
       set({ status, loading: false, error: null });
       return status;
     } catch (err) {
@@ -160,10 +160,10 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
     }
   },
 
-  unlockBiometric: async (reason) => {
+  unlockBiometric: async (reason, verification) => {
     set({ loading: true, error: null });
     try {
-      const status = await unlockWithBiometric(reason ?? "解锁 CloudNotes 加密工作空间");
+      const status = await unlockWithBiometric(reason ?? "解锁 CloudNotes 加密工作空间", verification);
       set({ status, loading: false, error: null });
       return status;
     } catch (err) {
@@ -172,10 +172,10 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
     }
   },
 
-  unlockRecovery: async (input) => {
+  unlockRecovery: async (input, verification) => {
     set({ loading: true, error: null });
     try {
-      const status = await unlockWithRecoveryKit(input);
+      const status = await unlockWithRecoveryKit(input, verification);
       set({ status, loading: false, error: null });
       return status;
     } catch (err) {

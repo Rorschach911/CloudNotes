@@ -16,10 +16,16 @@ serde.workspace = true
 serde_json.workspace = true
 rand.workspace = true
 hex.workspace = true
-subtle.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
 base64.workspace = true
 tempfile.workspace = true
 zip.workspace = true
 walkdir.workspace = true
+cn-security = { path = "../../crates/cn-security", default-features = false }
+cn-crypto.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
+
+[dev-dependencies]
+totp-rs = { version = "5", features = ["otpauth"] }
+tower = { version = "0.5", features = ["util"] }

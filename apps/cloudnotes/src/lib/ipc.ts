@@ -259,20 +259,42 @@ export function lockClient(deep: boolean): Promise<SecurityStatus> {
   return safeInvoke<SecurityStatus>("lock_client", { deep });
 }
 
-export function unlockWithPin(pin: string): Promise<SecurityStatus> {
-  return safeInvoke<SecurityStatus>("unlock_with_pin", { pin });
+export interface NativeVerification {
+  id: string;
+  answer: string;
+  code: string;
 }
 
-export function unlockWithPassword(masterPassword: string): Promise<SecurityStatus> {
-  return safeInvoke<SecurityStatus>("unlock_with_password", { masterPassword });
+export function loginChallenge(): Promise<{ id: string; image: string }> {
+  return invoke("login_challenge");
 }
 
-export function unlockWithBiometric(reason?: string | null): Promise<SecurityStatus> {
-  return safeInvoke<SecurityStatus>("unlock_with_biometric", { reason: reason ?? null });
+export function authenticatorStatus(): Promise<boolean> {
+  return invoke("authenticator_status");
 }
 
-export function unlockWithRecoveryKit(input: UnlockRecoveryInput): Promise<SecurityStatus> {
-  return safeInvoke<SecurityStatus>("unlock_with_recovery_kit", { input });
+export function beginAuthenticator(): Promise<[string, string]> {
+  return invoke("begin_authenticator");
+}
+
+export function updateAuthenticator(bind: boolean, masterPassword: string, code: string): Promise<void> {
+  return invoke(bind ? "bind_authenticator" : "disable_authenticator", { masterPassword, code });
+}
+
+export function unlockWithPin(pin: string, verification?: NativeVerification): Promise<SecurityStatus> {
+  return safeInvoke<SecurityStatus>("unlock_with_pin", { pin, verification });
+}
+
+export function unlockWithPassword(masterPassword: string, verification?: NativeVerification): Promise<SecurityStatus> {
+  return safeInvoke<SecurityStatus>("unlock_with_password", { masterPassword, verification });
+}
+
+export function unlockWithBiometric(reason?: string | null, verification?: NativeVerification): Promise<SecurityStatus> {
+  return safeInvoke<SecurityStatus>("unlock_with_biometric", { reason: reason ?? null, verification });
+}
+
+export function unlockWithRecoveryKit(input: UnlockRecoveryInput, verification?: NativeVerification): Promise<SecurityStatus> {
+  return safeInvoke<SecurityStatus>("unlock_with_recovery_kit", { input, verification });
 }
 
 export function quickCaptureAppend(input: QuickCaptureInput): Promise<QuickCaptureResult> {

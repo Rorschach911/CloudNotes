@@ -12,6 +12,7 @@ export interface EditorRuntimeContextValue {
   resolveMediaUrl?: (uri: string) => string;
   renderPdf?: (src: string) => React.ReactNode;
   onUploadFile?: (file: File) => Promise<EditorUploadResult | null>;
+  onOpenAttachment?: (file: EditorUploadResult) => void;
   onFetchBlockPreview?: (targetPageId: string, targetBlockId: string) => Promise<BlockPreview | null>;
   onOpenLightbox?: (src: string, caption?: string) => void;
   onCopyBlockLink?: (pageId: string, blockId: string) => void;

@@ -17,6 +17,8 @@ import {
 import React, { useMemo, useState } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { evaluatePasswordStrength } from "@/lib/format";
+import { passwordRule, validPassword, validPin } from "@/lib/password";
+import { WebLogoutButton } from "./WebSession";
 import { formatAppError } from "@/lib/ipc";
 import { useSecurityStore } from "@/stores/securityStore";
 
@@ -61,7 +63,6 @@ export function OnboardingWizard() {
 
   // Step 4 state
   const [enablePin, setEnablePin] = useState(true);
-  const [pinFormat, setPinFormat] = useState<PinFormat>("digits6");
   const [pinCode, setPinCode] = useState("");
   const [pinConfirm, setPinConfirm] = useState("");
   const [enableBiometric, setEnableBiometric] = useState(false);
@@ -75,8 +76,8 @@ export function OnboardingWizard() {
     e.preventDefault();
     setStep1Error(null);
 
-    if (masterPassword.length < 8) {
-      setStep1Error("主密码长度至少需要 8 位字符。");
+    if (!validPassword(masterPassword)) {
+      setStep1Error(passwordRule);
       return;
     }
     if (masterPassword !== confirmPassword) {
@@ -142,8 +143,7 @@ export function OnboardingWizard() {
       }
     }
 
-    if (isTauri) setStep(4);
-    else completeOnboarding();
+    setStep(4);
   };
 
   const handleFinishStep4 = async (e: React.FormEvent) => {
@@ -151,16 +151,8 @@ export function OnboardingWizard() {
     setStep4Error(null);
 
     if (enablePin) {
-      if (pinFormat === "digits4" && !/^\d{4}$/.test(pinCode)) {
-        setStep4Error("4 位数字 PIN 必须为 4 位纯数字。");
-        return;
-      }
-      if (pinFormat === "digits6" && !/^\d{6}$/.test(pinCode)) {
-        setStep4Error("6 位数字 PIN 必须为 6 位纯数字。");
-        return;
-      }
-      if (pinFormat === "alphanumeric" && pinCode.length < 4) {
-        setStep4Error("字母数字混合 PIN 至少需要 4 位。");
+      if (!validPin(pinCode)) {
+        setStep4Error("PIN 必须为 6 位数字。");
         return;
       }
       if (pinCode !== pinConfirm) {
@@ -192,13 +184,13 @@ export function OnboardingWizard() {
       await updatePolicy({
         new_pin: enablePin ? pinCode : null,
         clear_pin: !enablePin,
-        current_master_password: masterPassword,
+        current_master_password: isTauri ? masterPassword : null,
         policy: {
           ...basePolicy,
           pin_enabled: enablePin,
-          pin_format: pinFormat,
-          biometric_enabled: Boolean(status?.biometric_available && enableBiometric),
-          keychain_enabled: enableKeychain,
+          pin_format: "digits6",
+          biometric_enabled: Boolean(isTauri && status?.biometric_available && enableBiometric),
+          keychain_enabled: isTauri && enableKeychain,
         },
       });
 
@@ -210,8 +202,8 @@ export function OnboardingWizard() {
       setRecoveryWords([]);
 
       pushToast({
-        title: "零知识加密底座初始化完成",
-        description: "欢迎使用 CloudNotes！您的所有笔记和附件均采用全库端到端加密。",
+        title: "保险库初始化完成",
+        description: "欢迎使用 CloudNotes！",
         variant: "success",
       });
       completeOnboarding();
@@ -226,7 +218,7 @@ export function OnboardingWizard() {
     { id: 1, title: "设置主密码" },
     { id: 2, title: "备份恢复套件" },
     { id: 3, title: "核验恢复词" },
-    ...(isTauri ? [{ id: 4 as const, title: "PIN 与生物识别" }] : []),
+    { id: 4, title: isTauri ? "PIN 与生物识别" : "快捷 PIN" },
   ];
 
   return (
@@ -294,13 +286,15 @@ export function OnboardingWizard() {
             <div className="mb-5 flex items-start gap-2.5 rounded-lg border border-[var(--cn-warning)] bg-[var(--cn-warning-soft)] p-3 text-xs text-[var(--cn-text-primary)]">
               <AlertTriangle size={16} className="mt-0.5 shrink-0 text-[var(--cn-warning)]" />
               <div>
-                请为保险库设置独立于访问口令的主密码。解锁期间，服务器可读取笔记和附件。
+                请为保险库设置独立于账号密码的主密码。解锁期间，服务器可读取笔记和附件。
               </div>
             </div>
           )}
 
+          {!isTauri && step === 1 && <div className="mb-4"><WebLogoutButton /></div>}
+
           {/* Progress Stepper */}
-          <div className={`mb-6 grid gap-2 ${isTauri ? "grid-cols-4" : "grid-cols-3"}`}>
+          <div className="mb-6 grid grid-cols-4 gap-2">
             {stepLabels.map((s) => {
               const done = step > s.id;
               const active = step === s.id;
@@ -348,7 +342,7 @@ export function OnboardingWizard() {
                 type={showPassword ? "text" : "password"}
                 value={masterPassword}
                 onChange={(e) => setMasterPassword(e.target.value)}
-                placeholder="至少 8 位，建议包含大小写字母、数字与符号"
+                placeholder="至少 12 个字符"
                 autoComplete="new-password"
                 leftIcon={<KeyRound size={15} />}
                 rightElement={
@@ -383,51 +377,19 @@ export function OnboardingWizard() {
                     />
                   ))}
                 </div>
-                <div className="mt-2.5 grid grid-cols-2 gap-1.5 text-[11.5px] text-[var(--cn-text-secondary)]">
-                  <span className="flex items-center gap-1">
-                    <Check
-                      size={12}
-                      style={{
-                        color: strength.checks.minLength
-                          ? "var(--cn-success)"
-                          : "var(--cn-text-muted)",
-                      }}
-                    />
-                    长度 ≥ 10 位
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <Check
-                      size={12}
-                      style={{
-                        color: strength.checks.hasMixedCase
-                          ? "var(--cn-success)"
-                          : "var(--cn-text-muted)",
-                      }}
-                    />
-                    包含大小写字母
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <Check
-                      size={12}
-                      style={{
-                        color: strength.checks.hasNumber
-                          ? "var(--cn-success)"
-                          : "var(--cn-text-muted)",
-                      }}
-                    />
-                    包含数字
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <Check
-                      size={12}
-                      style={{
-                        color: strength.checks.hasSymbol
-                          ? "var(--cn-success)"
-                          : "var(--cn-text-muted)",
-                      }}
-                    />
-                    包含特殊符号
-                  </span>
+                <p className="mt-2.5 text-xs text-[var(--cn-text-secondary)]">{passwordRule}</p>
+                <div className="mt-2 flex flex-wrap gap-3 text-xs">
+                  {[
+                    ["大写字母", strength.checks.hasUpper],
+                    ["小写字母", strength.checks.hasLower],
+                    ["数字", strength.checks.hasNumber],
+                    ["标点", strength.checks.hasSymbol],
+                  ].map(([label, present]) => (
+                    <span key={String(label)} className="flex items-center gap-1"
+                      style={{ color: present ? "var(--cn-success)" : "var(--cn-text-muted)" }}>
+                      <Check size={12} />{label}
+                    </span>
+                  ))}
                 </div>
               </div>
 
@@ -574,7 +536,7 @@ export function OnboardingWizard() {
                   size="lg"
                   rightIcon={<ArrowRight size={16} />}
                 >
-                  {isTauri ? "验证通过，配置便捷解锁" : "验证并进入工作空间"}
+                  验证并配置快捷解锁
                 </Button>
               </div>
             </form>
@@ -587,10 +549,10 @@ export function OnboardingWizard() {
                 <label className="flex cursor-pointer items-center justify-between">
                   <div>
                     <div className="text-sm font-medium text-[var(--cn-text-primary)]">
-                      启用本地快捷 PIN 解锁
+                      启用 6 位数字 PIN 快捷解锁
                     </div>
                     <div className="text-xs text-[var(--cn-text-secondary)]">
-                      自动锁屏或手动锁定后可用 PIN 秒开，连续输错 10 次将自动禁用并要求主密码
+                      快速锁定后可用 PIN 解锁，连续输错 10 次将禁用 PIN。{!isTauri && "重新登录或深度锁定后仍需主密码。"}
                     </div>
                   </div>
                   <input
@@ -603,54 +565,21 @@ export function OnboardingWizard() {
 
                 {enablePin && (
                   <div className="mt-4 space-y-3 border-t border-[var(--cn-border)] pt-3">
-                    <div className="flex flex-wrap gap-2">
-                      {(
-                        [
-                          { id: "digits4", label: "4 位数字" },
-                          { id: "digits6", label: "6 位数字（推荐）" },
-                          { id: "alphanumeric", label: "字母数字混合" },
-                        ] as { id: PinFormat; label: string }[]
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => {
-                            setPinFormat(opt.id);
-                            setPinCode("");
-                            setPinConfirm("");
-                          }}
-                          className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
-                            pinFormat === opt.id
-                              ? "border-[var(--cn-accent)] bg-[var(--cn-accent-soft)] text-[var(--cn-accent)]"
-                              : "border-[var(--cn-border)] bg-[var(--cn-bg-surface)] text-[var(--cn-text-secondary)]"
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <Input
                         label="输入 PIN"
                         type="password"
-                        inputMode={pinFormat === "alphanumeric" ? "text" : "numeric"}
-                        maxLength={pinFormat === "digits4" ? 4 : pinFormat === "digits6" ? 6 : 32}
+                        inputMode="numeric"
+                        maxLength={6}
                         value={pinCode}
                         onChange={(e) => setPinCode(e.target.value)}
-                        placeholder={
-                          pinFormat === "digits4"
-                            ? "4 位数字"
-                            : pinFormat === "digits6"
-                              ? "6 位数字"
-                              : "至少 4 位字符"
-                        }
+                        placeholder="6 位数字"
                       />
                       <Input
                         label="确认 PIN"
                         type="password"
-                        inputMode={pinFormat === "alphanumeric" ? "text" : "numeric"}
-                        maxLength={pinFormat === "digits4" ? 4 : pinFormat === "digits6" ? 6 : 32}
+                        inputMode="numeric"
+                        maxLength={6}
                         value={pinConfirm}
                         onChange={(e) => setPinConfirm(e.target.value)}
                         placeholder="再次输入 PIN"
@@ -660,7 +589,7 @@ export function OnboardingWizard() {
                 )}
               </div>
 
-              <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
+              {isTauri && <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
                 <label className="flex cursor-pointer items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
                     <KeyRound size={16} className="text-[var(--cn-accent)]" />
@@ -707,7 +636,7 @@ export function OnboardingWizard() {
                     className="h-4 w-4 accent-[var(--cn-accent)]"
                   />
                 </label>
-              </div>
+              </div>}
 
               {step4Error && (
                 <div className="rounded-lg border border-[var(--cn-danger)] bg-[var(--cn-danger-soft)] px-3 py-2 text-xs text-[var(--cn-danger)]">
@@ -718,6 +647,7 @@ export function OnboardingWizard() {
               <div className="flex items-center justify-between pt-2">
                 <Button
                   variant="ghost"
+                  type="button"
                   onClick={() => completeOnboarding()}
                 >
                   跳过此步，直接进入
