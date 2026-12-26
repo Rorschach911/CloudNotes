@@ -1,0 +1,582 @@
+//! A native HTTP client for CloudNotes. Server pages never execute in the privileged WebView.
+//! Only this process holds the server cookie. Each connection owns its own session and origin.
+use parking_lot::Mutex;
+use reqwest::{header, Client, Response, StatusCode};
+use serde::Serialize;
+use std::{sync::Arc, time::Duration};
+use tauri::{http, State};
+use url::{Host, Url};
+use zeroize::Zeroizing;
+
+type Result<T> = std::result::Result<T, String>;
+const MISMATCH: &str = "该地址没有返回兼容的 CloudNotes 服务，请检查地址、端口和服务版本。";
+const EXPIRED: &str = "服务器连接已切换，请重新登录。";
+const MAX_BODY: usize = 24 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct RemoteState(Mutex<Option<Arc<Endpoint>>>);
+
+struct Endpoint {
+    origin: String,
+    client: Client,
+    session: Mutex<Option<Login>>,
+}
+
+#[derive(Clone)]
+struct Login {
+    id: String,
+    token: Zeroizing<String>,
+}
+
+#[derive(Serialize, specta::Type)]
+pub struct Reply {
+    status: u16,
+    body: String,
+}
+
+fn origin(address: &str) -> Result<String> {
+    let input = address.trim();
+    let bad = "请输入完整服务器地址，只包含协议、主机和可选端口。";
+    let (_, host) = input.split_once("://").ok_or(bad)?;
+    if input.len() > 2048
+        || host
+            .trim_end_matches('/')
+            .contains(['/', '@', '?', '#', '\\'])
+        || input.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(bad.into());
+    }
+    let url = Url::parse(input).map_err(|_| bad)?;
+    if url.port() == Some(0) || !url.username().is_empty() || url.password().is_some() {
+        return Err(bad.into());
+    }
+    let private = match url.host().ok_or(bad)? {
+        Host::Domain(name) => name == "localhost",
+        Host::Ipv4(ip) => {
+            ip.is_loopback()
+                || ip.is_private()
+                || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
+        }
+        Host::Ipv6(ip) => ip.is_loopback() || ip.is_unique_local(),
+    };
+    match url.scheme() {
+        "https" => (),
+        "http" if private => (),
+        "http" => {
+            return Err(
+                "仅局域网或 VPN 私有 IP 和 localhost 可使用 HTTP，域名和公网地址请使用 HTTPS。"
+                    .into(),
+            )
+        }
+        _ => return Err(bad.into()),
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn transport(err: reqwest::Error) -> String {
+    if err.is_timeout() {
+        "连接超时，请检查网络或 VPN。".into()
+    } else {
+        "无法连接服务器，请检查网络、地址、端口及 HTTPS 证书。".into()
+    }
+}
+
+async fn limited(mut response: Response, max: usize) -> Result<Vec<u8>> {
+    let oversized = "服务器响应过大，请在浏览器中操作。";
+    if response
+        .content_length()
+        .is_some_and(|len| len > max as u64)
+    {
+        return Err(oversized.into());
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        if out.len() + chunk.len() > max {
+            return Err(oversized.into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn is_json(response: &Response) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        == Some("application/json")
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 160
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn check_api(path: &str, post: bool) -> bool {
+    if path.len() > 300 || !path.split('/').all(valid_id) {
+        return false;
+    }
+    if post {
+        matches!(
+            path,
+            "login" | "login/verify" | "activity" | "logout" | "devices/revoke"
+        ) || ["rpc/", "account/", "admin/"]
+            .iter()
+            .any(|p| path.starts_with(p))
+    } else {
+        matches!(
+            path,
+            "captcha"
+                | "session"
+                | "devices"
+                | "account/mcp"
+                | "admin/users"
+                | "admin/devices"
+                | "admin/backups"
+        )
+    }
+}
+
+fn read_cookie(response: &Response, tls: bool) -> Result<Zeroizing<String>> {
+    let cookie = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|s| s.strip_prefix("cn_session="))
+        .ok_or(MISMATCH)?;
+    let mut parts = cookie.split(';');
+    let token = parts.next().ok_or(MISMATCH)?;
+    if !tls && parts.any(|v| v.trim().eq_ignore_ascii_case("secure")) {
+        return Err("服务器要求通过 HTTPS 登录。".into());
+    }
+    if token.len() != 64 || !token.bytes().all(|v| v.is_ascii_hexdigit()) {
+        return Err(MISMATCH.into());
+    }
+    Ok(Zeroizing::new(token.to_owned()))
+}
+
+impl Endpoint {
+    async fn probe(address: &str) -> Result<Self> {
+        let origin = origin(address)?;
+        let client = Client::builder()
+            .user_agent(format!(
+                "CloudNotes/{} ({})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS
+            ))
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(125))
+            .build()
+            .map_err(transport)?;
+        // Compatibility with already deployed containers: the old health endpoint
+        // returns {}. Verify the CloudNotes challenge format before asking for credentials.
+        let probe = client
+            .get(format!("{origin}/api/captcha"))
+            .timeout(Duration::from_secs(9))
+            .send()
+            .await
+            .map_err(transport)?;
+        if !probe.status().is_success() || !is_json(&probe) {
+            return Err(MISMATCH.into());
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&limited(probe, 128 * 1024).await?).map_err(|_| MISMATCH)?;
+        if !value["id"].as_str().is_some_and(valid_id)
+            || !value["image"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("data:image/png;base64,iVBOR"))
+        {
+            return Err(MISMATCH.into());
+        }
+        Ok(Self {
+            origin,
+            client,
+            session: Mutex::new(None),
+        })
+    }
+
+    fn authorized(
+        &self,
+        request: reqwest::RequestBuilder,
+        id: Option<&str>,
+    ) -> Result<reqwest::RequestBuilder> {
+        let session = self.session.lock();
+        let Some(login) = session.as_ref() else {
+            return if id.is_some() {
+                Err(EXPIRED.into())
+            } else {
+                Ok(request)
+            };
+        };
+        if id.is_some_and(|id| id != login.id) {
+            return Err(EXPIRED.into());
+        }
+        let mut cookie =
+            header::HeaderValue::from_str(&format!("cn_session={}", login.token.as_str()))
+                .map_err(|_| MISMATCH)?;
+        cookie.set_sensitive(true);
+        Ok(request
+            .header(header::COOKIE, cookie)
+            .header("X-CloudNotes-Session", &login.id))
+    }
+
+    async fn request(&self, path: &str, body: Option<String>, id: Option<&str>) -> Result<Reply> {
+        if !check_api(path, body.is_some()) || body.as_ref().is_some_and(|b| b.len() > MAX_BODY) {
+            return Err("请求路径或大小无效。".into());
+        }
+        let url = format!("{}/api/{path}", self.origin);
+        let request = match body {
+            Some(body) => self
+                .client
+                .post(url)
+                .header("X-CloudNotes", "1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body),
+            None => self.client.get(url),
+        };
+        let login = matches!(path, "login" | "login/verify");
+        let request = if login || path == "captcha" {
+            request
+        } else if path == "session" {
+            self.authorized(request, None)?
+        } else {
+            self.authorized(request, Some(id.ok_or(EXPIRED)?))?
+        };
+        let response = request.send().await.map_err(transport)?;
+        let status = response.status();
+        if status.is_redirection() || (status.is_success() && !is_json(&response)) {
+            return Err(MISMATCH.into());
+        }
+        let cookie = if login
+            && status.is_success()
+            && response.headers().contains_key(header::SET_COOKIE)
+        {
+            Some(read_cookie(&response, self.origin.starts_with("https:"))?)
+        } else {
+            None
+        };
+        let bytes = limited(response, 96 * 1024 * 1024).await?;
+        let body = String::from_utf8(bytes).map_err(|_| MISMATCH)?;
+        if login && status.is_success() {
+            let data: serde_json::Value = serde_json::from_str(&body).map_err(|_| MISMATCH)?;
+            if let Some(token) = cookie {
+                let id = data["session_id"]
+                    .as_str()
+                    .filter(|id| valid_id(id))
+                    .ok_or(MISMATCH)?;
+                *self.session.lock() = Some(Login {
+                    token,
+                    id: id.into(),
+                });
+            } else if data["challenge"].as_str().is_none() {
+                return Err(MISMATCH.into());
+            }
+        } else if (status == StatusCode::UNAUTHORIZED && !login)
+            || (path == "logout" && status.is_success())
+        {
+            let mut session = self.session.lock();
+            if session.as_ref().is_some_and(|s| id == Some(&s.id)) {
+                *session = None;
+            }
+        }
+        Ok(Reply {
+            status: status.as_u16(),
+            body,
+        })
+    }
+}
+
+impl RemoteState {
+    fn current(&self) -> Result<Arc<Endpoint>> {
+        self.0.lock().clone().ok_or_else(|| EXPIRED.into())
+    }
+
+    fn unchanged(&self, endpoint: &Arc<Endpoint>) -> Result<()> {
+        if self
+            .0
+            .lock()
+            .as_ref()
+            .is_some_and(|e| Arc::ptr_eq(e, endpoint))
+        {
+            Ok(())
+        } else {
+            Err(EXPIRED.into())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn remote_connect(
+    state: State<'_, RemoteState>,
+    address: String,
+    activate: bool,
+) -> Result<String> {
+    let endpoint = Endpoint::probe(&address).await?;
+    let origin = endpoint.origin.clone();
+    if activate {
+        *state.0.lock() = Some(Arc::new(endpoint));
+    }
+    Ok(origin)
+}
+
+#[tauri::command]
+pub fn remote_disconnect(state: State<'_, RemoteState>) {
+    state.0.lock().take();
+}
+
+#[tauri::command]
+pub async fn remote_request(
+    state: State<'_, RemoteState>,
+    address: String,
+    path: String,
+    body: Option<String>,
+    session: Option<String>,
+) -> Result<Reply> {
+    let endpoint = state.current()?;
+    if endpoint.origin != address {
+        return Err(EXPIRED.into());
+    }
+    let reply = endpoint.request(&path, body, session.as_deref()).await?;
+    state.unchanged(&endpoint)?;
+    Ok(reply)
+}
+
+async fn download(state: &RemoteState, session: &str, path: &str) -> Result<Response> {
+    let endpoint = state.current()?;
+    let request = endpoint
+        .client
+        .get(format!("{}/api/{path}", endpoint.origin));
+    let response = endpoint
+        .authorized(request, Some(session))?
+        .send()
+        .await
+        .map_err(transport)?;
+    state.unchanged(&endpoint)?;
+    if !response.status().is_success() {
+        return Err("下载失败，检查登录状态及保险库是否已解锁。".into());
+    }
+    Ok(response)
+}
+
+pub async fn backup_response(state: &RemoteState, session: &str, name: &str) -> Result<Response> {
+    let time = name
+        .strip_prefix("cloudnotes-")
+        .and_then(|n| n.strip_suffix(".cnserver"))
+        .ok_or(MISMATCH)?;
+    if time.is_empty() || !time.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(MISMATCH.into());
+    }
+    download(state, session, &format!("admin/backups/download/{name}")).await
+}
+
+pub async fn serve_blob(
+    state: &RemoteState,
+    req: http::Request<Vec<u8>>,
+) -> http::Response<Vec<u8>> {
+    let result = async {
+        let parts: Vec<_> = req
+            .uri()
+            .path()
+            .trim_start_matches('/')
+            .split('/')
+            .collect();
+        if req.method() != http::Method::GET
+            || parts.len() != 3
+            || !parts.iter().all(|s| valid_id(s))
+        {
+            return Err("无效附件路径".to_owned());
+        }
+        let endpoint = state.current()?;
+        let response =
+            download(state, parts[0], &format!("blob/{}/{}", parts[1], parts[2])).await?;
+        let mime = match response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(
+                v @ ("image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/avif"
+                | "audio/mpeg" | "audio/ogg" | "audio/mp4" | "audio/webm" | "audio/wav"),
+            ) => v.to_owned(),
+            _ => "application/octet-stream".into(),
+        };
+        let bytes = limited(response, MAX_BODY).await?;
+        state.unchanged(&endpoint)?;
+        if !endpoint
+            .session
+            .lock()
+            .as_ref()
+            .is_some_and(|s| s.id == parts[0])
+        {
+            return Err(EXPIRED.to_owned());
+        }
+        Ok((mime, bytes))
+    }
+    .await;
+    let response = http::Response::builder()
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        )
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    match result {
+        Ok((mime, bytes)) => response
+            .header(header::CONTENT_TYPE, mime)
+            .body(bytes)
+            .unwrap(),
+        Err(_) => response.status(403).body(vec![]).unwrap(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn validates_origins_and_restricts_api_routes() {
+        for address in [
+            "http://localhost:8080",
+            "http://192.168.1.23:18080",
+            "http://[::1]:8080",
+            "http://100.64.10.9",
+            "http://10.20.0.100",
+            "https://notes.example.org",
+        ] {
+            assert_eq!(origin(&format!("{address}/")).unwrap(), address);
+        }
+        for address in [
+            "",
+            "192.168.1.24",
+            "https://user:secret@example.org",
+            "https://notes.example.org?token=x",
+            "https://example.org/../",
+            "https://example.org:0",
+            "file:///tmp",
+            "http://example.org",
+            "http://203.0.113.1:8080",
+            "http://192.168.1.3:8080/#foo",
+        ] {
+            assert!(origin(address).is_err(), "{address}");
+        }
+        for path in [
+            "../",
+            "admin/../login",
+            "account/%2e%2e",
+            "rpc/a?q=1",
+            "/api/session",
+            "https://other.org/",
+            "admin/backups/download/unknown",
+        ] {
+            assert!(!check_api(path, false));
+        }
+        assert!(check_api("account/mcp", false));
+        assert!(check_api("account/mcp/enable", true));
+        assert!(!check_api("account/mcp/enable", false));
+    }
+
+    #[tokio::test]
+    async fn scoped_session_json_and_media_over_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let steps = [
+                (
+                    "GET /api/captcha ",
+                    r#"{"id":"test","image":"data:image/png;base64,iVBORw0KGgo="}"#,
+                ),
+                ("POST /api/login ", r#"{"challenge":"demo"}"#),
+                ("POST /api/login/verify ", r#"{"session_id":"abc"}"#),
+                ("GET /api/session ", r#"{"session_id":"abc"}"#),
+                (
+                    "POST /api/rpc/get_security_status ",
+                    r#"{"initialized":true}"#,
+                ),
+                ("GET /api/blob/ws/doc ", "sample"),
+                ("POST /api/logout ", "{}"),
+            ];
+            for (index, (route, body)) in steps.iter().enumerate() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = [0; 4096];
+                let mut used = 0;
+                loop {
+                    let n = stream.read(&mut buffer[used..]).await.unwrap();
+                    assert!(n > 0);
+                    used += n;
+                    let req = String::from_utf8_lossy(&buffer[..used]);
+                    if req.contains("\r\n\r\n")
+                        && (!route.starts_with("POST") || req.ends_with("{}"))
+                    {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&buffer[..used]);
+                assert!(request.starts_with(route));
+                let headers = request.to_ascii_lowercase();
+                assert_eq!(headers.contains("cookie: cn_session="), index >= 3);
+                assert_eq!(headers.contains("x-cloudnotes-session: abc"), index >= 3);
+                if route.starts_with("POST") {
+                    assert!(headers.contains("x-cloudnotes: 1"));
+                }
+                let cookie = if index == 2 {
+                    format!(
+                        "Set-Cookie: cn_session={}; HttpOnly; Path=/\r\n",
+                        "a".repeat(64)
+                    )
+                } else {
+                    String::new()
+                };
+                let mime = if index == 5 {
+                    "image/png"
+                } else {
+                    "application/json"
+                };
+                let output=format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{cookie}Content-Type: {mime}\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+                stream.write_all(output.as_bytes()).await.unwrap();
+            }
+        });
+        let endpoint = Arc::new(Endpoint::probe(&address).await.unwrap());
+        let state = RemoteState(Mutex::new(Some(endpoint.clone())));
+        let post = || Some("{}".to_owned());
+        endpoint.request("login", post(), None).await.unwrap();
+        assert!(endpoint.session.lock().is_none());
+        endpoint
+            .request("login/verify", post(), None)
+            .await
+            .unwrap();
+        let reply = endpoint.request("session", None, None).await.unwrap();
+        assert!(!reply.body.contains("cn_session"));
+        assert!(endpoint
+            .request("rpc/get_security_status", post(), Some("old"))
+            .await
+            .is_err());
+        endpoint
+            .request("rpc/get_security_status", post(), Some("abc"))
+            .await
+            .unwrap();
+        let req = |id: &str| {
+            http::Request::builder()
+                .uri(format!("cn-remote://localhost/{id}/ws/doc"))
+                .body(vec![])
+                .unwrap()
+        };
+        assert_eq!(serve_blob(&state, req("old")).await.status(), 403);
+        assert_eq!(serve_blob(&state, req("abc")).await.body(), b"sample");
+        endpoint
+            .request("logout", post(), Some("abc"))
+            .await
+            .unwrap();
+        assert!(endpoint.session.lock().is_none());
+        assert_eq!(serve_blob(&state, req("abc")).await.status(), 403);
+        server.await.unwrap();
+    }
+}

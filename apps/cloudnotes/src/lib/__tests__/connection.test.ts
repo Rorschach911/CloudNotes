@@ -1,0 +1,67 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { connect, disconnect, preferences, remoteAddress, remoteSessionId, savePreferences } from "../connection";
+import { isTauriRuntime, resolveBlobUrl, getPageTree } from "../ipc";
+import { loginWeb, setWebSession, webGet } from "../web";
+
+const address = "http://192.168.1.50:8080";
+const user = { id:"user", session_id:"demo", username:"test", admin:false, must_change:false, totp:false, used_bytes:0, quota_mb:0 };
+const reply = (data: unknown) => ({status:200, body:JSON.stringify(data)});
+const invoke = vi.fn();
+describe("native mode selection", () => {
+  beforeEach(() => {
+    const data = new Map<string,string>();
+    const localStorage = {getItem:(k:string)=>data.get(k)??null,setItem:(k:string,v:string)=>data.set(k,v)};
+    vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage, location:{protocol:"http:"}, __TAURI_INTERNALS__:{invoke} }));
+    vi.stubGlobal("navigator",{userAgent:"Macintosh"});
+    vi.stubGlobal("fetch", vi.fn());
+  });
+  afterEach(async () => {
+    setWebSession(null);
+    await disconnect();
+    vi.unstubAllGlobals();
+    invoke.mockReset();
+  });
+  it("keeps probes separate and forgets addresses containing credentials", async () => {
+    expect(isTauriRuntime()).toBe(true);
+    invoke.mockResolvedValueOnce(address);
+    await connect(address,false);
+    expect(remoteAddress()).toBeNull();
+    expect(isTauriRuntime()).toBe(true);
+    savePreferences({servers:["https://user:pass@example.org","https://example.org?access=secret"],auto:"server"});
+    expect(preferences()).toEqual({servers:[],auto:null});
+    savePreferences({servers:[address,"https://example.org"],auto:"server"});
+    expect(preferences().servers).toEqual([address,"https://example.org"]);
+  });
+  it("uses native transport for account, captcha, MFA, notes and scoped attachments", async () => {
+    invoke.mockResolvedValueOnce(address);
+    await connect(address,true);
+    expect(isTauriRuntime()).toBe(false);
+    expect(resolveBlobUrl("cn-blob://localhost/ws/id")).toBe("");
+    invoke.mockResolvedValueOnce(reply({id:"captcha"})).mockResolvedValueOnce(reply({challenge:"pending"}))
+      .mockResolvedValueOnce(reply(user)).mockResolvedValueOnce(reply(user)).mockResolvedValueOnce(reply([]));
+    await webGet("captcha");
+    await loginWeb({username:"test",password:"example",captcha_id:"captcha",answer:"1"});
+    await loginWeb({challenge:"pending",code:"123456"});
+    setWebSession(user);
+    await getPageTree("ws");
+    expect(invoke).toHaveBeenLastCalledWith("remote_request", {address,path:"rpc/get_page_tree",session:"demo",body:'{"workspaceId":"ws"}'}, undefined);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(resolveBlobUrl("cn-blob://localhost/ws/id")).toBe("cn-remote://localhost/demo/ws/id");
+    vi.stubGlobal("navigator",{userAgent:"Android"});
+    expect(resolveBlobUrl("cn-blob://localhost/ws/id")).toBe("http://cn-remote.localhost/demo/ws/id");
+    await disconnect();
+    expect(remoteSessionId()).toBeNull();
+    expect(isTauriRuntime()).toBe(true);
+  });
+  it("drops late replies when switching servers", async () => {
+    invoke.mockResolvedValueOnce(address);
+    await connect(address,true);
+    setWebSession(user);
+    let finish!: (data:unknown)=>void;
+    invoke.mockReturnValueOnce(new Promise((resolve)=>{finish=resolve;}));
+    const tree = getPageTree("ws");
+    await disconnect();
+    finish(reply([{title:"data from previous user"}]));
+    await expect(tree).rejects.toThrow("切换");
+  });
+});

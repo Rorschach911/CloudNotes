@@ -1,3 +1,4 @@
+import { SwitchConnection } from "@/features/connection/ConnectionGate";
 import { Button, Input, Modal } from "@cloudnotes/ui";
 import { ArrowRight, KeyRound, LogOut, UserRound } from "lucide-react";
 import React, { useEffect, useState } from "react";
@@ -5,6 +6,7 @@ import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { AccountPanel } from "@/features/account/AccountPanel";
 import { ChangePassword } from "@/features/account/PersonalAccount";
 import { hint, useResource, useWebAccount, WebAccountContext } from "@/features/account/shared";
+import { remoteAddress } from "@/lib/connection";
 import { flushAllEditors } from "@/lib/editorRegistry";
 import { formatAppError, getSecurityStatus } from "@/lib/ipc";
 import {
@@ -35,7 +37,7 @@ export function WebSession({ children }: { children: React.ReactNode }) {
     const reset = () => {
       active = false;
       open(null);
-      useSecurityStore.setState(useSecurityStore.getInitialState());
+      useSecurityStore.setState({ ...useSecurityStore.getInitialState(), isTauri: false });
       useWorkspaceStore.getState().clearAllDecryptedState();
       useTabsStore.getState().clearAll();
       useUiStore.getState().closeAllModals();
@@ -79,6 +81,7 @@ export function WebSession({ children }: { children: React.ReactNode }) {
             <h1 className="m-0 flex items-center gap-2 break-all text-lg font-semibold">
               <CloudNotesLogo size={44} /> {user.username}
             </h1>
+            <SwitchConnection />
             <ChangePassword />
             <WebLogoutButton />
           </div>
@@ -139,6 +142,7 @@ function LoginForm({ onLogin, initialError }: { onLogin: (user: WebSessionUser) 
           </div>
           <AppearanceMenu />
         </div>
+        <SwitchConnection />
         {challenge ? (
           <Input label="动态验证码或恢复码" name="code" autoFocus autoComplete="one-time-code"
             autoCapitalize="none" spellCheck={false} value={code} required
@@ -170,7 +174,7 @@ function LoginForm({ onLogin, initialError }: { onLogin: (user: WebSessionUser) 
         }}>返回登录</Button>}
         <p className={hint}>
           账号由管理员创建。登录后还需使用主密码解锁保险库，请仅连接可信服务器。
-          {!window.isSecureContext && <strong className="block text-[var(--cn-danger)]">当前连接未加密，建议改用 HTTPS。</strong>}
+          {(remoteAddress() ? remoteAddress()?.startsWith("http:") : !window.isSecureContext) && <strong className="block text-[var(--cn-danger)]">当前连接未加密，建议改用 HTTPS。</strong>}
         </p>
       </form>
     </main>

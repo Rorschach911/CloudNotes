@@ -16,6 +16,7 @@ pub mod fractional;
 pub mod pages;
 pub mod registry;
 pub mod snapshots;
+pub mod starter;
 pub mod sync_store;
 pub mod tags;
 

@@ -274,140 +274,189 @@ impl VaultDb {
         mutations: &[BlockMutation],
         hlc_clock: &HlcClock,
     ) -> AppResult<ApplyBlockMutationsResult> {
-        self.with_tx(|tx| {
-            let page = load_page_meta_in_conn(tx, page_id)?;
-            let now = now_ms();
-            let mut latest_hlc = page.hlc.clone();
-            let mut applied_count: u32 = 0;
-            let mut updated_block_ids: Vec<String> = Vec::with_capacity(mutations.len());
+        self.with_tx(|tx| Self::apply_block_mutations_in_tx(tx, page_id, mutations, hlc_clock))
+    }
 
-            for mutation in mutations {
-                match mutation {
-                    BlockMutation::UpsertBlock {
-                        id,
-                        parent_id,
-                        order_key,
-                        block_type,
-                        props_json,
-                        content_json,
-                        plain_text,
-                    } => {
-                        let existing = load_block_by_id(tx, id)?;
-                        let base_hlc = existing.as_ref().map(|b| b.hlc.clone());
-                        let created_at = existing.as_ref().map(|b| b.created_at).unwrap_or(now);
-                        let hlc = hlc_clock.tick();
+    pub(crate) fn apply_block_mutations_in_tx(
+        tx: &Transaction<'_>,
+        page_id: &str,
+        mutations: &[BlockMutation],
+        hlc_clock: &HlcClock,
+    ) -> AppResult<ApplyBlockMutationsResult> {
+        let page = load_page_meta_in_conn(tx, page_id)?;
+        let now = now_ms();
+        let mut latest_hlc = page.hlc.clone();
+        let mut applied_count: u32 = 0;
+        let mut updated_block_ids: Vec<String> = Vec::with_capacity(mutations.len());
 
-                        tx.execute(
-                            r#"
-                            INSERT INTO blocks (
-                                id, page_id, parent_id, order_key, block_type,
-                                props_json, content_json, plain_text, is_deleted,
-                                created_at, updated_at, hlc
-                            )
-                            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11)
-                            ON CONFLICT(id) DO UPDATE SET
-                                page_id = excluded.page_id,
-                                parent_id = excluded.parent_id,
-                                order_key = excluded.order_key,
-                                block_type = excluded.block_type,
-                                props_json = excluded.props_json,
-                                content_json = excluded.content_json,
-                                plain_text = excluded.plain_text,
-                                is_deleted = 0,
-                                updated_at = excluded.updated_at,
-                                hlc = excluded.hlc
-                            "#,
-                            params![
-                                id,
-                                page_id,
-                                parent_id,
-                                order_key,
-                                block_type,
-                                props_json,
-                                content_json,
-                                plain_text,
-                                created_at,
-                                now,
-                                hlc,
-                            ],
+        for mutation in mutations {
+            match mutation {
+                BlockMutation::UpsertBlock {
+                    id,
+                    parent_id,
+                    order_key,
+                    block_type,
+                    props_json,
+                    content_json,
+                    plain_text,
+                } => {
+                    let existing = load_block_by_id(tx, id)?;
+                    let base_hlc = existing.as_ref().map(|b| b.hlc.clone());
+                    let created_at = existing.as_ref().map(|b| b.created_at).unwrap_or(now);
+                    let hlc = hlc_clock.tick();
+
+                    tx.execute(
+                        r#"
+                        INSERT INTO blocks (
+                            id, page_id, parent_id, order_key, block_type,
+                            props_json, content_json, plain_text, is_deleted,
+                            created_at, updated_at, hlc
                         )
-                        .map_err(map_sql_err)?;
-
-                        upsert_fts_entry(tx, id, page_id, ENTITY_BLOCK, plain_text)?;
-                        rebuild_block_links(
-                            tx,
-                            page_id,
+                        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11)
+                        ON CONFLICT(id) DO UPDATE SET
+                            page_id = excluded.page_id,
+                            parent_id = excluded.parent_id,
+                            order_key = excluded.order_key,
+                            block_type = excluded.block_type,
+                            props_json = excluded.props_json,
+                            content_json = excluded.content_json,
+                            plain_text = excluded.plain_text,
+                            is_deleted = 0,
+                            updated_at = excluded.updated_at,
+                            hlc = excluded.hlc
+                        "#,
+                        params![
                             id,
+                            page_id,
+                            parent_id,
+                            order_key,
                             block_type,
                             props_json,
                             content_json,
-                            now,
-                        )?;
-
-                        let record = BlockRecord {
-                            id: id.clone(),
-                            page_id: page_id.to_string(),
-                            parent_id: parent_id.clone(),
-                            order_key: order_key.clone(),
-                            block_type: block_type.clone(),
-                            props_json: props_json.clone(),
-                            content_json: content_json.clone(),
-                            plain_text: plain_text.clone(),
-                            is_deleted: false,
+                            plain_text,
                             created_at,
-                            updated_at: now,
-                            hlc: hlc.clone(),
-                        };
-                        let payload_json = serde_json::to_string(&record)?;
-                        insert_sync_op(
-                            tx,
-                            &hlc,
-                            hlc_clock.device_id(),
-                            "block",
-                            id,
-                            "upsert",
-                            base_hlc.as_deref(),
-                            &payload_json,
                             now,
-                        )?;
+                            hlc,
+                        ],
+                    )
+                    .map_err(map_sql_err)?;
 
-                        latest_hlc = hlc;
-                        applied_count += 1;
-                        updated_block_ids.push(id.clone());
-                    }
-
-                    BlockMutation::MoveBlock {
+                    upsert_fts_entry(tx, id, page_id, ENTITY_BLOCK, plain_text)?;
+                    rebuild_block_links(
+                        tx,
+                        page_id,
                         id,
-                        new_parent_id,
-                        new_order_key,
-                    } => {
-                        let existing = load_block_by_id(tx, id)?.ok_or_else(|| {
-                            AppError::NotFound(format!("block '{id}' not found for move"))
-                        })?;
-                        let hlc = hlc_clock.tick();
+                        block_type,
+                        props_json,
+                        content_json,
+                        now,
+                    )?;
 
+                    let record = BlockRecord {
+                        id: id.clone(),
+                        page_id: page_id.to_string(),
+                        parent_id: parent_id.clone(),
+                        order_key: order_key.clone(),
+                        block_type: block_type.clone(),
+                        props_json: props_json.clone(),
+                        content_json: content_json.clone(),
+                        plain_text: plain_text.clone(),
+                        is_deleted: false,
+                        created_at,
+                        updated_at: now,
+                        hlc: hlc.clone(),
+                    };
+                    let payload_json = serde_json::to_string(&record)?;
+                    insert_sync_op(
+                        tx,
+                        &hlc,
+                        hlc_clock.device_id(),
+                        "block",
+                        id,
+                        "upsert",
+                        base_hlc.as_deref(),
+                        &payload_json,
+                        now,
+                    )?;
+
+                    latest_hlc = hlc;
+                    applied_count += 1;
+                    updated_block_ids.push(id.clone());
+                }
+
+                BlockMutation::MoveBlock {
+                    id,
+                    new_parent_id,
+                    new_order_key,
+                } => {
+                    let existing = load_block_by_id(tx, id)?.ok_or_else(|| {
+                        AppError::NotFound(format!("block '{id}' not found for move"))
+                    })?;
+                    let hlc = hlc_clock.tick();
+
+                    tx.execute(
+                        "UPDATE blocks SET parent_id = ?1, order_key = ?2, updated_at = ?3, hlc = ?4 WHERE id = ?5",
+                        params![new_parent_id, new_order_key, now, hlc, id],
+                    )
+                    .map_err(map_sql_err)?;
+
+                    let mut moved = existing.clone();
+                    moved.parent_id = new_parent_id.clone();
+                    moved.order_key = new_order_key.clone();
+                    moved.updated_at = now;
+                    moved.hlc = hlc.clone();
+
+                    let payload_json = serde_json::to_string(&moved)?;
+                    insert_sync_op(
+                        tx,
+                        &hlc,
+                        hlc_clock.device_id(),
+                        "block",
+                        id,
+                        "upsert",
+                        Some(&existing.hlc),
+                        &payload_json,
+                        now,
+                    )?;
+
+                    latest_hlc = hlc;
+                    applied_count += 1;
+                    updated_block_ids.push(id.clone());
+                }
+
+                BlockMutation::DeleteBlock { id } => {
+                    let existing = load_block_by_id(tx, id)?;
+                    if let Some(existing) = existing {
+                        let hlc = hlc_clock.tick();
                         tx.execute(
-                            "UPDATE blocks SET parent_id = ?1, order_key = ?2, updated_at = ?3, hlc = ?4 WHERE id = ?5",
-                            params![new_parent_id, new_order_key, now, hlc, id],
+                            "UPDATE blocks SET is_deleted = 1, updated_at = ?1, hlc = ?2 WHERE id = ?3",
+                            params![now, hlc, id],
                         )
                         .map_err(map_sql_err)?;
 
-                        let mut moved = existing.clone();
-                        moved.parent_id = new_parent_id.clone();
-                        moved.order_key = new_order_key.clone();
-                        moved.updated_at = now;
-                        moved.hlc = hlc.clone();
+                        delete_fts_entry(tx, id, ENTITY_BLOCK)?;
+                        tx.execute(
+                            "DELETE FROM block_links WHERE source_block_id = ?1",
+                            params![id],
+                        )
+                        .map_err(map_sql_err)?;
 
-                        let payload_json = serde_json::to_string(&moved)?;
+                        let tombstone = serde_json::json!({
+                            "id": id,
+                            "page_id": existing.page_id,
+                            "is_deleted": true,
+                            "updated_at": now,
+                            "hlc": hlc,
+                        });
                         insert_sync_op(
                             tx,
                             &hlc,
                             hlc_clock.device_id(),
                             "block",
                             id,
-                            "upsert",
+                            "delete",
                             Some(&existing.hlc),
-                            &payload_json,
+                            &tombstone.to_string(),
                             now,
                         )?;
 
@@ -415,65 +464,23 @@ impl VaultDb {
                         applied_count += 1;
                         updated_block_ids.push(id.clone());
                     }
-
-                    BlockMutation::DeleteBlock { id } => {
-                        let existing = load_block_by_id(tx, id)?;
-                        if let Some(existing) = existing {
-                            let hlc = hlc_clock.tick();
-                            tx.execute(
-                                "UPDATE blocks SET is_deleted = 1, updated_at = ?1, hlc = ?2 WHERE id = ?3",
-                                params![now, hlc, id],
-                            )
-                            .map_err(map_sql_err)?;
-
-                            delete_fts_entry(tx, id, ENTITY_BLOCK)?;
-                            tx.execute(
-                                "DELETE FROM block_links WHERE source_block_id = ?1",
-                                params![id],
-                            )
-                            .map_err(map_sql_err)?;
-
-                            let tombstone = serde_json::json!({
-                                "id": id,
-                                "page_id": existing.page_id,
-                                "is_deleted": true,
-                                "updated_at": now,
-                                "hlc": hlc,
-                            });
-                            insert_sync_op(
-                                tx,
-                                &hlc,
-                                hlc_clock.device_id(),
-                                "block",
-                                id,
-                                "delete",
-                                Some(&existing.hlc),
-                                &tombstone.to_string(),
-                                now,
-                            )?;
-
-                            latest_hlc = hlc;
-                            applied_count += 1;
-                            updated_block_ids.push(id.clone());
-                        }
-                    }
                 }
             }
+        }
 
-            if applied_count > 0 {
-                tx.execute(
-                    "UPDATE pages SET updated_at = ?1 WHERE id = ?2",
-                    params![now, page_id],
-                )
-                .map_err(map_sql_err)?;
-            }
+        if applied_count > 0 {
+            tx.execute(
+                "UPDATE pages SET updated_at = ?1 WHERE id = ?2",
+                params![now, page_id],
+            )
+            .map_err(map_sql_err)?;
+        }
 
-            Ok(ApplyBlockMutationsResult {
-                page_id: page_id.to_string(),
-                latest_hlc,
-                applied_count,
-                updated_block_ids,
-            })
+        Ok(ApplyBlockMutationsResult {
+            page_id: page_id.to_string(),
+            latest_hlc,
+            applied_count,
+            updated_block_ids,
         })
     }
 

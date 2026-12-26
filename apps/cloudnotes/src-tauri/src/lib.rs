@@ -23,6 +23,11 @@ use crate::state::AppCoreService;
 pub fn build_specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
         // [Public] Security & Quick Capture
+        remote_connect,
+        remote_disconnect,
+        remote_request,
+        remote_save_file,
+        remote_save_backup,
         get_security_status,
         login_challenge,
         authenticator_status,
@@ -130,6 +135,8 @@ pub fn run() {
     let specta_builder = build_specta_builder();
 
     let mut builder = tauri::Builder::default()
+        .manage(RemoteState::default())
+        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init());
@@ -140,6 +147,13 @@ pub fn run() {
     }
 
     let app = builder
+        .register_asynchronous_uri_scheme_protocol("cn-remote", |ctx, req, responder| {
+            let handle = ctx.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = handle.state::<RemoteState>();
+                responder.respond(remote::serve_blob(&state, req).await);
+            });
+        })
         .register_uri_scheme_protocol("cn-blob", |ctx, request| {
             let core = ctx.app_handle().state::<Arc<AppCoreService>>();
             protocol::handle_cn_blob_protocol(&core, request)

@@ -1,0 +1,133 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { build, options, checkApk } from "./android-apk.mjs";
+
+const metadata = "package: name='app.cloudnotes.desktop' versionCode='1'\nuses-permission: name='android.permission.INTERNET'";
+const files = "lib/arm64-v8a/libcloudnotes_tauri_lib.so\nlib/x86_64/libcloudnotes_tauri_lib.so\n";
+const cert = (cn) => "Signer #1 certificate DN: CN=" + cn + ", O=Test\nSigner #1 certificate SHA-256 digest: " + "0".repeat(64);
+
+function setup(t, mode = "debug") {
+  const root = mkdtempSync(join(tmpdir(), "cloudnotes-apk-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  function write(path, contents = "") {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, contents);
+  }
+  const tauri = join(root, "apps/cloudnotes/src-tauri");
+  write(join(tauri, "tauri.conf.json"), JSON.stringify({ version: "0.1.0", identifier: "app.cloudnotes.desktop" }));
+  const apk = join(tauri, "gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk");
+  const env = {
+    JAVA_HOME: root, ANDROID_HOME: root, NDK_HOME: root,
+    ANDROID_KEYSTORE_BASE64: Buffer.from("test-store").toString("base64"),
+    ANDROID_KEY_ALIAS: "test-alias", ANDROID_KEYSTORE_PASSWORD: "fake-store-pass", ANDROID_KEY_PASSWORD: "fake-entry-pass",
+  };
+  const ext = process.platform === "win32" ? ".exe" : "";
+  for (const name of ["java", "jar", "keytool"]) write(join(root, "bin", name + ext));
+  mkdirSync(join(root, "toolchains/llvm"), { recursive: true });
+  for (const name of ["zipalign" + ext, "aapt" + ext, "lib/apksigner.jar"]) write(join(root, "build-tools/37.0.0", name));
+  const opts = options(["--mode", mode, "--targets", "aarch64,x86_64", "--out-dir", join(root, "export")]);
+  let generated = false;
+  let store;
+  function run(tool, args, child) {
+    const cmd = basename(tool, ext);
+    assert.ok(!Object.keys(child).some((k) => k.startsWith("ANDROID_KEY")));
+    for (const pass of [env.ANDROID_KEYSTORE_PASSWORD, env.ANDROID_KEY_PASSWORD]) assert.ok(!args.includes(pass));
+    if (tool === process.execPath) {
+      assert.match(args[0], /native\.mjs$/);
+      assert.deepEqual(args.slice(1, 3), ["android", "build"]);
+      assert.deepEqual(args.slice(-4), ["--apk", "--target", "aarch64", "x86_64"]);
+      assert.equal(JSON.parse(args[args.indexOf("--config") + 1]).build.devUrl, null);
+      assert.ok(!args.includes("--debug"));
+      assert.equal(child.CN_STORE_PASS, undefined);
+      write(apk, "unsigned");
+    }
+    if (cmd === "keytool") {
+      assert.equal(mode, "debug");
+      generated = true;
+      write(args[args.indexOf("-keystore") + 1], "test-key");
+    }
+    if (cmd === "java" && args[2] === "sign") {
+      store = args[args.indexOf("--ks") + 1];
+      assert.equal(readFileSync(store, "utf8"), mode === "debug" ? "test-key" : "test-store");
+      if (mode === "release") {
+        assert.equal(child.CN_STORE_PASS, env.ANDROID_KEYSTORE_PASSWORD);
+        assert.equal(child.CN_KEY_PASS, env.ANDROID_KEY_PASSWORD);
+        if (process.platform !== "win32" && env.ANDROID_KEYSTORE_BASE64) assert.equal(statSync(store).mode & 0o077, 0);
+      }
+      write(args[args.indexOf("--out") + 1], "signed");
+    }
+    if (cmd === "java" && args[2] === "verify") return cert(generated ? "Android Debug" : "Release");
+    if (cmd === "aapt") return metadata;
+    if (cmd === "jar") return files;
+  }
+  return { root, env, apk, opts, run, store: () => store };
+}
+
+test("defaults to ARM64 and rejects ambiguous modes and targets", () => {
+  assert.deepEqual(options([]).targets, ["aarch64"]);
+  assert.equal(options([]).mode, "debug");
+  for (const targets of ["", "aarch64,aarch64", "x86", "../file", "aarch64,"]) {
+    assert.throws(() => options(["--targets", targets]));
+  }
+  assert.throws(() => options(["--mode", "production"]));
+  assert.throws(() => options(["--password", "no"]));
+});
+
+for (const mode of ["debug", "release"]) {
+  test(mode + " exports only the signed universal APK and its checksum", (t) => {
+    const { root, env, apk, opts, run, store } = setup(t, mode);
+    const result = build(opts, env, root, run);
+    const name = basename(result);
+    assert.deepEqual(readdirSync(opts.out).sort(), [name, name + ".sha256"]);
+    assert.equal(readFileSync(result, "utf8"), "signed");
+    assert.equal(readFileSync(result + ".sha256", "utf8"), createHash("sha256").update("signed").digest("hex") + "  " + name + "\n");
+    assert.ok(!existsSync(apk) && !existsSync(store()));
+  });
+}
+
+test("a user-provided keystore is retained, conflicting sources are rejected", (t) => {
+  const { root, env, opts, run } = setup(t, "release");
+  env.ANDROID_KEYSTORE_PATH = join(root, "test.keystore");
+  writeFileSync(env.ANDROID_KEYSTORE_PATH, "test-store");
+  assert.throws(() => build(opts, env, root, run), /exactly one/);
+  delete env.ANDROID_KEYSTORE_BASE64;
+  build(opts, env, root, run);
+  assert.equal(readFileSync(env.ANDROID_KEYSTORE_PATH, "utf8"), "test-store");
+});
+
+test("release rejects missing credentials and invalid encoded data before building", (t) => {
+  const { root, opts, env } = setup(t, "release");
+  assert.throws(() => build(opts, {}, root, assert.fail), /Release requires/);
+  env.ANDROID_KEYSTORE_BASE64 = "#not-base64";
+  assert.throws(() => build(opts, env, root, assert.fail), /Invalid ANDROID_KEYSTORE_BASE64/);
+});
+
+test("rejects stale outputs and never exports an unverified APK", (t) => {
+  const { root, opts, apk, env, run, store } = setup(t, "release");
+  mkdirSync(dirname(apk), { recursive: true });
+  writeFileSync(apk, "stale");
+  assert.throws(() => build(opts, env, root, () => {}), /newly built/);
+  assert.equal(readFileSync(apk, "utf8"), "stale");
+  assert.throws(() => build(opts, env, root, (tool, args, child) => {
+    if (args[2] === "verify") throw new Error("verification failed");
+    return run(tool, args, child);
+  }), /verification failed/);
+  assert.ok(!existsSync(apk) && !existsSync(store()) && !existsSync(opts.out));
+});
+
+test("checks identity, permission, signing mode and all requested native libraries", () => {
+  const opts = options(["--mode", "release", "--targets", "aarch64,x86_64"]);
+  const valid = { metadata, files, certificates: cert("Release") };
+  for (const change of [
+    { metadata: metadata.replace("desktop", "other") },
+    { metadata: metadata.replace("INTERNET", "NO") },
+    { metadata: metadata + "\napplication-debuggable" },
+    { files: "lib/arm64-v8a/libcloudnotes_tauri_lib.so" },
+    { certificates: cert("Android Debug") },
+    { certificates: "" },
+  ]) assert.throws(() => checkApk({ ...valid, ...change }, opts, "app.cloudnotes.desktop"));
+});

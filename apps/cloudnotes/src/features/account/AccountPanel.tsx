@@ -3,6 +3,7 @@ import { useState } from "react";
 import { Devices, Users } from "./Administration";
 import { ServerBackups } from "./Backups";
 import { Authenticator, PersonalAccount } from "./PersonalAccount";
+import { PersonalMcp } from "./PersonalMcp";
 import { hint, usage, useWebAccount } from "./shared";
 
 export function AccountPanel() {
@@ -19,6 +20,7 @@ export function AccountPanel() {
           { key: "profile", label: "个人账号" },
           { key: "totp", label: "二次认证" },
           { key: "devices", label: "登录设备" },
+          { key: "mcp", label: "个人 MCP" },
           ...(user.admin ? [
             { key: "users", label: "用户管理" },
             { key: "backups", label: "服务器备份" },
@@ -27,6 +29,7 @@ export function AccountPanel() {
       {tab === "profile" && <PersonalAccount />}
       {tab === "totp" && <Authenticator />}
       {tab === "devices" && <Devices />}
+      {tab === "mcp" && <PersonalMcp />}
       {user.admin && tab === "users" && <Users />}
       {user.admin && tab === "backups" && <ServerBackups />}
     </div>

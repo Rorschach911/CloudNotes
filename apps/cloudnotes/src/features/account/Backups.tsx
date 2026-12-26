@@ -1,6 +1,8 @@
 import { Button, Input } from "@cloudnotes/ui";
 import { Download } from "lucide-react";
+import { remoteAddress } from "@/lib/connection";
 import { formatBytes, formatDateTime } from "@/lib/format";
+import { saveRemoteBackup } from "@/lib/remoteSave";
 import { webPost } from "@/lib/web";
 import { hint, row, section, useAction, useResource, useWebAccount } from "./shared";
 
@@ -111,10 +113,17 @@ function BackupPanel() {
                 <div className="text-sm">{formatDateTime(created_at)} · {formatBytes(size)}</div>
                 <div className={hint + " break-all"}>{name}</div>
               </div>
-              <a href={"/api/admin/backups/download/" + encodeURIComponent(name)} download={name}
-                className="inline-flex items-center gap-1 text-sm text-[var(--cn-accent)]">
-                <Download size={14} /> 下载
-              </a>
+              {remoteAddress() ? (
+                <Button size="sm" leftIcon={<Download size={14} />} disabled={blocked}
+                  onClick={() => void run(() => saveRemoteBackup(name, size), "已保存服务器备份。")}>
+                  下载
+                </Button>
+              ) : (
+                <a href={"/api/admin/backups/download/" + encodeURIComponent(name)} download={name}
+                  className="inline-flex items-center gap-1 text-sm text-[var(--cn-accent)]">
+                  <Download size={14} /> 下载
+                </a>
+              )}
             </div>
           ))}
         </>

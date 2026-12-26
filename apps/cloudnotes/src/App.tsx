@@ -2,6 +2,7 @@ import { ToastProvider, useToast } from "@cloudnotes/ui";
 import { Loader2 } from "lucide-react";
 import React, { useEffect } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
+import { ConnectionGate, SwitchConnection } from "@/features/connection/ConnectionGate";
 import { WebSession, useWebLock } from "@/features/lock/WebSession";
 import { LockScreen } from "@/features/lock/LockScreen";
 import { OnboardingWizard } from "@/features/lock/OnboardingWizard";
@@ -12,6 +13,7 @@ import { TrashModal } from "@/features/modals/TrashModal";
 import { WorkspaceModals } from "@/features/modals/WorkspaceModals";
 import { DesktopShell } from "@/layouts/desktop/DesktopShell";
 import { MobileShell } from "@/layouts/mobile/MobileShell";
+import { remoteAddress } from "@/lib/connection";
 import { emitPageBlocksSynced, flushAllEditors } from "@/lib/editorRegistry";
 import { useGlobalShortcuts, useResponsiveMobile, useThemeSync } from "@/lib/hooks";
 import {
@@ -84,6 +86,15 @@ function CloudNotesAppInner() {
     const setup = async () => {
       const fns = await Promise.all([
         onSecurityLockChanged((ev) => {
+          // Tray and global shortcuts still come from the native host. They must
+          // lock the selected server session, never copy local vault state into it.
+          if (remoteAddress()) {
+            const state = useSecurityStore.getState();
+            if (ev.lock_state !== "unlocked" && state.status?.lock_state === "unlocked") {
+              void state.lock(ev.lock_state === "deep_locked");
+            }
+            return;
+          }
           handleLockEvent(ev);
           if (ev.lock_state !== "unlocked") {
             clearAllDecryptedState();
@@ -195,6 +206,7 @@ function CloudNotesAppInner() {
           <>
             <p role="alert" className="text-sm text-[var(--cn-danger)]">{bootstrapError}</p>
             <button type="button" onClick={() => void refreshStatus()}>重试</button>
+            <SwitchConnection />
           </>
         ) : (
           <div role="status" className="flex items-center gap-2 text-sm text-[var(--cn-text-secondary)]">
@@ -272,12 +284,16 @@ class AppErrorBoundary extends React.Component<
   }
 }
 
+function ActiveClient() {
+  const app = <ToastProvider><CloudNotesAppInner /></ToastProvider>;
+  return isTauriRuntime() ? app : <WebSession>{app}</WebSession>;
+}
+
 export default function App() {
   useThemeSync();
-  const app = <ToastProvider><CloudNotesAppInner /></ToastProvider>;
   return (
     <AppErrorBoundary>
-      {isTauriRuntime() ? app : <WebSession>{app}</WebSession>}
+      <ConnectionGate><ActiveClient /></ConnectionGate>
     </AppErrorBoundary>
   );
 }

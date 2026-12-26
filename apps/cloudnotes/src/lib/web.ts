@@ -1,3 +1,4 @@
+import { bindRemoteSession, serverFetch } from "./connection";
 import type { AppError, ExportResult } from "@cloudnotes/shared-types";
 
 export interface WebUser {
@@ -25,6 +26,7 @@ let lifecycleChannel: BroadcastChannel | undefined;
 
 export function setWebSession(user: WebSessionUser | null) {
   sessionId = user?.session_id ?? null;
+  bindRemoteSession(sessionId);
 }
 
 // Only send lifecycle notifications to other tabs. Never broadcast user content or credentials.
@@ -45,7 +47,7 @@ export function watchWebSession(): () => void {
 const options: RequestInit = { mode: "same-origin", cache: "no-store", redirect: "error" };
 
 export async function readWebSession(): Promise<WebSessionUser | null> {
-  const response = await fetch("/api/session", options);
+  const response = await serverFetch("session", options);
   if (response.status === 401) return null;
   // A standalone Vite preview may serve index.html for missing endpoints.
   if (!response.ok || response.headers.get("content-type")?.includes("text/html")) {
@@ -93,7 +95,7 @@ async function webRequest<T>(path: string, method: "GET" | "POST", body?: unknow
     if (!expected) throw new Error("请重新登录。");
     headers["X-CloudNotes-Session"] = expected;
   }
-  const response = await fetch("/api/" + path, {
+  const response = await serverFetch(path, {
     ...options, method, headers, body: JSON.stringify(body),
   });
   const data = await response.json().catch(() => {
@@ -134,6 +136,11 @@ export async function downloadWebExport(cmd: string, input: unknown): Promise<Ex
   const { bytes_base64, ...result } = await webPost<ExportResult & { bytes_base64: string }>(
     "rpc/" + cmd, { input },
   );
+  if ("__TAURI_INTERNALS__" in window) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("remote_save_file", { name: result.output_path, bytesBase64: bytes_base64 });
+    return result;
+  }
   const data = atob(bytes_base64);
   const bytes = new Uint8Array(data.length);
   for (let i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i);

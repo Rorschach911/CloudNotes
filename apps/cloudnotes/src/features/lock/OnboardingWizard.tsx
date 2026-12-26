@@ -1,3 +1,4 @@
+import { SwitchConnection } from "@/features/connection/ConnectionGate";
 import type { PinFormat } from "@cloudnotes/shared-types";
 import { Badge, Button, Input, useToast } from "@cloudnotes/ui";
 import {
@@ -291,6 +292,7 @@ export function OnboardingWizard() {
             </div>
           )}
 
+          {step === 1 && <SwitchConnection />}
           {!isTauri && step === 1 && <div className="mb-4"><WebLogoutButton /></div>}
 
           {/* Progress Stepper */}

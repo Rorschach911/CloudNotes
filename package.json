@@ -10,6 +10,8 @@
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "tauri:dev": "pnpm --filter @cloudnotes/app tauri dev",
+    "android:apk": "node scripts/android-apk.mjs",
+    "android:test": "node --test apps/cloudnotes/src-tauri/mobile-bridges/native.test.mjs scripts/android-apk.test.mjs",
     "tauri:build": "pnpm --filter @cloudnotes/app tauri build"
   },
   "pnpm": {

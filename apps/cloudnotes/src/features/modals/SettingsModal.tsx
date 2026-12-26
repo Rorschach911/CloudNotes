@@ -1,3 +1,4 @@
+import { SwitchConnection } from "@/features/connection/ConnectionGate";
 import { NativeAuthenticator } from "@/features/lock/NativeAuthenticator";
 import { passwordRule, validPassword, validPin } from "@/lib/password";
 import type {
@@ -466,6 +467,7 @@ export function SettingsModal() {
       }
     >
       <div className="space-y-4">
+        <SwitchConnection />
         <Tabs
           activeKey={tab}
           className="flex-wrap"

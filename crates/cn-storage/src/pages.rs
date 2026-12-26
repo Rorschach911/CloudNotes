@@ -206,95 +206,101 @@ impl VaultDb {
 
     /// Create a new document or folder page, optionally cloning blocks from a template page.
     pub fn create_page(&self, input: &CreatePageInput, hlc_clock: &HlcClock) -> AppResult<PageMeta> {
-        self.with_tx(|tx| {
-            if let Some(ref pid) = input.parent_id {
-                let parent = load_page_meta_in_conn(tx, pid)?;
-                if parent.is_deleted {
-                    return Err(AppError::InvalidInput(format!(
-                        "cannot create page under deleted parent '{pid}'"
-                    )));
-                }
+        self.with_tx(|tx| Self::create_page_in_tx(tx, input, hlc_clock))
+    }
+
+    pub(crate) fn create_page_in_tx(
+        tx: &Transaction<'_>,
+        input: &CreatePageInput,
+        hlc_clock: &HlcClock,
+    ) -> AppResult<PageMeta> {
+        if let Some(ref pid) = input.parent_id {
+            let parent = load_page_meta_in_conn(tx, pid)?;
+            if parent.is_deleted {
+                return Err(AppError::InvalidInput(format!(
+                    "cannot create page under deleted parent '{pid}'"
+                )));
             }
+        }
 
-            let order_key = if let Some(ref after_id) = input.after_page_id {
-                let prev_key: Option<String> = tx
-                    .query_row(
-                        "SELECT order_key FROM pages WHERE id = ?1 AND is_deleted = 0",
-                        params![after_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(map_sql_err)?;
-                match prev_key {
-                    Some(pk) => {
-                        let next_key =
-                            query_next_sibling_order_key(tx, input.parent_id.as_deref(), &pk)?;
-                        key_between(Some(&pk), next_key.as_deref(), hlc_clock.device_id())
-                    }
-                    None => {
-                        let last = query_last_sibling_order_key(tx, input.parent_id.as_deref())?;
-                        key_between(last.as_deref(), None, hlc_clock.device_id())
-                    }
-                }
-            } else {
-                let last = query_last_sibling_order_key(tx, input.parent_id.as_deref())?;
-                key_between(last.as_deref(), None, hlc_clock.device_id())
-            };
-
-            let id = new_id();
-            let now = now_ms();
-            let hlc = hlc_clock.tick();
-            let page_props = PageProps::default();
-            let page_props_json = serde_json::to_string(&page_props)?;
-            let is_template = input.is_template.unwrap_or(false);
-
-            tx.execute(
-                r#"
-                INSERT INTO pages (
-                    id, parent_id, order_key, node_type, title, icon, cover_json,
-                    page_props_json, is_favorite, is_template, is_node_locked,
-                    node_lock_meta_json, is_deleted, deleted_at, created_at, updated_at, hlc
+        let order_key = if let Some(ref after_id) = input.after_page_id {
+            let prev_key: Option<String> = tx
+                .query_row(
+                    "SELECT order_key FROM pages WHERE id = ?1 AND is_deleted = 0",
+                    params![after_id],
+                    |r| r.get(0),
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, 0, ?8, 0, NULL, 0, NULL, ?9, ?9, ?10)
-                "#,
-                params![
-                    id,
-                    input.parent_id,
-                    order_key,
-                    input.node_type.as_str(),
-                    input.title,
-                    input.icon,
-                    page_props_json,
-                    i64::from(is_template),
-                    now,
-                    hlc,
-                ],
-            )
-            .map_err(map_sql_err)?;
-
-            upsert_fts_entry(tx, &id, &id, ENTITY_PAGE_TITLE, &input.title)?;
-
-            let meta = load_page_meta_in_conn(tx, &id)?;
-            let payload_json = serde_json::to_string(&meta)?;
-            insert_sync_op(
-                tx,
-                &hlc,
-                hlc_clock.device_id(),
-                "page",
-                &id,
-                "upsert",
-                None,
-                &payload_json,
-                now,
-            )?;
-
-            // Clone template blocks if template_id is provided
-            if let Some(ref template_id) = input.template_id {
-                clone_template_blocks(tx, template_id, &id, hlc_clock, now)?;
+                .optional()
+                .map_err(map_sql_err)?;
+            match prev_key {
+                Some(pk) => {
+                    let next_key =
+                        query_next_sibling_order_key(tx, input.parent_id.as_deref(), &pk)?;
+                    key_between(Some(&pk), next_key.as_deref(), hlc_clock.device_id())
+                }
+                None => {
+                    let last = query_last_sibling_order_key(tx, input.parent_id.as_deref())?;
+                    key_between(last.as_deref(), None, hlc_clock.device_id())
+                }
             }
+        } else {
+            let last = query_last_sibling_order_key(tx, input.parent_id.as_deref())?;
+            key_between(last.as_deref(), None, hlc_clock.device_id())
+        };
 
-            Ok(meta)
-        })
+        let id = new_id();
+        let now = now_ms();
+        let hlc = hlc_clock.tick();
+        let page_props = PageProps::default();
+        let page_props_json = serde_json::to_string(&page_props)?;
+        let is_template = input.is_template.unwrap_or(false);
+
+        tx.execute(
+            r#"
+            INSERT INTO pages (
+                id, parent_id, order_key, node_type, title, icon, cover_json,
+                page_props_json, is_favorite, is_template, is_node_locked,
+                node_lock_meta_json, is_deleted, deleted_at, created_at, updated_at, hlc
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, 0, ?8, 0, NULL, 0, NULL, ?9, ?9, ?10)
+            "#,
+            params![
+                id,
+                input.parent_id,
+                order_key,
+                input.node_type.as_str(),
+                input.title,
+                input.icon,
+                page_props_json,
+                i64::from(is_template),
+                now,
+                hlc,
+            ],
+        )
+        .map_err(map_sql_err)?;
+
+        upsert_fts_entry(tx, &id, &id, ENTITY_PAGE_TITLE, &input.title)?;
+
+        let meta = load_page_meta_in_conn(tx, &id)?;
+        let payload_json = serde_json::to_string(&meta)?;
+        insert_sync_op(
+            tx,
+            &hlc,
+            hlc_clock.device_id(),
+            "page",
+            &id,
+            "upsert",
+            None,
+            &payload_json,
+            now,
+        )?;
+
+        // Clone template blocks if template_id is provided
+        if let Some(ref template_id) = input.template_id {
+            clone_template_blocks(tx, template_id, &id, hlc_clock, now)?;
+        }
+
+        Ok(meta)
     }
 
     /// Move/reparent a page using Base62 fractional indexing.

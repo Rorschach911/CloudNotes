@@ -26,10 +26,12 @@ export function registerEditor(entry: RegisteredEditor): () => void {
  * Flushes every currently mounted BlockEditor instance sequentially/concurrently.
  * Called on tab switch, window blur, workspace switch, and BEFORE `lock_client`.
  */
-export async function flushAllEditors(): Promise<void> {
+export async function flushAllEditors(strict = false): Promise<void> {
   const handles = Array.from(editorMap.values()).map((entry) => entry.handle);
   if (handles.length === 0) return;
-  await Promise.allSettled(handles.map((h) => h.flushNow()));
+  const saving = handles.map((h) => h.flushNow());
+  if (strict) await Promise.all(saving);
+  else await Promise.allSettled(saving);
 }
 
 export function focusBlockInPane(

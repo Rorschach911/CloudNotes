@@ -54,6 +54,7 @@ import type {
   WorkspaceSummary,
 } from "@cloudnotes/shared-types";
 import { downloadWebExport, fileBase64, webPost } from "./web";
+import { nativeShell, remoteAddress, remoteBlob } from "./connection";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
@@ -144,8 +145,9 @@ export interface WorkspaceSwitchedEvent {
 // Runtime Detection, Blob URL Resolution & Error Formatting
 // ============================================================================
 
+/** Whether commands use the local vault. In connected mode the bundled UI uses the Web API. */
 export function isTauriRuntime(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  return nativeShell() && !remoteAddress();
 }
 
 /**
@@ -155,15 +157,16 @@ export function isTauriRuntime(): boolean {
  */
 export function resolveBlobUrl(uri: string): string {
   if (!uri) return uri;
+  if (remoteAddress()) return remoteBlob(uri);
   if (!isTauriRuntime()) {
     return uri.replace(/^(?:cn-blob:\/\/localhost|http:\/\/cn-blob\.localhost)\//, "/api/blob/");
   }
   if (
     typeof navigator !== "undefined" &&
-    navigator.userAgent.includes("Windows") &&
+    /Windows|Android/.test(navigator.userAgent) &&
     uri.startsWith("cn-blob://localhost/")
   ) {
-    return `http://cn-blob.localhost/${uri.slice("cn-blob://localhost/".length)}`;
+    return `${window.location.protocol}//cn-blob.localhost/${uri.slice("cn-blob://localhost/".length)}`;
   }
   return uri;
 }
@@ -655,7 +658,8 @@ async function safeListen<T>(
   event: string,
   handler: (payload: T) => void,
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) {
+  if (!isTauriRuntime() && !(remoteAddress() &&
+    (event === "security:lock_changed" || event === "ui:open_quick_capture"))) {
     return () => {};
   }
   return listen<T>(event, (ev) => handler(ev.payload));

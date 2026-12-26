@@ -36,3 +36,19 @@ temp_external/
 /.cloudnotes-web/
 /secrets/
 /data/
+
+cloudnotes.env
+
+# Reproducible local native projects, including local signing configuration
+/apps/cloudnotes/src-tauri/gen/android/
+/apps/cloudnotes/src-tauri/gen/apple/
+
+# Android packages, private signing material and local SDK paths
+*.apk
+*.aab
+*.keystore
+*.jks
+*.p12
+*.pfx
+keystore.properties
+local.properties

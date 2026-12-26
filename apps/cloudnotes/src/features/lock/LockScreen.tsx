@@ -1,3 +1,4 @@
+import { SwitchConnection } from "@/features/connection/ConnectionGate";
 import type { QuickCaptureTarget } from "@cloudnotes/shared-types";
 import { Badge, Button, Input, useToast } from "@cloudnotes/ui";
 import {
@@ -614,6 +615,7 @@ export function LockScreen() {
             </div>
           </form>
         )}
+        <SwitchConnection />
         {!isTauri && <div className="mt-4 border-t border-[var(--cn-border)] pt-3"><WebLogoutButton /></div>}
       </div>
 

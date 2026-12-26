@@ -1,0 +1,83 @@
+name: CloudNotes Android APK
+
+on:
+  push:
+    branches: ['build/android-apk']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudnotes-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Build and verify ARM64 APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NDK_VERSION: '28.2.13676358'
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+      CARGO_BUILD_JOBS: '3'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install locked dependencies and check the mobile build scripts
+        run: |
+          npm install -g pnpm@10.6.5 --registry=https://registry.npmjs.org
+          pnpm install --frozen-lockfile --registry=https://registry.npmjs.org
+          node --test apps/cloudnotes/src-tauri/mobile-bridges/native.test.mjs scripts/android-apk.test.mjs
+          pnpm --filter @cloudnotes/app typecheck
+      - name: Set up Rust and the Android toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update --target aarch64-linux-android
+          rustup default stable
+          sdkmanager --install 'platforms;android-37' 'build-tools;36.0.0' "ndk;$NDK_VERSION"
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$bin/aarch64-linux-android24-clang"
+          echo "$bin" >> "$GITHUB_PATH"
+          {
+            echo "NDK_HOME=$ndk"
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "ANDROID_NDK_ROOT=$ndk"
+            echo "CC_aarch64_linux_android=$bin/aarch64-linux-android24-clang"
+            echo "CXX_aarch64_linux_android=$bin/aarch64-linux-android24-clang++"
+            echo "AR_aarch64_linux_android=$bin/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang"
+          } >> "$GITHUB_ENV"
+      - name: Package the bundled app with a temporary test signature
+        run: |
+          node scripts/android-apk.mjs --mode debug --targets aarch64
+          cd target/mobile/android
+          sha256sum -c ./*.apk.sha256
+          {
+            echo '### Android ARM64 test APK'
+            echo 'This run uses a new test signing key. Future builds cannot update this installation in place. Back up local notes before uninstalling.'
+            echo
+            echo '~~~'
+            cat ./*.apk.sha256
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the verified APK and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CloudNotes-Android-arm64-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            target/mobile/android/*.apk
+            target/mobile/android/*.apk.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

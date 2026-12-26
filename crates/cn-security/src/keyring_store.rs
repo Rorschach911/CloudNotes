@@ -5,9 +5,9 @@ use std::collections::HashMap;
 #[cfg(feature = "os-keyring")]
 use std::path::Path;
 
-#[cfg(feature = "os-keyring")]
+#[cfg(all(feature = "os-keyring", not(target_os = "android")))]
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-#[cfg(feature = "os-keyring")]
+#[cfg(all(feature = "os-keyring", not(target_os = "android")))]
 use cn_core::AppError;
 use cn_core::AppResult;
 use parking_lot::RwLock;
@@ -64,7 +64,13 @@ impl OsKeyringStore {
     }
 }
 
-#[cfg(feature = "os-keyring")]
+// The keyring crate uses its in-memory mock on Android. Use the application Keystore
+// bridge there so the metadata authentication key survives process restarts.
+#[cfg(all(feature = "os-keyring", target_os = "android"))]
+#[path = "android_keyring.rs"]
+mod android;
+
+#[cfg(all(feature = "os-keyring", not(target_os = "android")))]
 impl CredentialStore for OsKeyringStore {
     fn set_secret(&self, account: &str, secret: &[u8]) -> AppResult<()> {
         let entry = keyring::Entry::new(&self.service_name, account)

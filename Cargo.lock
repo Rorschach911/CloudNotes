@@ -788,6 +788,7 @@ dependencies = [
 name = "cloudnotes-tauri"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "cn-core",
  "cn-crypto",
@@ -801,6 +802,7 @@ dependencies = [
  "mime_guess",
  "parking_lot",
  "percent-encoding",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "specta",
@@ -809,6 +811,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-clipboard-manager",
  "tauri-plugin-dialog",
+ "tauri-plugin-fs",
  "tauri-plugin-global-shortcut",
  "tauri-plugin-opener",
  "tauri-specta",
@@ -816,6 +819,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -919,7 +923,9 @@ dependencies = [
  "cn-crypto",
  "hex",
  "hmac",
+ "jni",
  "keyring",
+ "ndk-context",
  "parking_lot",
  "rand 0.8.8",
  "serde",

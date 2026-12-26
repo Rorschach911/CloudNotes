@@ -311,6 +311,7 @@ pub fn setup_global_shortcuts(app: &AppHandle, core: Arc<AppCoreService>) {
     });
 }
 
+#[cfg(desktop)]
 fn show_and_focus_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -319,6 +320,7 @@ fn show_and_focus_main(app: &AppHandle) {
     }
 }
 
+#[cfg(desktop)]
 fn toggle_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         if window.is_visible().unwrap_or(false) {

@@ -1,5 +1,6 @@
 //! CloudNotes application service shared by the Tauri and Web hosts.
 
+mod starter;
 mod web_credentials;
 
 use std::collections::{HashMap, HashSet};
@@ -444,37 +445,8 @@ impl AppCoreService {
             .write()
             .set_active_workspace(Some(ws.id.clone()))?;
 
-        // Seed a helpful welcome page in the first workspace.
-        let (db, _, _) = self.get_or_open_db(&ws.id)?;
-        let welcome_page = db.create_page(
-            &CreatePageInput {
-                workspace_id: ws.id.clone(),
-                parent_id: None,
-                after_page_id: None,
-                node_type: NodeType::Document,
-                title: "欢迎使用 CloudNotes".to_string(),
-                icon: Some("🔐".to_string()),
-                template_id: None,
-                is_template: Some(false),
-            },
-            &self.hlc_clock,
-        )?;
-        let welcome_blocks = vec![
-            BlockMutation::UpsertBlock {
-                id: new_id(),
-                parent_id: None,
-                order_key: key_between(None, None, self.hlc_clock.device_id()),
-                block_type: "callout".to_string(),
-                props_json: serde_json::json!({ "icon": "🛡️", "bgColor": "blue" }).to_string(),
-                content_json: serde_json::json!([{
-                    "type": "text",
-                    "text": "你的工作空间已启用默认全库加密（SQLCipher + AES-256-GCM 分块附件）。输入 / 唤起斜杠菜单，输入 [[ 插入页面双链。"
-                }])
-                .to_string(),
-                plain_text: "你的工作空间已启用默认全库加密（SQLCipher + AES-256-GCM 分块附件）。输入 / 唤起斜杠菜单，输入 [[ 插入页面双链。".to_string(),
-            },
-        ];
-        let _ = db.apply_block_mutations(&welcome_page.id, &welcome_blocks, &self.hlc_clock);
+        // A failed tutorial write must never prevent users receiving their recovery words.
+        let _ = self.install_guides(true);
 
         let status = self.get_security_status();
         Ok(InitMasterSecurityResult {
@@ -501,7 +473,7 @@ impl AppCoreService {
         if let Ok(pw) = self.security.get_cached_master_password() {
             let _ = self.load_recovery_words_with_password(&pw);
         }
-        let _ = self.drain_blind_captures_into_active_workspace();
+        self.after_unlock();
         Ok(status)
     }
 
@@ -511,7 +483,7 @@ impl AppCoreService {
             .security
             .unlock_with_password(master_password, &metas)?;
         let _ = self.load_recovery_words_with_password(master_password);
-        let _ = self.drain_blind_captures_into_active_workspace();
+        self.after_unlock();
         Ok(status)
     }
 
@@ -521,7 +493,7 @@ impl AppCoreService {
         if let Ok(pw) = self.security.get_cached_master_password() {
             let _ = self.load_recovery_words_with_password(&pw);
         }
-        let _ = self.drain_blind_captures_into_active_workspace();
+        self.after_unlock();
         Ok(status)
     }
 
@@ -537,7 +509,7 @@ impl AppCoreService {
         )?;
         self.save_vault_metas(&updated_metas)?;
         self.persist_recovery_envelope(&input.new_master_password, &input.mnemonic_words)?;
-        let _ = self.drain_blind_captures_into_active_workspace();
+        self.after_unlock();
         Ok(status)
     }
 

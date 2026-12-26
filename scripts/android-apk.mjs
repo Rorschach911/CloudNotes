@@ -1,0 +1,173 @@
+// Build the same self-contained APK for both modes. Only the signing key differs.
+import { spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
+  readdirSync, renameSync, rmSync, statSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+const script = fileURLToPath(import.meta.url);
+const sourceRoot = resolve(dirname(script), "..");
+const abis = new Map([
+  ["aarch64", "arm64-v8a"], ["armv7", "armeabi-v7a"], ["i686", "x86"], ["x86_64", "x86_64"],
+]);
+const usage = "node scripts/android-apk.mjs [--mode debug|release] [--targets aarch64,armv7,i686,x86_64] [--out-dir target/mobile/android]";
+
+export function options(args) {
+  const { values } = parseArgs({ args, options: {
+    mode: { type: "string", default: "debug" },
+    targets: { type: "string", default: "aarch64" },
+    "out-dir": { type: "string", default: "target/mobile/android" },
+  } });
+  const targets = values.targets.split(",").map((target) => target.trim());
+  if (!["debug", "release"].includes(values.mode) || !values["out-dir"].trim()
+      || targets.some((target) => !abis.has(target)) || new Set(targets).size !== targets.length) {
+    throw new Error(usage);
+  }
+  return { mode: values.mode, targets, out: resolve(values["out-dir"]) };
+}
+
+function signingKey(mode, env) {
+  if (mode === "debug") {
+    const password = randomBytes(24).toString("hex");
+    return { alias: "androiddebugkey", password, keyPassword: password };
+  }
+  const { ANDROID_KEYSTORE_PATH: path, ANDROID_KEYSTORE_BASE64: data,
+    ANDROID_KEY_ALIAS: alias, ANDROID_KEYSTORE_PASSWORD: password, ANDROID_KEY_PASSWORD } = env;
+  if (Boolean(path) === Boolean(data) || !alias?.trim() || !password) {
+    throw new Error("Release requires ANDROID_KEY_ALIAS, ANDROID_KEYSTORE_PASSWORD and exactly one of ANDROID_KEYSTORE_PATH or ANDROID_KEYSTORE_BASE64.");
+  }
+  const key = { alias, password, keyPassword: ANDROID_KEY_PASSWORD || password };
+  if (path) {
+    if (!existsSync(path) || !statSync(path).isFile()) throw new Error("Cannot read ANDROID_KEYSTORE_PATH.");
+    key.path = resolve(path);
+  } else {
+    const encoded = data.replace(/\s+/g, "");
+    key.bytes = Buffer.from(encoded, "base64");
+    if (!key.bytes.length || key.bytes.toString("base64") !== encoded) throw new Error("Invalid ANDROID_KEYSTORE_BASE64.");
+  }
+  return key;
+}
+
+function toolchain(env) {
+  const sdk = env.ANDROID_HOME || env.ANDROID_SDK_ROOT;
+  if (!sdk || !existsSync(join(sdk, "build-tools")) || !env.JAVA_HOME || !env.NDK_HOME) {
+    throw new Error("Set JAVA_HOME, ANDROID_HOME and NDK_HOME and install Android SDK Build Tools 35 or newer.");
+  }
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const bin = (base, name) => join(base, name + ext);
+  const javaBin = join(env.JAVA_HOME, "bin");
+  const root = join(sdk, "build-tools");
+  const versions = readdirSync(root).filter((v) => /^\d+\.\d+\.\d+$/.test(v) && parseInt(v, 10) >= 35)
+    .sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+  for (const version of versions) {
+    const path = join(root, version);
+    const tools = { java: bin(javaBin, "java"), keytool: bin(javaBin, "keytool"),
+      jar: bin(javaBin, "jar"), aapt: bin(path, "aapt"), align: bin(path, "zipalign"),
+      signer: join(path, "lib/apksigner.jar") };
+    if (Object.values(tools).every(existsSync) && existsSync(join(env.NDK_HOME, "toolchains/llvm"))) return tools;
+  }
+  throw new Error("Missing JDK, NDK or Android SDK Build Tools 35+ including apksigner, zipalign and aapt.");
+}
+
+function run(executable, args, env, showLog = false) {
+  const result = spawnSync(executable, args, {
+    stdio: showLog ? "inherit" : ["ignore", "pipe", "pipe"], env, encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  // Signing tools may include keystore locations or aliases in diagnostics.
+  if (result.status !== 0) throw new Error("Android " + (showLog ? "build" : basename(executable) + " " + (args[0] === "-jar" ? args[2] : args[0])) + " failed. Check the toolchain and signing configuration.");
+  return result.stdout;
+}
+
+export function checkApk({ metadata, files, certificates }, { mode, targets }, identifier) {
+  if (!metadata.includes("package: name='" + identifier + "'") || !metadata.includes("android.permission.INTERNET")
+      || metadata.includes("application-debuggable")) throw new Error("Unexpected Android package ID, network permission or debug mode.");
+  const libraries = [...files.matchAll(/^lib\/([^/]+)\/libcloudnotes_tauri_lib\.so\r?$/gm)].map((match) => match[1]);
+  if (libraries.length !== targets.length || !targets.every((target) => libraries.includes(abis.get(target)))) {
+    throw new Error("APK does not contain the selected native architectures.");
+  }
+  const debug = /CN\s*=\s*Android Debug(?:,|\s*$)/im.test(certificates);
+  if (debug !== (mode === "debug") || !/Signer #1 certificate SHA-256 digest: [a-f0-9]{64}/i.test(certificates)) {
+    throw new Error("APK signer does not match the requested signing mode.");
+  }
+}
+
+export function build(options, env = process.env, root = sourceRoot, exec = run) {
+  const { mode, targets, out } = options;
+  const key = signingKey(mode, env);
+  const tools = toolchain(env);
+  const tauri = join(root, "apps/cloudnotes/src-tauri");
+  const config = JSON.parse(readFileSync(join(tauri, "tauri.conf.json"), "utf8"));
+  const clean = Object.fromEntries(Object.entries(env).filter(([name]) =>
+    !/^(ANDROID_KEY|TAURI_SIGNING_|GITHUB_TOKEN$|GH_TOKEN$)/i.test(name)));
+  clean.ANDROID_HOME ||= env.ANDROID_SDK_ROOT;
+  // Tauri's universal flavor packages just the requested --target list. Keep
+  // existing artifacts out of the candidate set, even on incremental builds.
+  const release = join(tauri, "gen/android/app/build/outputs/apk/universal/release");
+  const candidates = () => existsSync(release)
+    ? readdirSync(release).filter((name) => name.endsWith("-unsigned.apk")).map((name) => join(release, name))
+    : [];
+  const before = new Map(candidates().map((path) => [path, lstatSync(path, { bigint: true }).ctimeNs]));
+  const fresh = () => candidates().filter((path) => {
+    const stat = lstatSync(path, { bigint: true });
+    return stat.isFile() && stat.ctimeNs !== before.get(path);
+  });
+  const work = mkdtempSync(join(tmpdir(), "cloudnotes-apk-"));
+  try {
+    const flags = ["--config", JSON.stringify({ build: { devUrl: null } }), "--apk", "--target", ...targets];
+    exec(process.execPath, [join(tauri, "mobile-bridges/native.mjs"), "android", "build", ...flags], clean, true);
+    const unsigned = fresh();
+    if (unsigned.length !== 1) throw new Error("Expected one newly built unsigned universal APK. Clean the generated Android Gradle build and retry.");
+    const aligned = join(work, "aligned.apk");
+    const signed = join(work, "signed.apk");
+    exec(tools.align, ["-P", "16", "4", unsigned[0], aligned], clean);
+    const store = key.path || join(work, "signing.keystore");
+    const signingEnv = { ...clean, CN_STORE_PASS: key.password, CN_KEY_PASS: key.keyPassword };
+    if (mode === "debug") {
+      exec(tools.keytool, ["-genkeypair", "-noprompt", "-alias", key.alias, "-keystore", store,
+        "-storepass:env", "CN_STORE_PASS", "-keypass:env", "CN_KEY_PASS", "-keyalg", "RSA",
+        "-keysize", "2048", "-validity", "10950", "-dname", "CN=Android Debug,O=Android,C=US"], signingEnv);
+    } else if (key.bytes) {
+      writeFileSync(store, key.bytes, { flag: "wx", mode: 0o600 });
+    }
+    exec(tools.java, ["-jar", tools.signer, "sign", "--ks", store, "--ks-key-alias", key.alias,
+      "--ks-pass", "env:CN_STORE_PASS", "--key-pass", "env:CN_KEY_PASS", "--out", signed, aligned], signingEnv);
+    const certificates = exec(tools.java, ["-jar", tools.signer, "verify", "--print-certs", signed], clean);
+    exec(tools.align, ["-c", "-P", "16", "4", signed], clean);
+    const metadata = exec(tools.aapt, ["dump", "badging", signed], clean);
+    const files = exec(tools.jar, ["tf", signed], clean);
+    checkApk({ metadata, files, certificates }, options, config.identifier);
+
+    const name = "CloudNotes-" + config.version + "-android-" + targets.join("-") + "-" + mode + ".apk";
+    const digest = createHash("sha256").update(readFileSync(signed)).digest("hex");
+    mkdirSync(out, { recursive: true });
+    const staging = mkdtempSync(join(out, ".verified-"));
+    try {
+      copyFileSync(signed, join(staging, name));
+      writeFileSync(join(staging, name + ".sha256"), digest + "  " + name + "\n");
+      for (const file of [name, name + ".sha256"]) renameSync(join(staging, file), join(out, file));
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
+    return join(out, name);
+  } finally {
+    key.bytes?.fill(0);
+    rmSync(work, { recursive: true, force: true });
+    for (const path of fresh()) rmSync(path, { force: true });
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === script) {
+  try {
+    if (process.argv.includes("--help")) console.log(usage);
+    else console.log("Verified APK", build(options(process.argv.slice(2))));
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}

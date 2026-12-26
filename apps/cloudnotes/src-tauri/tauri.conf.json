@@ -26,7 +26,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' cn-blob: http://cn-blob.localhost; img-src 'self' data: blob: cn-blob: http://cn-blob.localhost; media-src 'self' blob: cn-blob: http: https:; frame-src 'self' cn-blob: http://cn-blob.localhost https://player.bilibili.com https://www.youtube-nocookie.com https://player.vimeo.com; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; font-src 'self' data:;"
+      "csp": "default-src 'self' cn-blob: http://cn-blob.localhost https://cn-blob.localhost cn-remote: http://cn-remote.localhost https://cn-remote.localhost; img-src 'self' data: blob: cn-blob: http://cn-blob.localhost https://cn-blob.localhost cn-remote: http://cn-remote.localhost https://cn-remote.localhost; media-src 'self' blob: cn-remote: cn-blob: http: https:; frame-src 'self' cn-blob: http://cn-blob.localhost https://cn-blob.localhost cn-remote: http://cn-remote.localhost https://cn-remote.localhost https://player.bilibili.com https://www.youtube-nocookie.com https://player.vimeo.com; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; font-src 'self' data:;"
     }
   },
   "bundle": {

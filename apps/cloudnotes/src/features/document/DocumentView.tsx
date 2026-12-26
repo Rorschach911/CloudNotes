@@ -76,7 +76,7 @@ export interface DocumentViewProps {
 }
 
 function renderWebPdf(src: string) {
-  return src.startsWith("/api/blob/") ? <PdfCanvasReader blobUrl={src} /> : null;
+  return /^(?:\/api\/blob\/|cn-remote:\/\/localhost\/|https?:\/\/cn-remote\.localhost\/)/.test(src) ? <PdfCanvasReader blobUrl={src} /> : null;
 }
 
 const DEFAULT_PAGE_PROPS: PageProps = {
