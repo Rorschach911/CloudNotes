@@ -9,7 +9,7 @@ function baseUrl(value) {
       || url.href.includes("?") || !url.pathname.endsWith("/")) {
     throw new Error("Set CLOUDNOTES_UPDATE_BASE_URL to an HTTPS update directory ending in /");
   }
-  return url.href;
+  return url;
 }
 
 // CI passes presence flags only. Actual secrets are scoped to the signing steps.
@@ -28,7 +28,7 @@ export function releasePreflight(platform, env) {
 }
 
 export function releaseConfig(platform, env) {
-  const endpoints = [baseUrl(env.CLOUDNOTES_UPDATE_BASE_URL) + "{{target}}-{{arch}}.json"];
+  const endpoints = [baseUrl(env.CLOUDNOTES_UPDATE_BASE_URL).href + "{{target}}-{{arch}}.json"];
   const pubkey = env.CLOUDNOTES_UPDATER_PUBLIC_KEY?.trim() ?? "";
   const decoded = Buffer.from(pubkey, "base64");
   const [comment, key] = decoded.toString().split(/\r?\n/);
@@ -70,8 +70,12 @@ export function stageDesktop(platform, dir, output, version, base) {
   if (!trusted?.split("\t").includes("version:" + version)) {
     throw new Error("No matching signed version in the updater signature");
   }
-  const asset = "v" + version + "/" + basename(installer);
-  const url = new URL(asset, baseUrl(base)).href;
+  // Only manifests follow GitHub's latest release. Pin each installer to its signed tag.
+  const feed = baseUrl(base);
+  const github = feed.origin === "https://github.com"
+    && /^\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/releases\/latest\/download\/$/.test(feed.pathname);
+  const asset = "v" + version + "/" + encodeURIComponent(basename(installer));
+  const url = new URL(github ? "../../download/" + asset : asset, feed).href;
   const targetDir = join(output, "v" + version);
   if (existsSync(output)) throw new Error("Use an empty staging location for this build");
   mkdirSync(targetDir, { recursive: true });

@@ -52,25 +52,30 @@ test("signed builds require a pinned public key and HTTPS update directory", () 
 });
 
 for (const platform of ["win32", "darwin"]) {
-  test(platform + " stages version-specific updater artifacts and excludes build secrets", (t) => {
+  const mac = platform === "darwin";
+  const keys = mac ? ["darwin-aarch64", "darwin-x86_64"] : ["windows-x86_64"];
+  function prepareBundle(t, prefix = "CloudNotes") {
     const root = mkdtempSync(join(tmpdir(), "cloudnotes-installer-"));
     t.after(() => rmSync(root, { recursive: true, force: true }));
-    const mac = platform === "darwin";
     const dir = join(root, mac ? "macos" : "nsis");
     mkdirSync(dir);
     if (mac) {
       mkdirSync(join(root, "dmg"));
       writeFileSync(join(root, "dmg/cloudnotes.dmg"), "fixture");
     }
-    const name = mac ? "CloudNotes.app.tar.gz" : "CloudNotes-setup.exe";
+    const name = prefix + (mac ? ".app.tar.gz" : "-setup.exe");
     writeFileSync(join(dir, name), "fixture");
     const sig = Buffer.from("trusted comment: timestamp:0\tversion:1.0.1").toString("base64");
     writeFileSync(join(dir, name + ".sig"), sig);
-    const out = join(root, "release");
+    return { root, name, sig, out: join(root, "release") };
+  }
+
+  test(platform + " stages version-specific updater artifacts and excludes build secrets", (t) => {
+    const { root, name, sig, out } = prepareBundle(t);
     const stage = (version) => stageDesktop(platform, root, out, version, env.CLOUDNOTES_UPDATE_BASE_URL);
     assert.throws(() => stage("1.0.0"), /matching signed version/);
     stage("1.0.1");
-    for (const key of mac ? ["darwin-aarch64", "darwin-x86_64"] : ["windows-x86_64"]) {
+    for (const key of keys) {
       const feed = JSON.parse(readFileSync(join(out, key + ".json"), "utf8"));
       assert.equal(feed.version, "1.0.1");
       assert.equal(feed.platforms[key].signature, sig);
@@ -78,4 +83,44 @@ for (const platform of ["win32", "darwin"]) {
     }
     assert.throws(() => stage("1.0.1"), /empty staging/);
   });
+
+  test(platform + " reads latest GitHub manifests and pins downloads to the signed tag", (t) => {
+    const base = "https://github.com/Example-Org/CloudNotes.app/releases/latest/download/";
+    const config = releaseConfig(platform, { ...env, CLOUDNOTES_UPDATE_BASE_URL: base });
+    assert.deepEqual(config.plugins.updater.endpoints, [base + "{{target}}-{{arch}}.json"]);
+    const { root, name, sig, out } = prepareBundle(t, "笔记 #1+50%");
+    assert.throws(() => stageDesktop(platform, root, out, "1.0.1-rc.1", base), /stable version/);
+    assert.throws(() => stageDesktop(platform, root, out, "1.0.2", base), /matching signed version/);
+    stageDesktop(platform, root, out, "1.0.1", base);
+    const expected = "https://github.com/Example-Org/CloudNotes.app/releases/download/v1.0.1/"
+      + "%E7%AC%94%E8%AE%B0%20%231%2B50%25" + (mac ? ".app.tar.gz" : "-setup.exe");
+    for (const key of keys) {
+      const feed = JSON.parse(readFileSync(join(out, key + ".json"), "utf8"));
+      assert.deepEqual(feed, { version: "1.0.1", platforms: { [key]: { signature: sig, url: expected } } });
+    }
+    assert.equal(readFileSync(join(out, "v1.0.1", name + ".sig"), "utf8"), sig);
+  });
 }
+
+test("only a GitHub repository's exact latest release directory uses tag downloads", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "cloudnotes-feed-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "nsis"));
+  const path = join(root, "nsis", "app #1-setup.exe");
+  writeFileSync(path, "fixture");
+  writeFileSync(path + ".sig", Buffer.from("trusted comment: timestamp:0\tversion:2.0.0").toString("base64"));
+  const directories = [
+    "https://github.com.example.org/a/b/releases/latest/download/",
+    "https://github.com:8443/a/b/releases/latest/download/",
+    "https://github.com/a/b/extra/releases/latest/download/",
+    "https://github.com/a/b/releases/latest/download/subdir/",
+    "https://github.com/a/b/releases/download/",
+  ];
+  for (const [index, base] of directories.entries()) {
+    const out = join(root, String(index));
+    stageDesktop("win32", root, out, "2.0.0", base);
+    const key = "windows-x86_64";
+    const feed = JSON.parse(readFileSync(join(out, key + ".json"), "utf8"));
+    assert.equal(feed.platforms[key].url, base + "v2.0.0/app%20%231-setup.exe");
+  }
+});

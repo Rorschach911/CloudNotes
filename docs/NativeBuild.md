@@ -37,7 +37,19 @@ pnpm tauri:build --ci --bundles nsis,msi -- --locked
 | Windows | 变量 `WINDOWS_CERTIFICATE_THUMBPRINT`，Secrets `WINDOWS_CERTIFICATE_BASE64`（PFX）、`WINDOWS_CERTIFICATE_PASSWORD` |
 | macOS | 变量 `APPLE_SIGNING_IDENTITY`、`APPLE_TEAM_ID`，Secrets `APPLE_CERTIFICATE`（Base64 P12）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_PASSWORD`（应用专用密码） |
 
-发布前提升 `tauri.conf.json` 的版本号。保留两个产物目录的相对结构，先部署版本目录，再上线各平台 JSON。已配置更新的客户端在「外观与存储」中可以检查新版、选择启动时自动检查。确认安装后，客户端会校验下载包签名和签名中绑定的版本，保存编辑器内容，再启动安装和重启。未签名构建不请求更新服务。
+构建正式版前，将 `tauri.conf.json` 的版本号提升到新的稳定版本（例如 `0.1.1`），并按所选更新源设置 `CLOUDNOTES_UPDATE_BASE_URL`。更新地址和公钥会写入客户端。
+
+#### 用 GitHub Releases 托管更新
+
+1. 本仓库填写 `https://github.com/Rorschach911/CloudNotes/releases/latest/download/`。使用其他公开仓库时替换所有者和仓库名，保留末尾斜杠。
+2. 签名工作流通过后，在同一仓库创建正式发布草稿，标签为 `v` 加已签名版本号（例如 `v0.1.1`）。从两个平台的 Actions 产物中取出 `v0.1.1/` 下的安装包、更新包和 `.sig` 文件，以及根目录的 `windows-x86_64.json`、`darwin-aarch64.json`、`darwin-x86_64.json`，作为单独的发布附件上传。保持文件原名，无需上传目录或整个 Actions 压缩包。
+3. 核对每份 JSON 中的版本与签名，确认下载地址指向该标签的 `releases/download/v0.1.1/<文件名>`，且文件名与实际附件一致。确认附件完整后再发布并标为最新正式版。客户端从 `releases/latest/download/` 获取清单，按清单中的固定版本地址下载安装包。首次发布完整清单前，更新入口尚不可用。
+
+#### 用自有 HTTPS 目录托管更新
+
+将两个平台的产物合并到同一静态目录，保留相对路径。先部署 `v0.1.1/` 下的文件，再上线根目录的三份 JSON。
+
+已配置更新的客户端在「外观与存储」中可以检查新版、选择启动时自动检查。确认安装后，客户端会校验下载包签名和签名中绑定的版本，保存编辑器内容，再启动安装和重启。未签名构建不请求更新服务。
 
 ## Android
 
