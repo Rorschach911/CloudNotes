@@ -30,7 +30,7 @@ python3 -m venv ~/.cloudnotes-cli
 
 ### 选择登录方式
 
-`--method` 需匹配账号当前启用的方式。单项可选 `password`、`totp`、`key`，双项可选 `password+totp`、`password+key`、`totp+key`。双项验证需要同时通过两项。使用密钥时，可用 `--key-file` 指定下载的文件，也可按提示粘贴密钥。仅用密钥登录时，无需输入用户名或加法结果。
+`--method` 可从已启用的 `password`、`totp`、`key` 中任选一项开始。启用两项时，第一项通过后会自动提示完成另一项。也兼容原来的 `password+totp`、`password+key`、`totp+key` 命令。使用密钥时，可用 `--key-file` 指定下载的文件，也可按提示粘贴密钥。仅用密钥登录时，无需输入用户名或加法结果。
 
 ```sh
 ~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py https://notes.example.com devices --method totp

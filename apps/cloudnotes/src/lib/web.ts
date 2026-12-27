@@ -9,6 +9,7 @@ export interface WebUser {
   email?: string | null;
   login_methods?: LoginMethod[];
   has_key?: boolean;
+  key_expires_at?: number | null;
   admin: boolean;
   totp: boolean;
   must_change: boolean;
@@ -73,17 +74,33 @@ export async function hasWebSession(): Promise<boolean> {
   return current !== null && current.session_id === sessionId;
 }
 
+type PasswordProof = { password: string; code?: never; key?: never };
+type AuthenticatorProof = { code: string; password?: never; key?: never };
+type KeyProof = { key: string; password?: never; code?: never };
 type LoginCredentials =
-  | { username: string; password?: string; code?: string; key?: string; captcha_id: string; answer: string }
-  | { username: ""; key: string }
-  | { challenge: string; code: string }
+  | ({ username: string; captcha_id: string; answer: string } & (PasswordProof | AuthenticatorProof))
+  | ({ username: "" } & KeyProof)
+  | ({ challenge: string } & (PasswordProof | AuthenticatorProof | KeyProof))
   | { username: string; challenge: string; words: string[] };
 
-export async function loginWeb(credentials: LoginCredentials): Promise<WebSessionUser | { challenge: string }> {
-  const result = await webPost<WebSessionUser | { challenge: string }>(
+export interface LoginChallenge {
+  challenge: string;
+  next_method: LoginMethod;
+}
+
+export async function loginWeb(credentials: LoginCredentials): Promise<WebSessionUser | LoginChallenge> {
+  const result = await webPost<WebSessionUser | { challenge: string; next_method?: LoginMethod }>(
     "words" in credentials ? "login/recovery" : "challenge" in credentials ? "login/verify" : "login", credentials,
   );
-  if ("challenge" in result) return result;
+  if ("challenge" in result) {
+    // Older servers only issued a challenge for password followed by Authenticator.
+    const { challenge, next_method = "totp" } = result;
+    if ("challenge" in credentials || typeof challenge !== "string" || !challenge ||
+        !["password", "totp", "key"].includes(next_method)) {
+      throw new Error("服务器返回了无效的验证请求，请重新登录。");
+    }
+    return { challenge, next_method };
+  }
   const current = await readWebSession();
   if (!current || current.session_id !== result.session_id) {
     throw new Error("无法保存登录会话，请检查浏览器的 Cookie 设置和服务器的 HTTPS 配置。");
@@ -183,7 +200,7 @@ async function webRequest<T>(path: string, method: "GET" | "POST", body?: unknow
       if (!authenticated && error?.code === "LockoutCooldown") {
         const seconds = error.detail.retry_after_sec;
         const wait = seconds >= 60 ? `${Math.ceil(seconds / 60)} 分钟` : `${seconds} 秒`;
-        throw new Error(`当前 IP 已锁定，暂时无法登录或找回密码。请在 ${wait} 后重试。`);
+        throw new Error(`当前 IP 已锁定，暂时无法登录或找回密码。请在 ${wait}后重试。`);
       }
       if (error?.code === "LockoutCooldown") throw error;
       throw new Error("尝试次数过多，请稍后重试。");

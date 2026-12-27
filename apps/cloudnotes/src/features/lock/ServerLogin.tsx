@@ -1,5 +1,5 @@
 import { Button, Input } from "@cloudnotes/ui";
-import { ArrowRight, KeyRound, UserRound } from "lucide-react";
+import { ArrowRight, Check, CircleCheck, FileKey, KeyRound, LockKeyhole, Smartphone, UserRound } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { hint, useAction, useResource } from "@/features/account/shared";
@@ -7,10 +7,11 @@ import { SwitchConnection } from "@/features/connection/ConnectionGate";
 import { remoteAddress } from "@/lib/connection";
 import {
   loginWeb, readLoginKey, resetWebPassword, startPasswordReset, startRecoveryLogin,
-  type RecoveryChallenge, type WebSessionUser,
+  type LoginChallenge, type LoginMethod, type RecoveryChallenge, type WebSessionUser,
 } from "@/lib/web";
 import { AppearanceMenu } from "./AppearanceMenu";
 import { MathChallenge } from "./MathChallenge";
+import "./ServerLogin.css";
 
 type Page = "login" | "reset" | "recovery";
 type OnLogin = (user: WebSessionUser) => void;
@@ -36,7 +37,7 @@ export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initial
 
   return (
     <main className="cn-auth-screen grid h-full place-items-center overflow-y-auto bg-[var(--cn-bg-app)] p-3 sm:p-5">
-      <section className="cn-auth-card w-full min-w-0 max-w-sm space-y-4 rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-4 shadow-lg sm:p-6">
+      <section className="cn-auth-card cn-server-login w-full min-w-0 max-w-[25rem] space-y-4 rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-4 shadow-lg sm:p-6">
         <div className="flex items-center gap-2.5">
           <CloudNotesLogo size={56} />
           <div className="flex-1">
@@ -58,24 +59,31 @@ export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initial
   );
 }
 
-function AuthenticatorCode() {
-  return <Input label="Authenticator 动态验证码" name="code" inputMode="numeric" autoComplete="one-time-code"
+function AuthenticatorCode({ autoFocus = false }: { autoFocus?: boolean }) {
+  return <Input label="Authenticator 动态验证码" name="code" inputMode="numeric" autoComplete="one-time-code" autoFocus={autoFocus}
     pattern="[0-9]{6}" maxLength={6} required placeholder="输入 6 位数字" />;
 }
 
-function LoginKeyInput() {
+function LoginKeyInput({ autoFocus }: { autoFocus: boolean }) {
   const [paste, setPaste] = useState(false);
+  const [fileName, setFileName] = useState("");
   return (
-    <div className="space-y-1">
+    <div>
       {paste
-        ? <Input label="登录密钥" type="password" name="key" autoComplete="off" required
+        ? <Input label="登录密钥" type="password" name="key" autoComplete="off" autoFocus required
             maxLength={256} spellCheck={false} placeholder="粘贴完整密钥" />
         : <label className="cn-input-field">
-            <span className="cn-input-label">导入登录密钥文件（.cnkey）</span>
-            <input type="file" name="key" accept=".cnkey,application/octet-stream,text/plain" required
-              className="w-full min-w-0 truncate rounded-lg border border-[var(--cn-border)] p-2 text-xs file:mr-2 file:cursor-pointer file:text-[var(--cn-accent)]" />
+            <span className="cn-input-label">导入登录密钥</span>
+            <input type="file" className="peer sr-only" name="key" aria-label="选择登录密钥文件"
+              accept=".cnkey,application/octet-stream,text/plain" autoFocus={autoFocus} required
+              onChange={(event) => setFileName(event.target.files?.[0]?.name ?? "")} />
+            <span className="flex min-h-14 cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-[var(--cn-border-strong)] px-3 text-sm text-[var(--cn-accent)] hover:border-[var(--cn-accent)] peer-focus-visible:outline-2 peer-focus-visible:outline-[var(--cn-accent)]">
+              <FileKey size={18} aria-hidden className="shrink-0" />
+              <span className="truncate">{fileName || "选择 .cnkey 文件"}</span>
+            </span>
           </label>}
-      <button type="button" className="min-h-8 text-xs text-[var(--cn-accent)]" onClick={() => setPaste(!paste)}>
+      <button type="button" className="mt-1 min-h-8 cursor-pointer text-xs text-[var(--cn-accent)] hover:underline"
+        onClick={() => { setPaste(!paste); setFileName(""); }}>
         {paste ? "改用密钥文件" : "改为粘贴密钥"}
       </button>
     </div>
@@ -88,13 +96,60 @@ interface FormProps {
   onLogin: OnLogin;
 }
 
+const choices = [
+  { method: "password", name: "密码", icon: LockKeyhole },
+  { method: "totp", name: "Authenticator", icon: Smartphone },
+  { method: "key", name: "密钥", icon: KeyRound },
+] as const;
+
+function LoginCards({ selected, choose }: { selected: LoginMethod; choose: (method: LoginMethod) => void }) {
+  return (
+    <div className="cn-login-choices" role="radiogroup" aria-label="登录方式">
+      {choices.map(({ method, name, icon: Icon }) => (
+        <label key={method} className="relative">
+          <input className="absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0"
+            type="radio" name="method" value={method} checked={selected === method}
+            onChange={() => choose(method)} />
+          <span className="cn-login-choice">
+            <Icon size={21} strokeWidth={1.8} aria-hidden />
+            {name}
+            {selected === method && <Check className="absolute right-1.5 top-1.5" size={12} strokeWidth={3} aria-hidden />}
+          </span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+function LoginInput({ method, first }: { method: LoginMethod; first?: LoginMethod }) {
+  if (method === "key") return <LoginKeyInput autoFocus={!!first} />;
+  if (method === "password") {
+    return <Input label="登录密码" type="password" name="password" autoComplete="current-password"
+      required autoFocus={!!first} leftIcon={<LockKeyhole size={15} />} />;
+  }
+  if (first === "password") {
+    return <Input label="动态验证码或恢复码" name="code" autoFocus autoComplete="one-time-code"
+      autoCapitalize="none" spellCheck={false} required
+      hint="输入 Authenticator 的 6 位动态验证码，或使用一次性恢复码。" />;
+  }
+  return <AuthenticatorCode autoFocus={!!first} />;
+}
+
+// Read one credential from the active step. Never carry it into the next request.
+async function readProof(method: LoginMethod, form: FormData) {
+  if (method === "key") return { key: await readLoginKey(form.get("key") ?? "") };
+  if (method === "password") return { password: String(form.get("password") ?? "") };
+  return { code: String(form.get("code") ?? "").trim() };
+}
+
 function SignIn({ username, account, onLogin, navigate }: FormProps & { navigate: (page: Page) => void }) {
-  const [method, setMethod] = useState("password");
-  const [challenge, setChallenge] = useState("");
+  const [method, setMethod] = useState<LoginMethod>("password");
+  const [pending, setPending] = useState<LoginChallenge>();
   const [answer, setAnswer] = useState("");
   const { run, busy, notice, clearNotice } = useAction();
   const captcha = useResource<{ id: string; image: string }>("captcha");
-  const keyOnly = method === "key";
+  const needsCaptcha = !pending && method !== "key";
+  const active = pending?.next_method ?? method;
 
   function refresh() {
     setAnswer("");
@@ -102,28 +157,28 @@ function SignIn({ username, account, onLogin, navigate }: FormProps & { navigate
     void captcha.refresh();
   }
 
+  async function authenticate(form: FormData) {
+    const proof = await readProof(active, form);
+    if (pending) return loginWeb({ challenge: pending.challenge, ...proof });
+    if (proof.key !== undefined) return loginWeb({ username: "", key: proof.key });
+    if (!username || !captcha.data || !answer) throw new Error("请填写账号和加法验证码。");
+    return loginWeb({ username, captcha_id: captcha.data.id, answer, ...proof });
+  }
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const data = new FormData(event.currentTarget);
+    const form = new FormData(event.currentTarget);
     void run(async () => {
-      const code = String(data.get("code") ?? "").trim();
-      if (!challenge && !keyOnly && (!username || !captcha.data || !answer)) return;
-      const source = data.get("key");
-      const key = source === null ? undefined : await readLoginKey(source);
       try {
-        const result = await loginWeb(challenge
-          ? { challenge, code }
-          : keyOnly && key
-            ? { username: "", key }
-            : {
-                username, captcha_id: captcha.data!.id, answer, key,
-                password: data.has("password") ? String(data.get("password")) : undefined,
-                code: code || undefined,
-              });
-        if ("challenge" in result) setChallenge(result.challenge);
-        else onLogin(result);
+        const result = await authenticate(form);
+        if ("challenge" in result) {
+          setAnswer("");
+          setPending(result);
+        } else {
+          onLogin(result);
+        }
       } catch (error) {
-        if (!challenge && !keyOnly) refresh();
+        if (needsCaptcha) refresh();
         throw error;
       }
     });
@@ -132,52 +187,30 @@ function SignIn({ username, account, onLogin, navigate }: FormProps & { navigate
   return (
     <form onSubmit={submit}>
       <fieldset disabled={busy} className="min-w-0 space-y-4">
-        {challenge ? (
-          <Input label="动态验证码或恢复码" name="code" autoFocus autoComplete="one-time-code"
-            autoCapitalize="none" spellCheck={false} required
-            hint="输入 Authenticator 的 6 位动态验证码，或使用一次性恢复码。" />
-        ) : (
-          <>
-            <label className="cn-input-field">
-              <span className="cn-input-label">登录方式</span>
-              <select className={select} value={method}
-                onChange={(event) => { setMethod(event.target.value); clearNotice(); }}>
-                <optgroup label="单项验证">
-                  <option value="password">密码</option>
-                  <option value="totp">Authenticator</option>
-                  <option value="key">登录密钥</option>
-                </optgroup>
-                <optgroup label="组合验证（两项均需通过）">
-                  <option value="password+totp">密码 + Authenticator</option>
-                  <option value="password+key">密码 + 登录密钥</option>
-                  <option value="totp+key">Authenticator + 登录密钥</option>
-                </optgroup>
-              </select>
-            </label>
-            {!keyOnly && account}
-            {method.includes("password") &&
-              <Input label="登录密码" type="password" name="password" autoComplete="current-password" required
-                leftIcon={<KeyRound size={15} />} />}
-            {method.includes("totp") && <AuthenticatorCode />}
-            {method.includes("key") && <LoginKeyInput />}
-            {!keyOnly && <>
-              <MathChallenge image={captcha.data?.image ?? ""} answer={answer} onAnswer={setAnswer}
-                onRefresh={() => { clearNotice(); refresh(); }} disabled={busy || captcha.loading} />
-              {captcha.notice}
-            </>}
-          </>
-        )}
+        {pending
+          ? <div className="flex items-center gap-2 border-b border-[var(--cn-border)] pb-3" role="status">
+              <CircleCheck size={18} className="shrink-0 text-[var(--cn-success)]" aria-hidden />
+              <span className="text-sm">第一步已通过，请完成第二步验证。</span>
+            </div>
+          : <LoginCards selected={method} choose={(value) => { setMethod(value); clearNotice(); }} />}
+        {needsCaptcha && account}
+        <LoginInput key={pending ? "verify" : method} method={active} first={pending ? method : undefined} />
+        {needsCaptcha && <>
+          <MathChallenge image={captcha.data?.image ?? ""} answer={answer} onAnswer={setAnswer}
+            onRefresh={() => { clearNotice(); refresh(); }} disabled={busy || captcha.loading} />
+          {captcha.notice}
+        </>}
         {notice}
         <Button type="submit" variant="primary" size="lg" className="w-full" loading={busy}
-          disabled={!challenge && !keyOnly && (!username || !answer || !captcha.data)}
+          disabled={needsCaptcha && (!username || !answer || !captcha.data)}
           rightIcon={<ArrowRight size={16} />}>
-          {challenge ? "验证并登录" : "登录"}
+          {pending ? "验证并登录" : "登录"}
         </Button>
-        {challenge
+        {pending
           ? <Button variant="ghost" className="w-full" onClick={() => {
-              setChallenge("");
+              setPending(undefined);
               clearNotice();
-              refresh();
+              if (method !== "key") refresh();
             }}>返回登录</Button>
           : <div className="flex flex-wrap justify-between gap-1">
               <Button variant="ghost" onClick={() => navigate("reset")}>找回密码</Button>

@@ -8,10 +8,10 @@ on:
       signing:
         description: 'Use the protected production identity for in-place upgrades'
         type: choice
-        options: [debug, release]
-        default: debug
+        options: [release, debug]
+        default: release
       version_code:
-        description: 'Production versionCode (defaults to the app version and must exceed the last published code)'
+        description: 'Production versionCode (leave empty for the next version)'
         type: string
         required: false
 
@@ -51,6 +51,7 @@ jobs:
           HAS_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
           HAS_ANDROID_SIGNER_SHA256: ${{ vars.ANDROID_SIGNER_SHA256 != '' }}
           HAS_ANDROID_PREVIOUS_VERSION_CODE: ${{ vars.ANDROID_PREVIOUS_VERSION_CODE != '' }}
+          ANDROID_PREVIOUS_VERSION_CODE: ${{ vars.ANDROID_PREVIOUS_VERSION_CODE }}
           NEXT_CODE: ${{ inputs.version_code }}
         run: |
           version_code=$(node scripts/android-apk.mjs --check-release)

@@ -1,22 +1,20 @@
 //! Validate under the session lock, release it for SMTP, then commit only if
 //! the original account and (for binding) session still match.
 use super::*;
-use lettre::{
-    message::header::ContentType, transport::smtp::authentication::Credentials, Address,
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
-};
+use lettre::{message::header::ContentType, Address, AsyncTransport, Message};
 use rand::{rngs::OsRng, Rng};
 use sha2::{Digest, Sha256};
-use std::env;
 use subtle::ConstantTimeEq;
+
+mod smtp;
 
 const RESEND: Duration = Duration::from_secs(60);
 const MAIL_TIMEOUT: Duration = Duration::from_secs(20);
 const CODE_TTL: Duration = Duration::from_secs(10 * 60);
 const PASSWORD_TTL_MS: i64 = 15 * 60 * 1000;
 
-#[derive(Default)]
 pub(super) struct MailState {
+    smtp: smtp::Store,
     sent: HashMap<String, Instant>,
     bindings: HashMap<String, MailCode>,
     resets: HashMap<String, MailCode>,
@@ -32,6 +30,15 @@ struct MailCode {
 }
 
 impl MailState {
+    pub(super) fn open(root: &Path, key: &[u8; 32]) -> AppResult<Self> {
+        Ok(Self {
+            smtp: smtp::Store::open(root, key)?,
+            sent: HashMap::new(),
+            bindings: HashMap::new(),
+            resets: HashMap::new(),
+        })
+    }
+
     pub(super) fn expire(&mut self) {
         self.sent.retain(|_, t| t.elapsed() < RESEND);
         self.bindings.retain(|_, b| b.issued.elapsed() < CODE_TTL);
@@ -123,6 +130,7 @@ impl Server {
         let session = self.sessions.get_mut(token).unwrap();
         session.touch();
         Ok(Delivery {
+            saved: self.mail.smtp.snapshot(),
             version: version(&user)?,
             user: user.id,
             email,
@@ -192,6 +200,7 @@ impl Server {
         }
         self.mail.resets.remove(&user.id);
         Ok(Some(Delivery {
+            saved: self.mail.smtp.snapshot(),
             version: version(&user)?,
             user: user.id,
             email,
@@ -215,6 +224,7 @@ impl Server {
             return Ok(None);
         }
         Ok(Some(Delivery {
+            saved: self.mail.smtp.snapshot(),
             version: version(&user)?,
             user: user.id,
             email,
@@ -226,12 +236,14 @@ impl Server {
 }
 
 enum Purpose {
+    Test,
     Bind { session_id: String },
     ResetCode,
     Reset,
 }
 
 pub(crate) struct Delivery {
+    saved: Option<Arc<smtp::Config>>,
     user: String,
     email: Address,
     purpose: Purpose,
@@ -240,55 +252,14 @@ pub(crate) struct Delivery {
     issued: Instant,
 }
 
-fn smtp() -> AppResult<(AsyncSmtpTransport<Tokio1Executor>, Address)> {
-    let config = || invalid("邮件服务未配置或配置无效，请联系管理员。");
-    let get = |key: &str| env::var(format!("CLOUDNOTES_SMTP_{key}")).unwrap_or_default();
-    let host = get("HOST");
-    let host = host.trim();
-    if host.is_empty() {
-        return Err(config());
-    }
-    let from = get("FROM")
-        .trim()
-        .parse::<Address>()
-        .map_err(|_| config())?;
-    let mut builder = match get("TLS").as_str() {
-        "" | "starttls" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host),
-        "tls" => AsyncSmtpTransport::<Tokio1Executor>::relay(host),
-        _ => return Err(config()),
-    }
-    .map_err(|_| config())?;
-    let port = get("PORT");
-    if !port.is_empty() {
-        builder = builder.port(
-            port.parse::<u16>()
-                .ok()
-                .filter(|p| *p > 0)
-                .ok_or_else(config)?,
-        );
-    }
-    let username = get("USERNAME");
-    if !username.is_empty() {
-        let password = crate::secret("CLOUDNOTES_SMTP_PASSWORD").map_err(|_| config())?;
-        let password = password.trim_end_matches(['\r', '\n']);
-        if password.is_empty() {
-            return Err(config());
-        }
-        builder = builder.credentials(Credentials::new(username, password.to_owned()));
-    } else if !get("PASSWORD").is_empty() || env::var_os("CLOUDNOTES_SMTP_PASSWORD_FILE").is_some()
-    {
-        return Err(config());
-    }
-    Ok((builder.timeout(Some(MAIL_TIMEOUT)).build(), from))
-}
-
 fn delivery_failed() -> AppError {
     invalid("邮件发送失败，请稍后再试或联系管理员。")
 }
 
 impl Delivery {
     pub(crate) async fn deliver(self, state: Shared) -> AppResult<Value> {
-        let (transport, from) = tokio::task::spawn_blocking(smtp)
+        let saved = self.saved.clone();
+        let (transport, from) = tokio::task::spawn_blocking(move || smtp::Config::transport(saved))
             .await
             .map_err(|_| delivery_failed())??;
         self.deliver_with(state, &transport, from).await
@@ -301,6 +272,10 @@ impl Delivery {
         from: Address,
     ) -> AppResult<Value> {
         let (subject, body) = match self.purpose {
+            Purpose::Test => (
+                "CloudNotes 测试邮件",
+                "邮件服务器配置测试成功。您可以在 CloudNotes 中绑定邮箱和找回密码。".into(),
+            ),
             Purpose::Bind { .. } => (
                 "CloudNotes 邮箱绑定验证码",
                 format!("您的邮箱绑定验证码为 {}，10 分钟内有效。请勿转发。\r\n若未申请绑定，请忽略此邮件。", *self.secret),
@@ -350,6 +325,7 @@ impl Delivery {
             attempts: 0,
         };
         match self.purpose {
+            Purpose::Test => (),
             Purpose::Bind { session_id } => {
                 if !server.sessions.values().any(|s| {
                     s.id == session_id && s.user == user.id && s.issued.elapsed() < LIFETIME

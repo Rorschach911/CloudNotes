@@ -7,9 +7,11 @@ import { AccountPanel } from "./AccountPanel";
 import { Users } from "./Administration";
 import { LoginKey, saveLoginKey } from "./LoginKey";
 import { LoginMethods, validSelection } from "./LoginMethods";
+import { keyDeadline, keyDurations, localDeadline } from "./keyExpiry";
 import { Authenticator } from "./PersonalAccount";
 import { SecurityAlert, SecurityLog } from "./SecurityAlert";
 import { SecurityPolicy } from "./SecurityPolicy";
+import { SmtpSettings, smtpPayload, type SmtpConfig } from "./SmtpSettings";
 import { loginMethods, WebAccountContext } from "./shared";
 
 const { unlocked, invoke, resource } = vi.hoisted(() => ({
@@ -44,10 +46,11 @@ describe("account login settings", () => {
     expect(profile).toContain('type="email"');
     expect(profile).toContain("发送验证码");
     expect(profile).toContain("登录日志");
-    expect(profile).not.toMatch(/用户管理|封禁策略|主密码/);
+    expect(profile).not.toMatch(/用户管理|封禁策略|邮件服务|主密码/);
     const panel = render(<AccountPanel />, admin);
     expect(panel).toContain("用户管理");
     expect(panel).toContain("封禁策略");
+    expect(panel).toContain("邮件服务");
   });
 
   it("accepts each single factor and each pair but requires enrollment", () => {
@@ -79,6 +82,44 @@ describe("account login settings", () => {
     expect(pair).toContain("解绑 Authenticator");
   });
 
+  it("accepts permanent, relative and local deadlines, rejecting past and invalid dates", () => {
+    const now = new Date(2031, 4, 12, 10, 30).getTime();
+    expect(keyDeadline("never", "", now)).toBeNull();
+    for (const minutes of keyDurations.keys()) {
+      expect(keyDeadline(String(minutes), "", now)).toBe(now + minutes * 60_000);
+    }
+    expect(keyDeadline("custom", "2031-05-12T10:31", now)).toBe(now + 60_000);
+    for (const invalid of ["", "invalid", localDeadline(now), localDeadline(now - 60_000), "2032-02-31T12:30"]) {
+      expect(() => keyDeadline("custom", invalid, now)).toThrow();
+    }
+    expect(() => keyDeadline("0", "", now)).toThrow();
+  });
+
+  it("shows the active deadline and permits replacing or deselecting an expired key without extending it", () => {
+    vi.useFakeTimers();
+    const now = new Date(2031, 4, 12, 10, 30).getTime();
+    vi.setSystemTime(now);
+    const user: WebUser = { ...account, login_methods: ["key"], key_expires_at: now + 60_000 };
+    const generate = render(<LoginKey />, { ...account, has_key: false });
+    expect(generate).toContain("自定义到期时间");
+    expect(generate).toContain("永久有效");
+    expect(render(<LoginKey />, account)).toContain("当前密钥永久有效");
+    const current = render(<LoginKey />, user);
+    expect(current).toContain("2031-05-12 10:31");
+    expect(current).toContain("修改有效期");
+    expect(current).toContain("唯一的登录方式");
+    expect(validSelection(user, ["key"])).toBe(true);
+    vi.advanceTimersByTime(60_000);
+    const expired = render(<LoginKey />, user);
+    expect(expired).toContain("已过期");
+    expect(expired).toContain("重新生成密钥");
+    expect(expired).not.toContain("修改有效期");
+    expect(validSelection(user, ["key", "totp"])).toBe(false);
+    expect(validSelection(user, ["totp"])).toBe(true);
+    expect(render(<LoginMethods />, user)).toMatch(/<input (?![^>]*disabled)[^>]*checked=""[^>]*value="key"/);
+    expect(render(<Authenticator />, { ...user, login_methods: ["totp", "key"] })).not.toContain("解绑 Authenticator");
+  });
+
   it("saves the same plain text key via the OS picker and browser", async () => {
     const key = "cnk1_" + "a".repeat(64);
     vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
@@ -96,6 +137,80 @@ describe("account login settings", () => {
     expect(await (createURL.mock.calls[0][0] as Blob).text()).toBe(key);
     vi.runAllTimers();
     expect(revokeURL).toHaveBeenCalledWith("blob:test");
+  });
+});
+
+describe("administrator SMTP settings", () => {
+  const settings: SmtpConfig = {
+    source: "saved", host: "smtp.example.org", port: 587, tls: "starttls",
+    from: "notes@example.org", username: "sender", has_password: true,
+  };
+
+  function form(fields: Record<string, string> = {}) {
+    const data = new FormData();
+    const values = {
+      host: settings.host, port: String(settings.port), tls: settings.tls, from: settings.from,
+      smtp_username: settings.username, smtp_password: "", password: "confirm", ...fields,
+    };
+    for (const [key, value] of Object.entries(values)) data.set(key, value);
+    return data;
+  }
+
+  it("restricts setup to admins and distinguishes saved, environment and unconfigured servers", () => {
+    expect(render(<SmtpSettings />)).toBe("");
+    resource.mockReturnValueOnce({ data: settings });
+    const saved = render(<SmtpSettings />, admin);
+    expect(resource).toHaveBeenLastCalledWith("admin/smtp");
+    expect(saved).toContain("使用已保存配置");
+    expect(saved).toContain("确认恢复环境配置");
+    expect(saved).toContain("发送测试邮件");
+    expect(saved).toContain("超级管理员登录密码");
+    expect(saved).toContain("留空保留原密码");
+    expect(saved).toContain("主机、端口、TLS 模式或用户名");
+    expect(saved).not.toMatch(/name="smtp_password"[^>]*value=/);
+    resource.mockReturnValueOnce({ data: { ...settings, source: "env" } });
+    const env = render(<SmtpSettings />, admin);
+    expect(env).toContain("使用环境配置");
+    expect(env).not.toContain("恢复环境配置");
+    resource.mockReturnValueOnce({ data: { ...settings, source: "none", has_password: false } });
+    const empty = render(<SmtpSettings />, admin);
+    expect(empty).toContain("保存邮件设置");
+    expect(empty).not.toContain("发送测试邮件");
+  });
+
+  it("keeps a password only for the same server and user, or explicitly replaces or clears it", () => {
+    const keep = smtpPayload(settings, form());
+    expect(keep).not.toHaveProperty("smtp_password");
+    expect(keep).toMatchObject({ password: "confirm", port: 587 });
+    expect(smtpPayload(settings, form({ host: " SMTP.Example.org ", from: "other@example.org" })))
+      .not.toHaveProperty("smtp_password");
+    expect(() => smtpPayload(settings, form({ smtp_username: "" }))).toThrow();
+    expect(() => smtpPayload({ ...settings, has_password: false }, form())).toThrow();
+    expect(smtpPayload(settings, form({ smtp_password: " new secret ", smtp_username: "other" })))
+      .toMatchObject({ password: "confirm", smtp_password: " new secret ", username: "other" });
+    expect(smtpPayload(settings, form({ clear_password: "on", smtp_password: "ignored" })))
+      .toMatchObject({ smtp_password: "", username: "" });
+    expect(smtpPayload({ ...settings, has_password: false }, form({ smtp_username: "" })))
+      .not.toHaveProperty("smtp_password");
+    for (const port of ["0", "65536", "25.8"]) expect(() => smtpPayload(settings, form({ port }))).toThrow();
+    expect(() => smtpPayload(settings, form({ tls: "plain" }))).toThrow();
+  });
+
+  it.each([
+    ["host", "other.example.org"], ["port", "2525"], ["tls", "tls"], ["smtp_username", "other"],
+  ])("requires a fresh SMTP credential when %s changes", (field, value) => {
+    const changed = { [field]: value };
+    expect(() => smtpPayload(settings, form(changed))).toThrow("SMTP 密码");
+    expect(smtpPayload(settings, form({ ...changed, smtp_password: "replacement" })))
+      .toMatchObject({ smtp_password: "replacement" });
+    expect(smtpPayload(settings, form({ ...changed, clear_password: "on" })))
+      .toMatchObject({ username: "", smtp_password: "" });
+  });
+
+  it("does not include an unsaved server or SMTP password when testing or resetting", () => {
+    const draft = form({ host: "uncommitted.example.org", smtp_password: "new secret", to: " test@example.org " });
+    expect(smtpPayload(settings, draft, "test")).toEqual({ password: "confirm", to: "test@example.org" });
+    expect(smtpPayload(settings, draft, "reset")).toEqual({ password: "confirm", reset: true });
   });
 });
 

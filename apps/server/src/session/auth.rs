@@ -53,6 +53,38 @@ impl Server {
     }
 
     fn authenticate(&mut self, h: &HeaderMap, input: Login) -> AppResult<SignIn> {
+        self.check_factors(h, input, None)
+    }
+
+    pub fn verify(&mut self, h: &HeaderMap, input: Verify) -> AppResult<SignIn> {
+        self.audit.check(h)?;
+        let pending = self
+            .pending
+            .get(&input.challenge)
+            .filter(|p| p.issued.elapsed() < CHALLENGE_TTL && p.ip == ip(h))
+            .ok_or_else(|| invalid("二次验证已过期，请重新登录。"))?;
+        let expected = (pending.user.clone(), pending.next_method.clone());
+        let credentials = Login {
+            password: input.password,
+            code: Some(input.code).filter(|c| !c.is_empty()),
+            key: input.key,
+            ..Default::default()
+        };
+        let result = self.check_factors(h, credentials, Some(expected));
+        if result.is_ok() || matches!(result, Err(AppError::LockoutCooldown { .. })) {
+            self.pending.remove(&input.challenge);
+        }
+        result
+    }
+
+    // The server chooses the remaining factor. A second request cannot select
+    // another account, repeat the first factor, or start a new challenge.
+    fn check_factors(
+        &mut self,
+        h: &HeaderMap,
+        input: Login,
+        second: Option<(String, String)>,
+    ) -> AppResult<SignIn> {
         self.audit.check(h)?;
         let name = input.username.trim().to_lowercase();
         let key_hash: Option<[u8; 32]> = input
@@ -65,7 +97,9 @@ impl Server {
                 .is_some_and(|(a, b)| bool::from(a.ct_eq(&b)))
         };
         let user = self.accounts.users.iter().find(|u| {
-            if name.is_empty() {
+            if let Some((id, _)) = &second {
+                u.id == *id
+            } else if name.is_empty() {
                 key_matches(u)
             } else {
                 u.username.to_lowercase() == name || u.email.as_deref() == Some(name.as_str())
@@ -74,8 +108,16 @@ impl Server {
         let methods = user.map(User::methods).unwrap_or_default();
         let wants = |v: &str| methods.iter().any(|s| s == v);
         let has_password = !input.password.is_empty();
-        let has_code = input.code.as_ref().is_some_and(|v| !v.is_empty());
-        // Check the same Argon2 verifier for an unknown username.
+        let code = input.code.as_deref().filter(|v| !v.is_empty());
+        let supplied: Vec<_> = [
+            has_password.then_some("password"),
+            key_hash.map(|_| "key"),
+            code.map(|_| "totp"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        // Use the same Argon2 verifier for an unknown username.
         let password_ok = !has_password
             || user
                 .unwrap_or(self.accounts.by_id(OWNER)?)
@@ -84,77 +126,75 @@ impl Server {
         let valid = user.is_some_and(|u| {
             !u.disabled
                 && password_ok
-                && wants("password") == has_password
-                && wants("key") == key_hash.is_some()
-                && (!wants("key") || key_matches(u))
-                && (!has_code || wants("totp"))
-                && (!wants("totp") || has_code || wants("password"))
+                && (!wants("password") || u.password_expires_at.is_none_or(|t| t > now_ms()))
+                && (!wants("key") || u.key_active())
+                && (key_hash.is_none() || key_matches(u))
+                && (1..=2).contains(&methods.len())
+                && !supplied.is_empty()
+                && supplied.iter().all(|m| wants(m))
+                && second.as_ref().is_none_or(|(_, expected)| {
+                    methods.len() == 2 && supplied.as_slice() == [expected.as_str()]
+                })
         });
         if !valid {
+            let kind = if supplied == ["totp"] {
+                Kind::Totp
+            } else {
+                Kind::Password
+            };
             self.audit
-                .failure(h, Kind::Password, user, "账号、密码、密钥或登录方式错误")?;
+                .failure(h, kind, user, "账号、凭据或登录方式错误")?;
             return Err(login_error());
         }
-        let user = user.unwrap().clone();
-        if !wants("totp") {
-            self.audit.success(h, Kind::Password)?;
-            return self.finish_login(h, &user, "账号登录", false);
-        }
-        if has_code {
-            return self.verify_factor(h, user, input.code.as_deref().unwrap());
-        }
-        if self.pending.len() >= 512 {
-            return Err(invalid("登录请求过多，请稍后重试。"));
-        }
-        let challenge = random_token::<32>();
-        self.pending.insert(
-            challenge.clone(),
-            Challenge {
-                user: user.id,
-                issued: Instant::now(),
-                ip: ip(h),
-            },
-        );
-        Ok((None, json!({"challenge":challenge})))
-    }
-
-    pub fn verify(&mut self, h: &HeaderMap, input: Verify) -> AppResult<SignIn> {
-        self.audit.check(h)?;
-        let pending = self
-            .pending
-            .get(&input.challenge)
-            .filter(|p| p.issued.elapsed() < CHALLENGE_TTL && p.ip == ip(h))
-            .ok_or_else(|| invalid("二次验证已过期，请重新登录。"))?;
-        let user = self.accounts.by_id(&pending.user)?.clone();
-        let result = self.verify_factor(h, user, &input.code);
-        if result.is_ok() || matches!(result, Err(AppError::LockoutCooldown { .. })) {
-            self.pending.remove(&input.challenge);
-        }
-        result
-    }
-
-    fn verify_factor(&mut self, h: &HeaderMap, mut user: User, code: &str) -> AppResult<SignIn> {
-        let password = user.methods().iter().any(|m| m == "password");
-        if user.disabled
-            || !user.factor.as_mut().is_some_and(|f| {
-                if password {
-                    f.consume(code)
+        let mut user = user.unwrap().clone();
+        if let Some(code) = code {
+            // Consume a first-step TOTP immediately. A backup code is only
+            // valid when the password has already been verified.
+            let allow_backup = wants("password") && (has_password || second.is_some());
+            if !user.factor.as_mut().is_some_and(|factor| {
+                if allow_backup {
+                    factor.consume(code)
                 } else {
-                    f.consume_totp(code)
+                    factor.consume_totp(code)
                 }
                 .is_ok()
-            })
-        {
-            self.audit
-                .failure(h, Kind::Totp, Some(&user), "Authenticator 验证失败")?;
-            return Err(login_error());
+            }) {
+                self.audit
+                    .failure(h, Kind::Totp, Some(&user), "Authenticator 验证失败")?;
+                return Err(login_error());
+            }
+            self.accounts.save(user.clone())?;
         }
-        self.accounts.save(user.clone())?;
-        self.audit.success(h, Kind::Totp)?;
-        if password || user.key_hash.is_some() && user.methods().iter().any(|m| m == "key") {
+        if second.is_none() {
+            if let Some(next) = methods.iter().find(|m| !supplied.contains(&m.as_str())) {
+                if self.pending.len() >= 512 {
+                    return Err(invalid("登录请求过多，请稍后重试。"));
+                }
+                let challenge = random_token::<32>();
+                self.pending.insert(
+                    challenge.clone(),
+                    Challenge {
+                        user: user.id,
+                        next_method: next.clone(),
+                        issued: Instant::now(),
+                        ip: ip(h),
+                    },
+                );
+                return Ok((None, json!({"challenge":challenge,"next_method":next})));
+            }
+        }
+        if wants("password") || wants("key") {
             self.audit.success(h, Kind::Password)?;
         }
-        self.finish_login(h, &user, "Authenticator 登录", false)
+        if wants("totp") {
+            self.audit.success(h, Kind::Totp)?;
+        }
+        let event = if wants("totp") {
+            "Authenticator 登录"
+        } else {
+            "账号登录"
+        };
+        self.finish_login(h, &user, event, false)
     }
 
     fn finish_login(
@@ -345,8 +385,48 @@ mod tests {
             json!({"password":PASSWORD,"methods":["password","key"]}),
         )
         .unwrap();
-        assert!(s.login(&h, key_input(key)).is_err());
-        assert!(s.credentials(&h, "admin", PASSWORD, None).is_err());
+        let (cookie, step) = s.login(&h, key_input(key)).unwrap();
+        assert!(cookie.is_none());
+        assert_eq!(step["next_method"], "password");
+        let password = || Verify {
+            challenge: step["challenge"].as_str().unwrap().into(),
+            password: PASSWORD.into(),
+            ..Default::default()
+        };
+        let mut other_ip = HeaderMap::new();
+        other_ip.insert("x-cn-real-ip", "192.0.2.2".parse().unwrap());
+        assert!(s.verify(&other_ip, password()).is_err());
+        assert!(s
+            .verify(
+                &h,
+                Verify {
+                    key: Some(key.into()),
+                    password: String::new(),
+                    ..password()
+                }
+            )
+            .is_err());
+        let (token2, _) = s.verify(&h, password()).unwrap();
+        assert!(s.require_unlocked(&token2.unwrap()).is_err());
+        assert!(s.verify(&h, password()).is_err());
+        let (cookie, step) = s.credentials(&h, "admin", PASSWORD, None).unwrap();
+        assert!(cookie.is_none());
+        assert_eq!(step["next_method"], "key");
+        let response = || Verify {
+            challenge: step["challenge"].as_str().unwrap().into(),
+            key: Some(key.into()),
+            ..Default::default()
+        };
+        assert!(s
+            .verify(
+                &h,
+                Verify {
+                    key: Some("wrong".into()),
+                    ..response()
+                }
+            )
+            .is_err());
+        assert!(s.verify(&h, response()).unwrap().0.is_some());
         let both = Login {
             username: "admin".into(),
             password: PASSWORD.into(),
@@ -378,6 +458,87 @@ mod tests {
         s.write(&token, "account/key/create", json!({"password":PASSWORD}))
             .unwrap();
         assert!(s.login(&h, key_input(key)).is_err());
+    }
+
+    #[test]
+    fn key_expiry_is_persistent_and_enforced_at_both_steps() {
+        let tmp = tempdir().unwrap();
+        let mut s = Server::open(tmp.path(), KEY, Some(PASSWORD), true).unwrap();
+        let token = sign_in(&mut s);
+        let h = HeaderMap::new();
+        for bad in [json!(now_ms() - 1), json!("tomorrow"), json!(-1)] {
+            assert!(s
+                .write(
+                    &token,
+                    "account/key/create",
+                    json!({"password":PASSWORD,"expires_at":bad})
+                )
+                .is_err());
+        }
+        let until = now_ms() + 86400000;
+        let data = s
+            .write(
+                &token,
+                "account/key/create",
+                json!({"password":PASSWORD,"expires_at":until}),
+            )
+            .unwrap();
+        let key = data["key"].as_str().unwrap();
+        assert_eq!(data["key_expires_at"], until);
+        drop(s);
+        let mut s = Server::open(tmp.path(), KEY, None, true).unwrap();
+        let token = sign_in(&mut s);
+        assert_eq!(s.read(&token, "session").unwrap()["key_expires_at"], until);
+        assert!(s
+            .write(&token, "account/key/expiry", json!({"password":PASSWORD}))
+            .is_err());
+        let info = s
+            .write(
+                &token,
+                "account/key/expiry",
+                json!({"password":PASSWORD,"expires_at":null}),
+            )
+            .unwrap();
+        assert!(info["key_expires_at"].is_null());
+        assert!(info.get("key").is_none());
+        let enable = json!({"password":PASSWORD,"methods":["key","password"]});
+        s.write(&token, "account/login-methods", enable.clone())
+            .unwrap();
+        let (_, step) = s.login(&h, key_input(key)).unwrap();
+        let verify = |step: &Value| Verify {
+            challenge: step["challenge"].as_str().unwrap().into(),
+            password: PASSWORD.into(),
+            ..Default::default()
+        };
+        s.write(
+            &token,
+            "account/key/expiry",
+            json!({"password":PASSWORD,"expires_at":until}),
+        )
+        .unwrap();
+        assert!(s.verify(&h, verify(&step)).is_err());
+        let (_, step) = s.login(&h, key_input(key)).unwrap();
+        let mut user = s.accounts.by_id(OWNER).unwrap().clone();
+        user.key_expires_at = Some(now_ms() - 1);
+        s.accounts.save(user).unwrap();
+        assert!(s.verify(&h, verify(&step)).is_err());
+        assert!(s.login(&h, key_input(key)).is_err());
+        assert!(s.credentials(&h, "admin", PASSWORD, None).is_err());
+        assert!(s.write(&token, "account/login-methods", enable).is_err());
+        assert!(s
+            .write(
+                &token,
+                "account/key/expiry",
+                json!({"password":PASSWORD,"expires_at":null})
+            )
+            .is_err());
+        let data = s
+            .write(&token, "account/key/create", json!({"password":PASSWORD}))
+            .unwrap();
+        assert!(data["key_expires_at"].is_null());
+        assert!(s
+            .login(&h, key_input(data["key"].as_str().unwrap()))
+            .is_ok());
     }
 
     #[test]
@@ -505,9 +666,25 @@ mod tests {
         };
         assert!(s.authenticate(&h, pair(code)).is_err());
         let next = generator.generate(now + 30);
-        assert!(s.credentials(&h, "admin", "", Some(next.clone())).is_err());
-        assert!(s.login(&h, key_input(&key)).is_err());
-        s.authenticate(&h, pair(next)).unwrap();
+        let (cookie, step) = s.credentials(&h, "admin", "", Some(next.clone())).unwrap();
+        assert!(cookie.is_none());
+        assert_eq!(step["next_method"], "key");
+        assert!(s.authenticate(&h, pair(next)).is_err());
+        assert!(s
+            .verify(
+                &h,
+                Verify {
+                    challenge: step["challenge"].as_str().unwrap().into(),
+                    key: Some(key.clone()),
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .0
+            .is_some());
+        let (cookie, step) = s.login(&h, key_input(&key)).unwrap();
+        assert!(cookie.is_none());
+        assert_eq!(step["next_method"], "totp");
         for _ in 0..2 {
             assert!(matches!(
                 s.authenticate(&h, pair("bad".into())),
@@ -522,6 +699,66 @@ mod tests {
             s.challenge_words(&h, json!({"username":"admin"})),
             Err(AppError::LockoutCooldown { .. })
         ));
+    }
+
+    #[test]
+    fn authenticator_can_precede_password_or_follow_key_but_backup_requires_password() {
+        let tmp = tempdir().unwrap();
+        let mut s = Server::open(tmp.path(), KEY, Some(PASSWORD), true).unwrap();
+        let h = HeaderMap::new();
+        let token = sign_in(&mut s);
+        let key = s
+            .write(&token, "account/key/create", json!({"password":PASSWORD}))
+            .unwrap();
+        let (secret, uri) = cn_core::new_totp("admin").unwrap();
+        let generator = TOTP::from_url(&uri).unwrap();
+        let now = now_ms() as u64 / 1000;
+        let (factor, backup) = Factor::bind(secret, &generator.generate(now - 30)).unwrap();
+        let mut user = s.accounts.by_id(OWNER).unwrap().clone();
+        user.factor = Some(factor);
+        s.accounts.save(user).unwrap();
+        assert!(s
+            .credentials(&h, "admin", "", Some(backup[0].clone()))
+            .is_err());
+        let (cookie, step) = s
+            .credentials(&h, "admin", "", Some(generator.generate(now)))
+            .unwrap();
+        assert!(cookie.is_none());
+        assert_eq!(step["next_method"], "password");
+        assert!(s
+            .verify(
+                &h,
+                Verify {
+                    challenge: step["challenge"].as_str().unwrap().into(),
+                    password: PASSWORD.into(),
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .0
+            .is_some());
+        s.write(
+            &token,
+            "account/login-methods",
+            json!({"password":PASSWORD,"methods":["totp","key"]}),
+        )
+        .unwrap();
+        let (cookie, step) = s
+            .login(&h, key_input(key["key"].as_str().unwrap()))
+            .unwrap();
+        assert!(cookie.is_none());
+        assert_eq!(step["next_method"], "totp");
+        let check = |code| Verify {
+            challenge: step["challenge"].as_str().unwrap().into(),
+            code,
+            ..Default::default()
+        };
+        assert!(s.verify(&h, check(backup[0].clone())).is_err());
+        assert!(s
+            .verify(&h, check(generator.generate(now + 30)))
+            .unwrap()
+            .0
+            .is_some());
     }
 
     #[test]

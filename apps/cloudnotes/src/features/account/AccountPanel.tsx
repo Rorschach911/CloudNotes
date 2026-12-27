@@ -1,14 +1,32 @@
 import { Tabs } from "@cloudnotes/ui";
-import { useState } from "react";
+import { useEffect, useReducer, useState } from "react";
 import { Devices, Users } from "./Administration";
 import { ServerBackups } from "./Backups";
 import { LoginKey } from "./LoginKey";
 import { LoginMethods } from "./LoginMethods";
+import { scheduleExpiry } from "./mcpOptions";
 import { Authenticator, PersonalAccount } from "./PersonalAccount";
 import { PersonalMcp } from "./PersonalMcp";
 import { SecurityLog } from "./SecurityAlert";
 import { SecurityPolicy } from "./SecurityPolicy";
+import { SmtpSettings } from "./SmtpSettings";
 import { hint, usage, useWebAccount } from "./shared";
+
+function LoginSettings() {
+  const { user } = useWebAccount();
+  // Refresh all credential choices together when a key expires on this page.
+  const [, refresh] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    if (user.key_expires_at != null) return scheduleExpiry(user.key_expires_at, refresh);
+  }, [user.key_expires_at]);
+  return (
+    <>
+      <LoginMethods />
+      <Authenticator />
+      <LoginKey key={user.id} />
+    </>
+  );
+}
 
 export function AccountPanel() {
   const { user } = useWebAccount();
@@ -29,22 +47,18 @@ export function AccountPanel() {
           ...(user.admin ? [
             { key: "users", label: "用户管理" },
             { key: "policy", label: "封禁策略" },
+            { key: "smtp", label: "邮件服务" },
             { key: "backups", label: "服务器备份" },
           ] : []),
         ]} />
       {tab === "profile" && <PersonalAccount />}
-      {tab === "login" && (
-        <>
-          <LoginMethods />
-          <Authenticator />
-          <LoginKey key={user.id} />
-        </>
-      )}
+      {tab === "login" && <LoginSettings />}
       {tab === "devices" && <Devices />}
       {tab === "log" && <SecurityLog />}
       {tab === "mcp" && <PersonalMcp />}
       {user.admin && tab === "users" && <Users />}
       {user.admin && tab === "policy" && <SecurityPolicy />}
+      {user.admin && tab === "smtp" && <SmtpSettings />}
       {user.admin && tab === "backups" && <ServerBackups />}
     </div>
   );

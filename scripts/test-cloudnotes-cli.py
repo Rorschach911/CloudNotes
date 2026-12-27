@@ -86,6 +86,25 @@ class ClientTests(unittest.TestCase):
             "username": "alice@example.org", "captcha_id": "test", "answer": "11", "key": KEY, "code": "012345",
         })
 
+    def test_key_first_prompts_for_only_the_required_second_factor(self):
+        for method, field, value in [("password", "password", "Example-Pass-42"), ("totp", "code", "012345")]:
+            self.client.api.side_effect = [{"challenge": "test", "next_method": method}, ACCOUNT]
+            with patch.object(cli, "getpass", side_effect=[KEY, value]):
+                self.assertEqual(self.client.sign_in("key", None), (ACCOUNT, value if field == "password" else None))
+            self.client.api.assert_called_with("login/verify", {"challenge": "test", field: value})
+
+    def test_password_then_key_uses_a_file_only_at_the_requested_step(self):
+        self.client.api.side_effect = [{"id": "a", "image": "b"}, {"challenge": "test", "next_method": "key"}, ACCOUNT]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "login.cnkey"
+            path.write_text(KEY)
+            with patch("builtins.input", side_effect=["alice", "11"]), patch.object(cli, "show_captcha"), patch.object(cli, "getpass", side_effect=["pw"]):
+                self.assertEqual(self.client.sign_in("password", path), (ACCOUNT, "pw"))
+        self.assertEqual(self.client.api.call_args_list, [
+            call("captcha"), call("login", {"username":"alice","password":"pw","captcha_id":"a","answer":"11"}),
+            call("login/verify", {"challenge":"test","key":KEY}),
+        ])
+
     def test_recovery_requests_only_three_distinct_ordered_positions(self):
         for positions in ([1, 1, 3], [1, 2, 3, 4], [1, 2, 25], [3, 2, 1]):
             self.client.api.return_value = {"positions": positions}

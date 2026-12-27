@@ -49,6 +49,7 @@ pub struct Server {
     limits: HashMap<String, Attempts>,
 }
 struct Challenge {
+    next_method: String,
     user: String,
     issued: Instant,
     ip: String,
@@ -110,10 +111,14 @@ pub struct Login {
     code: Option<String>,
     key: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct Verify {
     challenge: String,
+    #[serde(default)]
     code: String,
+    #[serde(default)]
+    password: String,
+    key: Option<String>,
 }
 pub type SignIn = (Option<String>, Value);
 
@@ -127,7 +132,7 @@ impl Server {
         Ok(Self {
             accounts: Accounts::open(root, key, password)?,
             audit: Audit::open(root, &key)?,
-            mail: mail::MailState::default(),
+            mail: mail::MailState::open(root, &key)?,
             word_challenges: HashMap::new(),
             grants: mcp::Grants::open(root, &key)?,
             backups: Backups::open(root, key)?,

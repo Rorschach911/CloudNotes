@@ -2,6 +2,7 @@ import { Button, Input } from "@cloudnotes/ui";
 import { QRCodeSVG } from "qrcode.react";
 import { useState } from "react";
 import { webPost, type WebUser } from "@/lib/web";
+import { keyExpired } from "./keyExpiry";
 import {
   CurrentPassword, getNewPassword, hint, loginMethods, NewPassword, onlyLoginMethod, section, Username, useWebAccount, useAction,
 } from "./shared";
@@ -131,10 +132,13 @@ export function Authenticator() {
     </section>
   );
 
-  if (onlyLoginMethod(user, "totp")) return (
+  const active = loginMethods(user);
+  const onlyActive = onlyLoginMethod(user, "totp") ||
+    (keyExpired(user) && active.includes("key") && active.includes("totp"));
+  if (onlyActive) return (
     <section className={section}>
       <h3 className="m-0 text-sm font-semibold">Authenticator · 已绑定</h3>
-      <p className={hint}>这是当前唯一的登录方式。请先保存其他登录方式，再解绑验证器。</p>
+      <p className={hint}>这是当前唯一有效的登录凭据。请先保存其他有效的登录方式，再解绑验证器。</p>
     </section>
   );
 

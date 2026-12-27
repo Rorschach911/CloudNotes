@@ -44,6 +44,7 @@ impl Server {
             "account/security" => Ok(self.audit.events(Some(user))),
             "admin/logs" => Ok(self.audit.events(None)),
             "admin/security" => Ok(self.audit.policy()),
+            "admin/smtp" => Ok(self.smtp_info()),
             "account/mcp" => Ok(self.grant_info(&user.id)),
             "admin/users" => self
                 .accounts
@@ -84,6 +85,28 @@ impl Server {
         Ok(())
     }
 
+    pub(crate) fn smtp_test_request(
+        &mut self,
+        h: &HeaderMap,
+        token: &str,
+        body: &Value,
+    ) -> AppResult<mail::Delivery> {
+        if !self.ready(token, true) {
+            return Err(invalid("无权限。"));
+        }
+        self.require_unlocked(token)?;
+        let user = self.user(token)?.clone();
+        let limit = self.limits.entry(user.id.clone()).or_default();
+        limit.check()?;
+        if let Err(err) = limit.record(user.check(body["password"].as_str().unwrap_or_default())) {
+            self.audit.warning(h, &user, "测试发件身份验证失败")?;
+            return Err(err);
+        }
+        let delivery = self.prepare_smtp_test(body)?;
+        self.audit.log(h, &user, "请求发送 SMTP 测试邮件", false)?;
+        Ok(delivery)
+    }
+
     pub fn write_request(
         &mut self,
         h: &HeaderMap,
@@ -107,9 +130,11 @@ impl Server {
                 path,
                 "admin/security"
                     | "admin/users/delete"
+                    | "admin/smtp"
                     | "account/password"
                     | "account/login-methods"
                     | "account/key/create"
+                    | "account/key/expiry"
                     | "account/key/revoke"
             )
         {
@@ -122,6 +147,8 @@ impl Server {
             "account/email/confirm" => "验证并绑定了邮箱",
             "account/login-methods" => "更改了登录方式",
             "account/key/create" => "创建或替换了登录密钥",
+            "account/key/expiry" => "更改了登录密钥的有效期",
+            "admin/smtp" => "更改了邮件服务器设置",
             "account/key/revoke" => "撤销了登录密钥",
             "account/totp/confirm" => "绑定了 Authenticator",
             "account/totp/disable" => "解除了 Authenticator",
@@ -168,8 +195,10 @@ impl Server {
                 | "account/totp/disable"
                 | "account/login-methods"
                 | "account/key/create"
+                | "account/key/expiry"
                 | "account/key/revoke"
                 | "admin/users/delete"
+                | "admin/smtp"
                 | "admin/security"
         ) {
             let limit = self.limits.entry(user.id.clone()).or_default();
@@ -180,6 +209,7 @@ impl Server {
             "activity" => (),
             "account/security/read" => self.audit.read(&user)?,
             "admin/security" => return self.audit.update(&body),
+            "admin/smtp" => return self.save_smtp(&body),
             "account/email/confirm" => return self.confirm_email(token, &body),
             "account/login-methods" => {
                 let mut methods: Vec<String> = parse(body["methods"].clone())?;
@@ -188,7 +218,7 @@ impl Server {
                     || methods.windows(2).any(|w| w[0] == w[1])
                     || methods.iter().any(|m| match m.as_str() {
                         "password" => false,
-                        "key" => user.key_hash.is_none(),
+                        "key" => !user.key_active(),
                         "totp" => user.factor.is_none(),
                         _ => true,
                     })
@@ -200,15 +230,27 @@ impl Server {
             }
             "account/key/create" => {
                 use sha2::{Digest, Sha256};
+                user.key_expires_at = key_expiry(&body["expires_at"])?;
                 let key = format!("cnk1_{}", random_token::<32>());
                 user.key_hash = Some(Sha256::digest(key.as_bytes()).into());
                 let mut info = self.save_credentials(token, user)?;
                 info["key"] = json!(key);
                 return Ok(info);
             }
+            "account/key/expiry" => {
+                if !user.key_active() {
+                    return Err(invalid("密钥不存在或已过期，请重新生成。"));
+                }
+                user.key_expires_at = key_expiry(
+                    body.get("expires_at")
+                        .ok_or_else(|| invalid("请指定密钥的有效期。"))?,
+                )?;
+                return self.save_credentials(token, user);
+            }
             "account/key/revoke" => {
                 user.login_methods = without(&user, "key")?;
                 user.key_hash = None;
+                user.key_expires_at = None;
                 return self.save_credentials(token, user);
             }
             "admin/users/delete" => {
@@ -224,7 +266,8 @@ impl Server {
             "account/mcp/revoke" => self.grants.revoke(&user.id)?,
             "account/rename" => {
                 user.username = field("username")?.trim().into();
-                self.accounts.save(user)?;
+                self.accounts.save(user.clone())?;
+                self.pending.retain(|_, p| p.user != user.id);
                 return self.info(token);
             }
             "account/password" => {
@@ -339,8 +382,20 @@ impl Server {
 fn without(user: &User, method: &str) -> AppResult<Vec<String>> {
     let mut methods = user.methods();
     methods.retain(|m| m != method);
-    if methods.is_empty() {
+    if methods.is_empty() || (methods.iter().any(|m| m == "key") && !user.key_active()) {
         return Err(invalid("请先启用另一种登录方式。"));
     }
     Ok(methods)
+}
+
+fn key_expiry(value: &Value) -> AppResult<Option<i64>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    // Accept integer Unix milliseconds within the calendar range a client can display.
+    value
+        .as_i64()
+        .filter(|t| *t > now_ms() && *t <= 253_402_300_799_999)
+        .map(Some)
+        .ok_or_else(|| invalid("请选择未来的到期时间或永久有效。"))
 }

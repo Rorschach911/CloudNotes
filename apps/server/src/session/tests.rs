@@ -95,7 +95,8 @@ fn authenticator_challenge_replay_recovery_and_restart() {
             &headers,
             Verify {
                 challenge: challenge.clone(),
-                code
+                code,
+                ..Default::default()
             }
         )
         .is_err());
@@ -105,6 +106,7 @@ fn authenticator_challenge_replay_recovery_and_restart() {
         Verify {
             challenge: challenge.clone(),
             code: code.clone(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -113,7 +115,8 @@ fn authenticator_challenge_replay_recovery_and_restart() {
             &headers,
             Verify {
                 challenge,
-                code: code.clone()
+                code: code.clone(),
+                ..Default::default()
             }
         )
         .is_err());

@@ -1,0 +1,61 @@
+.cn-login-choices {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.cn-login-choice {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 76px;
+  padding: 8px 2px;
+  border: 1px solid var(--cn-border);
+  border-radius: 12px;
+  color: var(--cn-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 18px;
+  cursor: pointer;
+  transition: background var(--cn-transition-fast), border-color var(--cn-transition-fast);
+}
+
+.cn-login-choices label:hover .cn-login-choice {
+  border-color: var(--cn-accent);
+}
+
+.cn-login-choices input:checked + .cn-login-choice {
+  color: var(--cn-accent);
+  border-color: var(--cn-accent);
+  background: var(--cn-accent-soft);
+  box-shadow: inset 0 0 0 0.5px var(--cn-accent);
+}
+
+.cn-login-choices input:focus-visible + .cn-login-choice {
+  outline: 2px solid var(--cn-accent);
+  outline-offset: 2px;
+}
+
+.cn-server-login .cn-input-wrap--md {
+  height: 40px;
+}
+
+/* The field wrapper already provides a full-width focus ring. */
+.cn-server-login .cn-input:focus-visible {
+  outline: none;
+}
+
+@media (max-width: 370px) {
+  .cn-login-choices {
+    grid-template-columns: 1fr 1.35fr 1fr;
+    gap: 6px;
+  }
+
+  .cn-login-choice {
+    min-height: 68px;
+    font-size: 12px;
+  }
+}

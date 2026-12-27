@@ -29,6 +29,7 @@ pub fn router(state: Shared, dist: PathBuf) -> Router {
         .route("/api/account/mcp", get(read))
         .route("/api/account/security", get(read))
         .route("/api/account/email/start", post(send_mail))
+        .route("/api/admin/smtp/test", post(send_mail))
         .route("/api/account/{*action}", post(write))
         .route("/api/admin/backups/download/{name}", get(download))
         .route("/api/admin/{*action}", get(read).post(write))
@@ -243,6 +244,12 @@ async fn send_mail(
     let mut server = state.clone().lock_owned().await;
     let delivery = tokio::task::spawn_blocking(move || {
         server.expire();
+        if uri.path() == "/api/admin/smtp/test" {
+            let Some(token) = server.token(&h, true) else {
+                return Ok(None);
+            };
+            return server.smtp_test_request(&h, &token, &body).map(Some);
+        }
         if uri.path() == "/api/account/email/start" {
             let Some(token) = server.token(&h, true) else {
                 return Ok(None);

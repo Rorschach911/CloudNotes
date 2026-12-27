@@ -35,6 +35,7 @@ function setup(t, mode = "debug") {
   write(join(tauri, "tauri.conf.json"), JSON.stringify({ version: "0.1.0", identifier: "app.cloudnotes.desktop" }));
   const apk = join(tauri, "gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk");
   const env = {
+    ANDROID_PREVIOUS_VERSION_CODE: "999", ANDROID_SIGNER_SHA256: new X509Certificate(releaseCert).fingerprint256,
     JAVA_HOME: root, ANDROID_HOME: root, NDK_HOME: root,
     ANDROID_KEYSTORE_BASE64: Buffer.from("test-store").toString("base64"),
     ANDROID_KEY_ALIAS: "test-alias", ANDROID_KEYSTORE_PASSWORD: "fake-store-pass", ANDROID_KEY_PASSWORD: "fake-entry-pass",
@@ -93,7 +94,7 @@ function setup(t, mode = "debug") {
 
 test("defaults to ARM64 and rejects ambiguous modes and targets", () => {
   assert.deepEqual(options([]).targets, ["aarch64"]);
-  assert.equal(options([]).mode, "debug");
+  assert.equal(options([]).mode, "release");
   for (const targets of ["", "aarch64,aarch64", "x86", "../file", "aarch64,"]) {
     assert.throws(() => options(["--targets", targets]));
   }
@@ -151,12 +152,27 @@ test("release preflight resolves an empty dispatch input using the same version 
   const { root } = setup(t, "release");
   assert.equal(releasePreflight({ ...releaseFlags, NEXT_CODE: "" }, root), 1000);
   writeFileSync(join(root, "apps/cloudnotes/src-tauri/tauri.conf.json"),
-    JSON.stringify({ version: "0.1.0", bundle: { android: { versionCode: 1010 } } }));
+    JSON.stringify({ identifier: "app.cloudnotes.desktop", version: "0.1.0", bundle: { android: { versionCode: 1010 } } }));
   assert.equal(releasePreflight(releaseFlags, root), 1010);
   assert.equal(releasePreflight({ ...releaseFlags, NEXT_CODE: "1011" }, root), 1011);
   for (const value of ["0", "abc", "1000\nversion_code=1011"]) {
     assert.throws(() => releasePreflight({ ...releaseFlags, NEXT_CODE: value }, root), /Invalid Android versionCode/);
   }
+});
+
+test("release upgrades 1001 and increments the last public code on subsequent builds", (t) => {
+  const latest = { ...releaseFlags, ANDROID_PREVIOUS_VERSION_CODE: "1001" };
+  assert.equal(releasePreflight(latest), 1002);
+  assert.equal(releasePreflight({ ...latest, ANDROID_PREVIOUS_VERSION_CODE: "1002" }), 1003);
+  assert.throws(() => releasePreflight({ ...latest, NEXT_CODE: "1001" }), /increase/);
+  assert.throws(() => releasePreflight({ ...latest, ANDROID_PREVIOUS_VERSION_CODE: "0", NEXT_CODE: "1001" }), /below/);
+  const { root, opts, env } = setup(t, "release");
+  for (const key of ["ANDROID_PREVIOUS_VERSION_CODE", "ANDROID_SIGNER_SHA256"]) {
+    assert.throws(() => build(opts, { ...env, [key]: "" }, root, assert.fail), /upgrade checks/);
+  }
+  writeFileSync(join(root, "apps/cloudnotes/src-tauri/tauri.conf.json"),
+    JSON.stringify({ version: "0.1.0", identifier: "app.cloudnotes.desktop.testing" }));
+  assert.throws(() => releasePreflight(latest, root), /application ID/);
 });
 
 test("rejects stale outputs and never exports an unverified APK", (t) => {
@@ -176,6 +192,8 @@ test("checks identity, permission, signing mode and all requested native librari
   const opts = options(["--mode", "release", "--targets", "aarch64,x86_64"]);
   const valid = { metadata, files, certificates: releaseCert, expectedCertificate: releaseCert };
   checkApk(valid, opts, "app.cloudnotes.desktop");
+  assert.throws(() => checkApk({ ...valid, metadata: metadata.replace("desktop", "desktop.testing") },
+    opts, "app.cloudnotes.desktop.testing"), /application ID/);
   for (const change of [
     { metadata: metadata.replace("desktop", "other") },
     { metadata: metadata.replace("INTERNET", "NO") },

@@ -108,7 +108,7 @@ describe("Web client", () => {
       .mockResolvedValueOnce(Response.json(user));
     try {
       expect(await webGet("captcha")).toEqual({ id: "abc", image: "image" });
-      expect(await loginWeb(credentials)).toEqual({ challenge: "one-time" });
+      expect(await loginWeb(credentials)).toEqual({ challenge: "one-time", next_method: "totp" });
       expect(postMessage).not.toHaveBeenCalled();
       await expect(webGet("devices")).rejects.toThrow("请重新登录");
       expect(await loginWeb(verification)).toEqual(user);
@@ -126,7 +126,7 @@ describe("Web client", () => {
     }
   });
 
-  it("accepts email and paired credentials, or an imported key alone, and verifies the session", async () => {
+  it("accepts a single credential, supports email and verifies the session", async () => {
     setWebSession(null);
     const key = "cnk1_" + "a".repeat(64);
     expect(await readLoginKey(new File([key + "\n"], "login.cnkey"))).toBe(key);
@@ -136,8 +136,6 @@ describe("Web client", () => {
     const base = { username: "alice@example.test", captcha_id: "image", answer: "10" };
     for (const credentials of [
       { ...base, password: "password" }, { ...base, code: "001234" }, { username: "" as const, key },
-      { ...base, password: "password", code: "001234" }, { ...base, password: "password", key },
-      { ...base, code: "001234", key },
     ]) {
       http.mockResolvedValueOnce(Response.json(user)).mockResolvedValueOnce(Response.json(user));
       expect(await loginWeb(credentials)).toEqual(user);
@@ -146,6 +144,51 @@ describe("Web client", () => {
       })]);
       expect(http.mock.calls.at(-1)?.[0]).toBe("/api/session");
     }
+  });
+
+  it("follows the server's next method in all six orders and only submits the requested credential", async () => {
+    setWebSession(null);
+    const base = { username: "alice@example.test", captcha_id: "image", answer: "10" };
+    const key = "cnk1_" + "b".repeat(64);
+    const first = {
+      password: { ...base, password: "first" },
+      totp: { ...base, code: "000001" },
+      key: { username: "" as const, key },
+    };
+    const challenge = "pending";
+    const second = {
+      password: { challenge, password: "second" },
+      totp: { challenge, code: "000002" },
+      key: { challenge, key },
+    };
+    const methods = ["password", "totp", "key"] as const;
+    for (const initial of methods) {
+      for (const next_method of methods) {
+        if (initial === next_method) continue;
+        http.mockReset();
+        http.mockResolvedValueOnce(Response.json({ challenge, next_method }))
+          .mockResolvedValueOnce(Response.json(user)).mockResolvedValueOnce(Response.json(user));
+        expect(await loginWeb(first[initial])).toEqual({ challenge, next_method });
+        expect(http).toHaveBeenCalledOnce();
+        await expect(webGet("admin/smtp")).rejects.toThrow("请重新登录");
+        expect(await loginWeb(second[next_method])).toEqual(user);
+        expect(http.mock.calls.map(([url]) => url)).toEqual(["/api/login", "/api/login/verify", "/api/session"]);
+        expect(JSON.parse(String(http.mock.calls[0][1]?.body))).toEqual(first[initial]);
+        expect(JSON.parse(String(http.mock.calls[1][1]?.body))).toEqual(second[next_method]);
+      }
+    }
+  });
+
+  it("rejects malformed login challenges and does not follow a third request for credentials", async () => {
+    setWebSession(null);
+    const key = "cnk1_" + "b".repeat(64);
+    for (const response of [{ challenge: "" }, { challenge: "invalid", next_method: "other" }]) {
+      http.mockResolvedValueOnce(Response.json(response));
+      await expect(loginWeb({ username: "", key })).rejects.toThrow("无效的验证请求");
+    }
+    http.mockResolvedValueOnce(Response.json({ challenge: "unexpected", next_method: "password" }));
+    await expect(loginWeb({ challenge: "pending", key })).rejects.toThrow("无效的验证请求");
+    expect(http.mock.calls.map(([url]) => url)).not.toContain("/api/session");
   });
 
   it("requests a code for either reset method and preserves leading zeroes without opening a session", async () => {

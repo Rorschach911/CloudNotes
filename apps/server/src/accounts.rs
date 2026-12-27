@@ -93,6 +93,8 @@ pub struct User {
     #[serde(default)]
     pub key_hash: Option<[u8; 32]>,
     #[serde(default)]
+    pub key_expires_at: Option<i64>,
+    #[serde(default)]
     pub recovery_proofs: Vec<[u8; 32]>,
     pub disabled: bool,
     pub must_change: bool,
@@ -102,6 +104,13 @@ impl User {
     pub fn admin(&self) -> bool {
         self.id == OWNER
     }
+    pub fn key_active(&self) -> bool {
+        self.key_hash.is_some()
+            && self
+                .key_expires_at
+                .is_none_or(|until| until > cn_core::now_ms())
+    }
+
     pub fn methods(&self) -> Vec<String> {
         if !self.login_methods.is_empty() {
             return self.login_methods.clone();
@@ -198,6 +207,7 @@ impl Accounts {
                 password_expires_at: None,
                 login_methods: vec![],
                 key_hash: None,
+                key_expires_at: None,
                 recovery_proofs: vec![],
                 disabled: false,
                 must_change: weak,
@@ -306,6 +316,7 @@ impl Accounts {
             password_expires_at: None,
             login_methods: vec![],
             key_hash: None,
+            key_expires_at: None,
             recovery_proofs: vec![],
             disabled: false,
             password: hash_secret_argon2(password, None)?.0,
@@ -403,7 +414,7 @@ impl Accounts {
     pub fn info(&self, u: &User) -> AppResult<Value> {
         Ok(
             json!({"id":u.id,"username":u.username,"admin":u.admin(),"disabled":u.disabled,
-            "totp":u.factor.is_some(),"email":u.email,"login_methods":u.methods(),"has_key":u.key_hash.is_some(),"must_change":u.must_change,"quota_mb":u.quota_mb,
+            "totp":u.factor.is_some(),"email":u.email,"login_methods":u.methods(),"has_key":u.key_hash.is_some(),"key_expires_at":u.key_expires_at,"must_change":u.must_change,"quota_mb":u.quota_mb,
             "used_bytes":self.used(&u.id)?}),
         )
     }

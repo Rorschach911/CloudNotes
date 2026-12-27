@@ -161,6 +161,7 @@ fn check_api(path: &str, post: bool) -> bool {
                 | "admin/backups"
                 | "admin/logs"
                 | "admin/security"
+                | "admin/smtp"
         )
     }
 }
@@ -518,11 +519,21 @@ mod tests {
         }
         assert!(!check_api("password/other", true));
         assert!(!check_api("login/recovery/other", true));
-        for path in ["account/security", "admin/logs", "admin/security"] {
+        for path in [
+            "account/security",
+            "admin/logs",
+            "admin/security",
+            "admin/smtp",
+        ] {
             assert!(check_api(path, false));
             assert!(!public_post(path));
         }
-        for path in ["account/security/read", "admin/security"] {
+        for path in [
+            "account/security/read",
+            "admin/security",
+            "admin/smtp",
+            "admin/smtp/test",
+        ] {
             assert!(check_api(path, true));
             assert!(!public_post(path));
         }

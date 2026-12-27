@@ -122,12 +122,15 @@ try:
         api("admin/users/delete", {}, expected=401)
         api("admin/security", expected=401)
         api("admin/security", {}, expected=401)
+        api("admin/smtp", expected=401)
+        api("admin/smtp", {}, expected=401)
+        api("admin/smtp/test", {}, expected=401)
         api("admin/logs", expected=401)
         api("admin/backups/create", {}, expected=401)
         api("admin/backups/download/example.cnserver", expected=401)
         api("account/password", {}, expected=401)
         api("account/security", expected=401)
-        for path in ("security/read", "email/start", "email/confirm", "login-methods", "key/create", "key/revoke"):
+        for path in ("security/read", "email/start", "email/confirm", "login-methods", "key/create", "key/expiry", "key/revoke"):
             api("account/" + path, {}, expected=401)
         api("account/mcp", expected=401)
         api("account/mcp/enable", {"workspace_id": "missing", "ttl_minutes": 525600,

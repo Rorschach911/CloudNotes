@@ -127,7 +127,7 @@ class Client:
                 if answer:
                     break
             credentials.update(captcha_id=challenge["id"], answer=answer)
-        if "key" in method:
+        def read_key():
             if key_file is None:
                 key = getpass("登录密钥：").strip()
             else:
@@ -137,15 +137,33 @@ class Client:
                     key = stream.read(257).decode("ascii").strip()
             if not re.fullmatch(r"cnk1_[0-9a-f]{64}", key):
                 raise ClientError("登录密钥格式无效。")
-            credentials["key"] = key
+            return key
+
+        if "key" in method:
+            credentials["key"] = read_key()
         if "totp" in method:
             credentials["code"] = getpass("Authenticator 六位动态验证码：").strip()
             if not re.fullmatch(r"[0-9]{6}", credentials["code"]):
                 raise ClientError("动态验证码必须为 6 位数字。")
         account = self.api("login", credentials)
         if "challenge" in account:
-            code = getpass("Authenticator 动态验证码或一次性恢复码：").strip()
-            account = self.api("login/verify", {"challenge": account["challenge"], "code": code})
+            # Legacy servers only issue a challenge for password + TOTP.
+            next_method = account.get("next_method", "totp")
+            verify = {"challenge": account["challenge"]}
+            if next_method in method.split("+"):
+                raise ClientError("服务器重复请求已提供的登录方式。")
+            if next_method == "totp":
+                prompt = "Authenticator 动态验证码或一次性恢复码：" if "password" in credentials else "Authenticator 六位动态验证码："
+                verify["code"] = getpass(prompt).strip()
+            elif next_method == "password":
+                credentials["password"] = verify["password"] = getpass("登录密码：")
+            elif next_method == "key":
+                verify["key"] = read_key()
+            else:
+                raise ClientError("服务器返回了未知的登录方式。")
+            account = self.api("login/verify", verify)
+            if "challenge" in account:
+                raise ClientError("服务器重复请求二次验证。")
         return account, credentials.get("password")
 
     def change_password(self, password):
@@ -255,14 +273,14 @@ def main():
     parser.add_argument("action", choices=("login", "devices", "password", "backup"), nargs="?", default="devices")
     parser.add_argument("--method", default="password",
                         choices=("password", "totp", "key", "password+totp", "password+key", "totp+key", "words"),
-                        help="账号启用的登录方式，默认使用密码")
+                        help="首先使用的登录方式，默认使用密码")
     parser.add_argument("--key-file", type=Path, help="从 .cnkey 文件导入登录密钥，省略时交互输入")
     parser.add_argument("--all", action="store_true", help="管理员查看全部账号的登录设备")
     parser.add_argument("--latest", action="store_true", help="下载已有最新备份，不创建新备份")
     parser.add_argument("--output", type=Path, help="已存在的备份下载目录，默认为当前目录")
     args = parser.parse_args()
     if ((args.all and args.action != "devices") or ((args.latest or args.output) and args.action != "backup")
-            or (args.key_file and "key" not in args.method)):
+            or (args.key_file and args.method == "words")):
         parser.error("请检查操作与参数是否匹配。")
     client = Client(args.url)
     if not sys.stdin.isatty():

@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const script = fileURLToPath(import.meta.url);
+const releaseId = "app.cloudnotes.desktop";
 const sourceRoot = resolve(dirname(script), "..");
 const abis = new Map([
   ["aarch64", "arm64-v8a"], ["armv7", "armeabi-v7a"], ["i686", "x86"], ["x86_64", "x86_64"],
@@ -38,11 +39,15 @@ export function releaseVersion(version, override, previous) {
 
 function appVersion(root, override, previous) {
   const config = JSON.parse(readFileSync(join(root, "apps/cloudnotes/src-tauri/tauri.conf.json"), "utf8"));
-  const versionCode = releaseVersion(config.version, override ?? config.bundle?.android?.versionCode, previous);
-  return { config, versionCode };
+  if (config.identifier !== releaseId) throw new Error("Android application ID differs from the installed app.");
+  const base = releaseVersion(config.version, config.bundle?.android?.versionCode);
+  const automatic = previous == null ? base : Math.max(base, versionCode(previous, true) + 1);
+  const code = releaseVersion(config.version, override ?? automatic, previous);
+  if (code < base) throw new Error("Android versionCode must not be below the configured release.");
+  return { config, versionCode: code };
 }
 
-// Only presence flags reach this step. The signing step validates actual values.
+// No signing secrets reach this step. The previous public version code can be used to select the next one.
 export function releasePreflight(env, root = sourceRoot) {
   const required = [
     "ANDROID_KEYSTORE_BASE64", "ANDROID_KEY_ALIAS", "ANDROID_KEYSTORE_PASSWORD",
@@ -51,12 +56,12 @@ export function releasePreflight(env, root = sourceRoot) {
   const missing = required.filter((name) => env["HAS_" + name]?.toLowerCase() !== "true");
   if (missing.length) throw new Error("Missing android-release settings: " + missing.join(", ") + ".");
   // GitHub supplies an empty string for an omitted workflow_dispatch input.
-  return appVersion(root, env.NEXT_CODE || undefined).versionCode;
+  return appVersion(root, env.NEXT_CODE || undefined, env.ANDROID_PREVIOUS_VERSION_CODE).versionCode;
 }
 
 export function options(args) {
   const { values } = parseArgs({ args, options: {
-    mode: { type: "string", default: "debug" },
+    mode: { type: "string", default: "release" },
     "version-code": { type: "string" },
     targets: { type: "string", default: "aarch64" },
     "out-dir": { type: "string", default: "target/mobile/android" },
@@ -123,6 +128,7 @@ function run(executable, args, env, showLog = false) {
 }
 
 export function checkApk({ metadata, files, certificates, expectedCertificate }, { mode, targets, versionCode, version, fingerprint }, identifier) {
+  if (mode === "release" && identifier !== releaseId) throw new Error("Unexpected release application ID.");
   if (!metadata.includes("package: name='" + identifier + "'") || !metadata.includes("android.permission.INTERNET")
       || metadata.includes("application-debuggable")) throw new Error("Unexpected Android package ID, network permission or debug mode.");
   if ((versionCode != null && !metadata.includes("versionCode='" + versionCode + "'"))
@@ -152,6 +158,9 @@ export function checkApk({ metadata, files, certificates, expectedCertificate },
 export function build(options, env = process.env, root = sourceRoot, exec = run) {
   const { mode, targets, out } = options;
   const key = signingKey(mode, env);
+  if (mode === "release" && (!env.ANDROID_SIGNER_SHA256 || !env.ANDROID_PREVIOUS_VERSION_CODE)) {
+    throw new Error("Release requires ANDROID_SIGNER_SHA256 and ANDROID_PREVIOUS_VERSION_CODE for upgrade checks.");
+  }
   const tools = toolchain(env);
   const tauri = join(root, "apps/cloudnotes/src-tauri");
   const { config, versionCode } = appVersion(root, options.versionCode,
