@@ -76,9 +76,9 @@ impl AppCoreService {
         }
         validate_external_meta(&meta)?;
         self.security.require_unlocked()?;
-        let keys = Arc::new(meta.unlock_with_password(password).map_err(|_| {
+        let keys = Arc::new(crate::restore::unlock_source(&meta, password).map_err(|_| {
             AppError::InvalidInput(
-                "无法解锁云端工作空间，请尝试首次同步时的主密码或独立密码".into(),
+                "无法解锁云端工作空间，请使用来源库完整的 24 词、旧版主密码或独立密码".into(),
             )
         })?);
 
@@ -112,7 +112,7 @@ impl AppCoreService {
 
         let recovery = Zeroizing::new(
             self.load_recovery_words_with_password(&master)
-                .ok_or_else(|| AppError::InvalidInput("请使用本机主密码重新解锁".into()))?,
+                .ok_or_else(|| AppError::InvalidInput("请重新解锁本机保险库".into()))?,
         );
         let local_password = match meta.key_mode {
             KeyMode::SharedMaster => master.as_str(),

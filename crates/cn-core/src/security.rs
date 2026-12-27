@@ -68,6 +68,8 @@ impl Default for SecurityPolicy {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct SecurityStatus {
+    #[serde(default)]
+    pub pin_only: bool,
     pub initialized: bool,
     pub lock_state: LockState,
     pub pin_enabled: bool,
@@ -123,4 +125,25 @@ pub struct RotateMasterPasswordInput {
 pub struct RotateMasterPasswordResult {
     pub workspaces_rotated: u32,
     pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(deny_unknown_fields)]
+pub struct InitPinInput {
+    pub pin: String,
+    pub initial_workspace_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(deny_unknown_fields)]
+pub struct MigratePinInput {
+    pub master_password: String,
+    pub pin: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(deny_unknown_fields)]
+pub struct RecoverPinInput {
+    pub mnemonic_words: Vec<String>,
+    pub pin: String,
 }

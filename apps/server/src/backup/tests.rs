@@ -106,11 +106,18 @@ fn round_trip_accounts_attachments_and_live_sqlcipher_wal() {
     fs::create_dir_all(data.path().join(blob).parent().unwrap()).unwrap();
     fs::write(data.path().join(blob), &payload).unwrap();
     fs::write(data.path().join("security.meta"), b"root vault metadata").unwrap();
+    fs::write(
+        data.path().join("security-audit.enc"),
+        b"private audit events",
+    )
+    .unwrap();
     fs::write(data.path().join("device.id"), []).unwrap();
     for excluded in [
         ".env",
         ".server.lock",
         "accounts.enc.tmp",
+        "security-audit.enc.tmp",
+        "users/01USER/security-audit.enc",
         "mcp-grants.enc",
         "CLOUDNOTES_KEY",
     ] {
@@ -124,6 +131,8 @@ fn round_trip_accounts_attachments_and_live_sqlcipher_wal() {
     let bytes = fs::read(&path).unwrap();
     for marker in [
         "private authenticator credentials",
+        "private audit events",
+        "security-audit.enc",
         "root vault metadata",
         "vault.db",
         "accounts.enc",
@@ -141,6 +150,8 @@ fn round_trip_accounts_attachments_and_live_sqlcipher_wal() {
     assert!(!dst.join(".env").exists());
     assert!(!dst.join(".server.lock").exists());
     assert!(!dst.join("accounts.enc.tmp").exists());
+    assert!(!dst.join("security-audit.enc.tmp").exists());
+    assert!(!dst.join("users/01USER/security-audit.enc").exists());
     assert!(!dst.join("mcp-grants.enc").exists());
     assert!(!dst.join("CLOUDNOTES_KEY").exists());
     assert!(!dst.join(format!("{db_path}-shm")).exists());
@@ -151,6 +162,10 @@ fn round_trip_accounts_attachments_and_live_sqlcipher_wal() {
     assert_eq!(
         fs::read(dst.join("security.meta")).unwrap(),
         b"root vault metadata"
+    );
+    assert_eq!(
+        fs::read(dst.join("security-audit.enc")).unwrap(),
+        b"private audit events"
     );
     assert_eq!(fs::metadata(dst.join("device.id")).unwrap().len(), 0);
     assert_eq!(fs::read(dst.join(blob)).unwrap(), payload);

@@ -34,6 +34,8 @@ pub struct SecurityMetaPayload {
     pub format_version: u32,
     pub device_id: String,
     pub initialized: bool,
+    #[serde(default)]
+    pub pin_only: bool,
     pub policy: SecurityPolicy,
     pub master_verifier: Option<Argon2HashRecord>,
     pub pin_record: Option<PinHashRecord>,
@@ -57,6 +59,7 @@ impl SecurityMetaPayload {
             format_version: SECURITY_META_FORMAT_VERSION,
             device_id: new_id(),
             initialized: false,
+            pin_only: false,
             policy: SecurityPolicy::default(),
             master_verifier: None,
             pin_record: None,
@@ -109,14 +112,12 @@ pub fn load_security_meta(
         )));
     }
 
-    let hmac_key = keyring
-        .get_secret(ACCOUNT_META_HMAC_KEY)?
-        .ok_or_else(|| {
-            AppError::CryptoIntegrityFailed(
-                "security.meta HMAC key missing from OS keyring (possible tampering or wipe)"
-                    .to_string(),
-            )
-        })?;
+    let hmac_key = keyring.get_secret(ACCOUNT_META_HMAC_KEY)?.ok_or_else(|| {
+        AppError::CryptoIntegrityFailed(
+            "security.meta HMAC key missing from OS keyring (possible tampering or wipe)"
+                .to_string(),
+        )
+    })?;
     let expected_tag = BASE64.decode(&envelope.hmac_b64).map_err(|e| {
         AppError::CryptoIntegrityFailed(format!("invalid security.meta HMAC base64: {e}"))
     })?;
@@ -131,9 +132,10 @@ pub fn load_security_meta(
         ));
     }
 
-    let payload: SecurityMetaPayload = serde_json::from_str(&envelope.payload_json).map_err(|e| {
-        AppError::CryptoIntegrityFailed(format!("invalid security.meta payload JSON: {e}"))
-    })?;
+    let payload: SecurityMetaPayload =
+        serde_json::from_str(&envelope.payload_json).map_err(|e| {
+            AppError::CryptoIntegrityFailed(format!("invalid security.meta payload JSON: {e}"))
+        })?;
     Ok(Some(payload))
 }
 

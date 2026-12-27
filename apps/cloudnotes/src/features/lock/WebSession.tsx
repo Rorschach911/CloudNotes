@@ -1,24 +1,21 @@
 import { SwitchConnection } from "@/features/connection/ConnectionGate";
-import { Button, Input, Modal } from "@cloudnotes/ui";
-import { ArrowRight, KeyRound, LogOut, UserRound } from "lucide-react";
+import { Button } from "@cloudnotes/ui";
+import { LogOut } from "lucide-react";
 import React, { useEffect, useState } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
-import { AccountPanel } from "@/features/account/AccountPanel";
 import { ChangePassword } from "@/features/account/PersonalAccount";
-import { hint, useResource, useWebAccount, WebAccountContext } from "@/features/account/shared";
-import { remoteAddress } from "@/lib/connection";
+import { WebAccountContext } from "@/features/account/shared";
 import { flushAllEditors } from "@/lib/editorRegistry";
 import { formatAppError, getSecurityStatus } from "@/lib/ipc";
 import {
-  hasWebSession, loginWeb, logoutWeb, readWebSession, setWebSession, SESSION_ENDED,
+  hasWebSession, logoutWeb, readWebSession, setWebSession, SESSION_ENDED,
   VAULT_LOCKED, VAULT_QUICK_LOCKED, watchWebSession, webPost, type WebSessionUser, type WebUser,
 } from "@/lib/web";
 import { useSecurityStore } from "@/stores/securityStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
-import { AppearanceMenu } from "./AppearanceMenu";
-import { MathChallenge } from "./MathChallenge";
+import { LoginForm } from "./ServerLogin";
 
 const screen = "cn-auth-screen grid h-full place-items-center overflow-y-auto bg-[var(--cn-bg-app)] p-5";
 
@@ -91,102 +88,9 @@ export function WebSession({ children }: { children: React.ReactNode }) {
   );
 }
 
-function LoginForm({ onLogin, initialError }: { onLogin: (user: WebSessionUser) => void; initialError: string }) {
-  const [error, setError] = useState(initialError);
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [answer, setAnswer] = useState("");
-  const [challenge, setChallenge] = useState("");
-  const [code, setCode] = useState("");
-  const [busy, setBusy] = useState(false);
-  const captcha = useResource<{ id: string; image: string }>("captcha");
-
-  const refresh = () => {
-    setAnswer("");
-    captcha.setData(undefined);
-    void captcha.refresh();
-  };
-  const login = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (busy || (!challenge && !captcha.data)) return;
-    setBusy(true);
-    setError("");
-    try {
-      const result = await loginWeb(challenge
-        ? { challenge, code: code.trim() }
-        : { username: username.trim(), password, captcha_id: captcha.data!.id, answer });
-      setPassword("");
-      if ("challenge" in result) {
-        setChallenge(result.challenge);
-      } else {
-        onLogin(result);
-      }
-    } catch (err) {
-      setError(formatAppError(err));
-      if (!challenge) refresh();
-      setCode("");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <main className={screen}>
-      <form className="cn-auth-card w-full max-w-sm space-y-5 rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-6 shadow-lg"
-        onSubmit={login}>
-        <div className="flex items-center gap-2.5">
-          <CloudNotesLogo size={56} />
-          <div className="flex-1">
-            <h1 className="m-0 text-xl font-semibold">CloudNotes</h1>
-            <p className={hint}>{challenge ? "登录二次认证" : "登录个人笔记服务器"}</p>
-          </div>
-          <AppearanceMenu />
-        </div>
-        <SwitchConnection />
-        {challenge ? (
-          <Input label="动态验证码或恢复码" name="code" autoFocus autoComplete="one-time-code"
-            autoCapitalize="none" spellCheck={false} value={code} required
-            hint="输入 Authenticator 的 6 位动态验证码，或使用一次性恢复码。"
-            onChange={(event) => setCode(event.target.value)} />
-        ) : (
-          <>
-            <Input label="用户名" name="username" autoFocus autoComplete="username" required
-              autoCapitalize="none" spellCheck={false} leftIcon={<UserRound size={15} />}
-              value={username} onChange={(event) => setUsername(event.target.value)} />
-            <Input label="登录密码" type="password" name="password" autoComplete="current-password" required
-              leftIcon={<KeyRound size={15} />} value={password} onChange={(event) => setPassword(event.target.value)} />
-            <MathChallenge image={captcha.data?.image ?? ""} answer={answer} onAnswer={setAnswer}
-              onRefresh={() => { setError(""); refresh(); }} disabled={busy || captcha.loading} />
-            {captcha.notice}
-          </>
-        )}
-        {error && <p role="alert" className="text-xs text-[var(--cn-danger)]">{error}</p>}
-        <Button type="submit" variant="primary" size="lg" className="w-full" loading={busy}
-          disabled={challenge ? !code.trim() : !username.trim() || !password || !answer || !captcha.data}
-          rightIcon={<ArrowRight size={16} />}>
-          {challenge ? "验证并登录" : "登录"}
-        </Button>
-        {challenge && <Button variant="ghost" className="w-full" disabled={busy} onClick={() => {
-          setChallenge("");
-          setCode("");
-          setError("");
-          refresh();
-        }}>返回登录</Button>}
-        <p className={hint}>
-          账号由管理员创建。登录后还需使用主密码解锁保险库，请仅连接可信服务器。
-          {(remoteAddress() ? remoteAddress()?.startsWith("http:") : !window.isSecureContext) && <strong className="block text-[var(--cn-danger)]">当前连接未加密，建议改用 HTTPS。</strong>}
-        </p>
-      </form>
-    </main>
-  );
-}
-
 export function WebLogoutButton() {
-  const { user } = useWebAccount();
-  const locked = useSecurityStore((s) => !s.status?.initialized || s.status.lock_state !== "unlocked");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [manage, setManage] = useState(false);
   const logout = async () => {
     setBusy(true);
     try {
@@ -199,15 +103,6 @@ export function WebLogoutButton() {
   };
   return (
     <div className="text-center">
-      {locked && !user.must_change && (
-        <>
-          <Button leftIcon={<UserRound size={14} />} size="sm" variant="ghost"
-            onClick={() => setManage(true)}>账号管理</Button>
-          <Modal title="账号管理" size="xl" open={manage} onClose={() => setManage(false)}>
-            <AccountPanel />
-          </Modal>
-        </>
-      )}
       <Button leftIcon={<LogOut size={14} />} variant="ghost" size="sm" loading={busy}
         onClick={() => void logout()}>退出登录</Button>
       {error && <p role="alert" className="text-xs text-[var(--cn-danger)]">{error}</p>}

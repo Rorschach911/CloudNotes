@@ -138,8 +138,8 @@ export function RestoreVaultPanel({ workspaceId, busy, setBusy, pickFile }: Prop
           浏览
         </Button>
       </div>
-      <Input label="备份时的主密码或工作空间独立密码" type="password" autoComplete="off"
-        disabled={busy} value={password} onChange={(e) => setPassword(e.target.value)} />
+      <Input label="来源保险库的完整 24 词、旧版主密码或工作空间独立密码" type="password" autoComplete="off"
+        hint="恢复词请用空格分隔。" disabled={busy} value={password} onChange={(e) => setPassword(e.target.value)} />
       <label className="flex items-center gap-2 text-xs text-[var(--cn-text-primary)]">
         <input type="checkbox" checked={join} disabled={busy}
           className="accent-[var(--cn-accent)]" onChange={(e) => setJoin(e.target.checked)} />
@@ -148,7 +148,7 @@ export function RestoreVaultPanel({ workspaceId, busy, setBusy, pickFile }: Prop
       <p className="text-xs leading-relaxed text-[var(--cn-text-secondary)]">
         {join
           ? "保留原工作空间 ID 和同步密钥。本机已有同一工作空间时将停止恢复。完成后需手动配置原 WebDAV 或 S3 服务。"
-          : "新建独立副本，已有笔记和云端数据保持不变。共享空间改用本机主密码，独立空间沿用备份时的独立密码。"}
+          : "新建独立副本，已有笔记和云端数据保持不变。共享空间改用本机 PIN，独立空间沿用备份时的独立密码。"}
       </p>
       {error && <p role="alert" className="text-xs text-[var(--cn-danger)]">{error}</p>}
       <div className="flex justify-end">

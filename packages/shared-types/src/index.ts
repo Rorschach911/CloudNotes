@@ -45,6 +45,7 @@ export interface SecurityPolicy {
 
 export interface SecurityStatus {
   initialized: boolean;
+  pin_only: boolean;
   lock_state: LockState;
   pin_enabled: boolean;
   pin_format: PinFormat;
@@ -56,13 +57,14 @@ export interface SecurityStatus {
   policy: SecurityPolicy;
 }
 
-export interface InitMasterSecurityInput {
-  master_password: string;
-  pin_code?: string | null;
-  pin_format?: PinFormat | null;
-  enable_biometric: boolean;
-  enable_keychain: boolean;
+export interface InitPinSecurityInput {
+  pin: string;
   initial_workspace_name?: string | null;
+}
+
+export interface MigratePinSecurityInput {
+  master_password: string;
+  pin: string;
 }
 
 export interface InitMasterSecurityResult {
@@ -71,28 +73,13 @@ export interface InitMasterSecurityResult {
   status: SecurityStatus;
 }
 
-export interface UnlockRecoveryInput {
+export interface RecoverPinInput {
   mnemonic_words: string[];
-  new_master_password: string;
-  new_pin?: string | null;
-  new_pin_format?: PinFormat | null;
+  pin: string;
 }
 
 export interface UpdateSecurityPolicyInput {
-  new_pin?: string | null;
-  clear_pin?: boolean | null;
-  current_master_password?: string | null;
   policy: SecurityPolicy;
-}
-
-export interface RotateMasterPasswordInput {
-  current_master_password: string;
-  new_master_password: string;
-}
-
-export interface RotateMasterPasswordResult {
-  workspaces_rotated: number;
-  elapsed_ms: number;
 }
 
 export interface WorkspaceSummary {

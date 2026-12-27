@@ -1,26 +1,25 @@
 import type {
-  InitMasterSecurityInput,
+  InitPinSecurityInput,
   InitMasterSecurityResult,
-  RotateMasterPasswordInput,
-  RotateMasterPasswordResult,
+  MigratePinSecurityInput,
+  RecoverPinInput,
   SecurityStatus,
-  UnlockRecoveryInput,
   UpdateSecurityPolicyInput,
 } from "@cloudnotes/shared-types";
 import { create } from "zustand";
 import { flushAllEditors } from "@/lib/editorRegistry";
+import { webSessionGeneration } from "@/lib/web";
 import {
   formatAppError,
   getSecurityStatus,
-  initMasterSecurity as ipcInitMasterSecurity,
+  initPinSecurity,
   isTauriRuntime,
   lockClient,
-  rotateMasterPassword as ipcRotateMasterPassword,
+  migratePinSecurity,
+  recoverPin as ipcRecoverPin,
+  changePin as ipcChangePin,
   type NativeVerification,
-  unlockWithBiometric,
-  unlockWithPassword,
   unlockWithPin,
-  unlockWithRecoveryKit,
   updateSecurityPolicy as ipcUpdateSecurityPolicy,
   type SecurityLockChangedEvent,
 } from "@/lib/ipc";
@@ -35,17 +34,14 @@ interface SecurityStoreState {
   isTauri: boolean;
 
   refreshStatus: () => Promise<SecurityStatus | null>;
-  initMaster: (input: InitMasterSecurityInput) => Promise<InitMasterSecurityResult>;
+  initPin: (input: InitPinSecurityInput) => Promise<InitMasterSecurityResult>;
   completeOnboarding: () => void;
   lock: (deep?: boolean) => Promise<void>;
-  unlockPin: (pin: string, verification?: NativeVerification) => Promise<SecurityStatus>;
-  unlockPassword: (masterPassword: string, verification?: NativeVerification) => Promise<SecurityStatus>;
-  unlockBiometric: (reason?: string | null, verification?: NativeVerification) => Promise<SecurityStatus>;
-  unlockRecovery: (input: UnlockRecoveryInput, verification?: NativeVerification) => Promise<SecurityStatus>;
+  unlockPin: (pin: string) => Promise<SecurityStatus>;
+  migratePin: (input: MigratePinSecurityInput, verification?: NativeVerification) => Promise<SecurityStatus>;
+  recoverPin: (input: RecoverPinInput) => Promise<SecurityStatus>;
+  changePin: (currentPin: string, newPin: string) => Promise<SecurityStatus>;
   updatePolicy: (input: UpdateSecurityPolicyInput) => Promise<SecurityStatus>;
-  rotateMasterPassword: (
-    input: RotateMasterPasswordInput,
-  ) => Promise<RotateMasterPasswordResult>;
   handleLockEvent: (event: SecurityLockChangedEvent) => void;
   clearError: () => void;
 }
@@ -80,10 +76,10 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
     }
   },
 
-  initMaster: async (input) => {
+  initPin: async (input) => {
     set({ loading: true, error: null, onboardingActive: true });
     try {
-      const res = await ipcInitMasterSecurity(input);
+      const res = await initPinSecurity(input);
       set({
         status: res.status,
         loading: false,
@@ -111,6 +107,7 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
         status,
         loading: false,
         lastLockReason: deep ? "manual_deep_lock" : "manual_quick_lock",
+        onboardingActive: false,
       });
     } catch (err) {
       set({ loading: false, error: formatAppError(err) });
@@ -122,67 +119,10 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
     }
   },
 
-  unlockPin: async (pin, verification) => {
-    set({ loading: true, error: null });
-    try {
-      const status = await unlockWithPin(pin, verification);
-      set({ status, loading: false, error: null });
-      return status;
-    } catch (err) {
-      const msg = formatAppError(err);
-      set({ loading: false, error: msg });
-      // Refresh status so failed_pin_attempts / lockout_until / pin_disabled_require_master stay accurate
-      try {
-        const latest = await getSecurityStatus();
-        set({ status: latest });
-      } catch {
-        // ignore secondary error
-      }
-      throw err;
-    }
-  },
-
-  unlockPassword: async (masterPassword, verification) => {
-    set({ loading: true, error: null });
-    try {
-      const status = await unlockWithPassword(masterPassword, verification);
-      set({ status, loading: false, error: null });
-      return status;
-    } catch (err) {
-      set({ loading: false, error: formatAppError(err) });
-      try {
-        const latest = await getSecurityStatus();
-        if (isTauriRuntime() || latest.lock_state !== "unlocked") set({ status: latest });
-      } catch {
-        // ignore
-      }
-      throw err;
-    }
-  },
-
-  unlockBiometric: async (reason, verification) => {
-    set({ loading: true, error: null });
-    try {
-      const status = await unlockWithBiometric(reason ?? "解锁 CloudNotes 加密工作空间", verification);
-      set({ status, loading: false, error: null });
-      return status;
-    } catch (err) {
-      set({ loading: false, error: formatAppError(err) });
-      throw err;
-    }
-  },
-
-  unlockRecovery: async (input, verification) => {
-    set({ loading: true, error: null });
-    try {
-      const status = await unlockWithRecoveryKit(input, verification);
-      set({ status, loading: false, error: null });
-      return status;
-    } catch (err) {
-      set({ loading: false, error: formatAppError(err) });
-      throw err;
-    }
-  },
+  unlockPin: (pin) => verifyPinAction(() => unlockWithPin(pin)),
+  migratePin: (input, verification) => verifyPinAction(() => migratePinSecurity(input, verification)),
+  recoverPin: (input) => verifyPinAction(() => ipcRecoverPin(input)),
+  changePin: (currentPin, newPin) => verifyPinAction(() => ipcChangePin(currentPin, newPin)),
 
   updatePolicy: async (input) => {
     set({ error: null });
@@ -190,16 +130,6 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
       const status = await ipcUpdateSecurityPolicy(input);
       set({ status });
       return status;
-    } catch (err) {
-      set({ error: formatAppError(err) });
-      throw err;
-    }
-  },
-
-  rotateMasterPassword: async (input) => {
-    set({ error: null });
-    try {
-      return await ipcRotateMasterPassword(input);
     } catch (err) {
       set({ error: formatAppError(err) });
       throw err;
@@ -216,7 +146,7 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
           lockout_until: event.lockout_until,
         },
         lastLockReason: event.reason,
-        onboardingActive: !isTauriRuntime() && event.lock_state !== "unlocked" ? false : get().onboardingActive,
+        onboardingActive: event.lock_state === "unlocked" && get().onboardingActive,
       });
     }
     // Pull full fresh SecurityStatus in background
@@ -229,3 +159,27 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
 
   clearError: () => set({ error: null }),
 }));
+
+async function verifyPinAction(action: () => Promise<SecurityStatus>) {
+  const { setState, getState } = useSecurityStore;
+  const generation = webSessionGeneration();
+  setState({ loading: true, error: null });
+  try {
+    const status = await action();
+    if (generation !== webSessionGeneration()) throw new Error("登录会话已切换。");
+    setState({ status, loading: false, error: null });
+    return status;
+  } catch (err) {
+    if (generation !== webSessionGeneration()) throw err;
+    // A wrong current PIN during a PIN change can also trigger a deep lock.
+    // Refresh counters and cooldowns without adopting a different tab's unlock.
+    const previous = getState().status;
+    const latest = await getSecurityStatus().catch(() => null);
+    if (generation !== webSessionGeneration()) throw err;
+    if (previous === getState().status && latest && latest.lock_state !== "unlocked") {
+      setState({ status: latest });
+    }
+    setState({ loading: false, error: formatAppError(err) });
+    throw err;
+  }
+}

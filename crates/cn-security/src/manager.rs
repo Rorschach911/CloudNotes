@@ -19,10 +19,9 @@ use crate::blind_capture::{BlindCaptureEntry, BlindCaptureQueue};
 use crate::clock::Clock;
 use crate::keyring_store::CredentialStore;
 use crate::meta::{
-    ensure_device_secret, get_device_secret, load_security_meta,
-    purge_device_secret, save_security_meta,
-    unwrap_master_for_biometric, unwrap_master_for_pin, wrap_master_for_biometric,
-    wrap_master_for_pin, SecurityMetaPayload,
+    ensure_device_secret, get_device_secret, load_security_meta, purge_device_secret,
+    save_security_meta, unwrap_master_for_biometric, unwrap_master_for_pin,
+    wrap_master_for_biometric, wrap_master_for_pin, SecurityMetaPayload,
 };
 use crate::pin::{
     evaluate_pin_failure, hash_pin, hash_secret_argon2, remaining_cooldown_secs,
@@ -188,14 +187,43 @@ impl SecurityManager {
         enable_biometric: bool,
         enable_keychain: bool,
     ) -> AppResult<(Vec<String>, SecurityStatus)> {
+        self.init_security(
+            master_password,
+            pin_code,
+            pin_format,
+            enable_biometric,
+            enable_keychain,
+            false,
+        )
+    }
+
+    pub fn init_security(
+        &self,
+        master_password: &str,
+        pin_code: Option<&str>,
+        pin_format: PinFormat,
+        enable_biometric: bool,
+        enable_keychain: bool,
+        pin_only: bool,
+    ) -> AppResult<(Vec<String>, SecurityStatus)> {
+        if pin_only && (pin_code.is_none() || enable_biometric || !enable_keychain) {
+            return Err(AppError::InvalidInput("必须配置 PIN 和设备密钥。".into()));
+        }
         cn_core::validate_password(master_password)?;
 
         let recovery_words = generate_recovery_words()?;
-        let (master_verifier, _) = hash_secret_argon2(master_password, self.kdf_override.clone())?;
+        let master_verifier = if pin_only {
+            None
+        } else {
+            Some(hash_secret_argon2(master_password, self.kdf_override.clone())?.0)
+        };
 
         let (pin_record, pin_hash_opt) = match pin_code {
             Some(pin) => {
-                let (rec, digest) = hash_pin(pin, pin_format, self.kdf_override.clone())?;
+                let (mut rec, digest) = hash_pin(pin, pin_format, self.kdf_override.clone())?;
+                if pin_only {
+                    rec.hash_b64 = crate::pin::pin_verifier(&digest);
+                }
                 (Some(rec), Some(digest))
             }
             None => (None, None),
@@ -247,9 +275,10 @@ impl SecurityManager {
             ..Default::default()
         };
 
+        guard.meta.pin_only = pin_only;
         guard.meta.initialized = true;
         guard.meta.policy = policy;
-        guard.meta.master_verifier = Some(master_verifier);
+        guard.meta.master_verifier = master_verifier;
         guard.meta.pin_record = pin_record;
         guard.meta.failed_pin_attempts = 0;
         guard.meta.lockout_until = None;
@@ -456,7 +485,7 @@ impl SecurityManager {
         let now = self.clock.now_ms();
 
         // Snapshot metadata for verification without holding the write lock across Argon2id.
-        let (pin_record, current_lock_state, device_id, policy, wrapped_pin) = {
+        let (pin_record, current_lock_state, device_id, policy, wrapped_pin, pin_only) = {
             let guard = self.state.read();
             if !guard.meta.initialized {
                 return Err(AppError::NotInitialized);
@@ -467,9 +496,10 @@ impl SecurityManager {
             if let Some(retry_after_sec) = remaining_cooldown_secs(guard.meta.lockout_until, now) {
                 return Err(AppError::LockoutCooldown { retry_after_sec });
             }
-            let pin_record = guard.meta.pin_record.clone().ok_or_else(|| {
-                AppError::InvalidInput("PIN lock is not configured".to_string())
-            })?;
+            let pin_record =
+                guard.meta.pin_record.clone().ok_or_else(|| {
+                    AppError::InvalidInput("PIN lock is not configured".to_string())
+                })?;
             if !guard.meta.policy.pin_enabled {
                 return Err(AppError::InvalidInput("PIN lock is disabled".to_string()));
             }
@@ -479,12 +509,16 @@ impl SecurityManager {
                 guard.meta.device_id.clone(),
                 guard.meta.policy.clone(),
                 guard.meta.wrapped_master_pin.clone(),
+                guard.meta.pin_only,
             )
         };
 
         // Verify PIN with Argon2id (outside lock).
-        let verified_pin_hash =
-            verify_secret_argon2(pin, &pin_record.kdf, &pin_record.hash_b64)?;
+        let verified_pin_hash = if pin_only {
+            crate::pin::verify_pin_only(pin, &pin_record)?
+        } else {
+            verify_secret_argon2(pin, &pin_record.kdf, &pin_record.hash_b64)?
+        };
 
         let pin_hash = match verified_pin_hash {
             Some(hash) => hash,
@@ -539,11 +573,10 @@ impl SecurityManager {
             let wrapped = wrapped_pin.ok_or(AppError::ClientLocked {
                 mode: LockMode::Deep,
             })?;
-            let device_secret = get_device_secret(self.keyring.as_ref())?.ok_or(
-                AppError::ClientLocked {
+            let device_secret =
+                get_device_secret(self.keyring.as_ref())?.ok_or(AppError::ClientLocked {
                     mode: LockMode::Deep,
-                },
-            )?;
+                })?;
             let master_password =
                 unwrap_master_for_pin(&device_secret, &pin_hash, &device_id, &wrapped)?;
             let map = unlock_shared_workspaces(&master_password, workspace_metas)?;
@@ -588,6 +621,9 @@ impl SecurityManager {
             )
         };
 
+        if self.state.read().meta.pin_only {
+            return Err(AppError::InvalidInput("请使用 PIN 解锁。".into()));
+        }
         // Verify against `master_verifier` when present.
         if let Some(rec) = verifier {
             if verify_secret_argon2(master_password, &rec.kdf, &rec.hash_b64)?.is_none() {
@@ -683,11 +719,10 @@ impl SecurityManager {
             let wrapped = wrapped_bio.ok_or(AppError::ClientLocked {
                 mode: LockMode::Deep,
             })?;
-            let device_secret = get_device_secret(self.keyring.as_ref())?.ok_or(
-                AppError::ClientLocked {
+            let device_secret =
+                get_device_secret(self.keyring.as_ref())?.ok_or(AppError::ClientLocked {
                     mode: LockMode::Deep,
-                },
-            )?;
+                })?;
             let master_password =
                 unwrap_master_for_biometric(&device_secret, &device_id, &wrapped)?;
             let map = unlock_shared_workspaces(&master_password, workspace_metas)?;
@@ -720,6 +755,28 @@ impl SecurityManager {
         new_pin_format: Option<PinFormat>,
         workspace_metas: &[VaultMeta],
     ) -> AppResult<(Vec<VaultMeta>, SecurityStatus)> {
+        self.recover_security(
+            recovery_words,
+            new_master_password,
+            new_pin,
+            new_pin_format,
+            workspace_metas,
+            false,
+        )
+    }
+
+    pub fn recover_security(
+        &self,
+        recovery_words: &[String],
+        new_master_password: &str,
+        new_pin: Option<&str>,
+        new_pin_format: Option<PinFormat>,
+        workspace_metas: &[VaultMeta],
+        pin_only: bool,
+    ) -> AppResult<(Vec<VaultMeta>, SecurityStatus)> {
+        if pin_only && new_pin.is_none() || !pin_only && self.state.read().meta.pin_only {
+            return Err(AppError::InvalidInput("恢复时需设置 PIN。".into()));
+        }
         cn_core::validate_password(new_master_password)?;
         if !self.state.read().meta.initialized {
             return Err(AppError::NotInitialized);
@@ -752,8 +809,11 @@ impl SecurityManager {
             }
         }
 
-        let (master_verifier, _) =
-            hash_secret_argon2(new_master_password, self.kdf_override.clone())?;
+        let master_verifier = if pin_only {
+            None
+        } else {
+            Some(hash_secret_argon2(new_master_password, self.kdf_override.clone())?.0)
+        };
 
         let now = self.clock.now_ms();
         let mut guard = self.state.write();
@@ -762,7 +822,12 @@ impl SecurityManager {
         let pin_fmt = new_pin_format.unwrap_or(PinFormat::Digits6);
         let (pin_record, pin_hash_opt) = match new_pin {
             Some(pin) => {
-                let (rec, digest) = hash_pin(pin, pin_fmt, self.kdf_override.clone())?;
+                let (mut rec, digest) = hash_pin(pin, pin_fmt, self.kdf_override.clone())?;
+                if pin_only {
+                    rec.hash_b64 = crate::pin::pin_verifier(&digest);
+                    guard.meta.policy.biometric_enabled = false;
+                    guard.meta.policy.keychain_enabled = true;
+                }
                 guard.meta.policy.pin_enabled = true;
                 guard.meta.policy.pin_format = pin_fmt;
                 (Some(rec), Some(digest))
@@ -802,7 +867,8 @@ impl SecurityManager {
         }
 
         let mut recovered = guard.meta.clone();
-        recovered.master_verifier = Some(master_verifier);
+        recovered.pin_only = pin_only;
+        recovered.master_verifier = master_verifier;
         recovered.pin_record = pin_record;
         recovered.failed_pin_attempts = 0;
         recovered.lockout_until = None;
@@ -832,6 +898,9 @@ impl SecurityManager {
         self.require_unlocked()?;
         cn_core::validate_password(new_master_password)?;
 
+        if self.state.read().meta.pin_only {
+            return Err(AppError::InvalidInput("当前保险库仅使用 PIN。".into()));
+        }
         let started = Instant::now();
         let verifier = self.state.read().meta.master_verifier.clone();
         if let Some(rec) = verifier {
@@ -858,8 +927,7 @@ impl SecurityManager {
             }
         }
 
-        let (new_verifier, _) =
-            hash_secret_argon2(new_master_password, self.kdf_override.clone())?;
+        let (new_verifier, _) = hash_secret_argon2(new_master_password, self.kdf_override.clone())?;
         let now = self.clock.now_ms();
         let mut guard = self.state.write();
         let device_id = guard.meta.device_id.clone();
@@ -870,9 +938,10 @@ impl SecurityManager {
         if guard.meta.policy.keychain_enabled {
             let device_secret = ensure_device_secret(self.keyring.as_ref())?;
             if let Some(ref pin_rec) = guard.meta.pin_record {
-                if let Ok(pin_hash_vec) =
-                    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &pin_rec.hash_b64)
-                {
+                if let Ok(pin_hash_vec) = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    &pin_rec.hash_b64,
+                ) {
                     if let Ok(pin_hash) = <[u8; 32]>::try_from(pin_hash_vec.as_slice()) {
                         guard.meta.wrapped_master_pin = Some(wrap_master_for_pin(
                             &device_secret,
@@ -914,11 +983,26 @@ impl SecurityManager {
         self.require_unlocked()?;
         let now = self.clock.now_ms();
 
+        let pin_only = self.state.read().meta.pin_only;
+        if pin_only
+            && (input.clear_pin.unwrap_or(false)
+                || !input.policy.pin_enabled
+                || input.policy.biometric_enabled
+                || !input.policy.keychain_enabled
+                || input.current_master_password.is_some())
+        {
+            return Err(AppError::InvalidInput(
+                "PIN 模式不能关闭设备密钥、PIN 或启用其他解锁方式。".into(),
+            ));
+        }
         // Prepare new PIN hash outside write lock if requested.
         let new_pin_hashed = match input.new_pin.as_deref() {
             Some(pin) => {
-                let (rec, digest) =
+                let (mut rec, digest) =
                     hash_pin(pin, input.policy.pin_format, self.kdf_override.clone())?;
+                if pin_only {
+                    rec.hash_b64 = crate::pin::pin_verifier(&digest);
+                }
                 Some((rec, digest))
             }
             None => None,
@@ -945,7 +1029,12 @@ impl SecurityManager {
         // Retain the format needed to unlock with an existing PIN until it is replaced.
         guard.meta.policy.pin_format =
             if new_pin_hashed.is_none() && !input.clear_pin.unwrap_or(false) {
-                guard.meta.pin_record.as_ref().map(|p| p.format).unwrap_or(PinFormat::Digits6)
+                guard
+                    .meta
+                    .pin_record
+                    .as_ref()
+                    .map(|p| p.format)
+                    .unwrap_or(PinFormat::Digits6)
             } else {
                 PinFormat::Digits6
             };
@@ -994,7 +1083,8 @@ impl SecurityManager {
                                 &base64::engine::general_purpose::STANDARD,
                                 &pin_rec.hash_b64,
                             ) {
-                                if let Ok(pin_hash) = <[u8; 32]>::try_from(pin_hash_vec.as_slice()) {
+                                if let Ok(pin_hash) = <[u8; 32]>::try_from(pin_hash_vec.as_slice())
+                                {
                                     guard.meta.wrapped_master_pin = Some(wrap_master_for_pin(
                                         &device_secret,
                                         &pin_hash,
@@ -1006,11 +1096,8 @@ impl SecurityManager {
                         }
                     }
                     if need_bio_wrap {
-                        guard.meta.wrapped_master_biometric = Some(wrap_master_for_biometric(
-                            &device_secret,
-                            &device_id,
-                            pw,
-                        )?);
+                        guard.meta.wrapped_master_biometric =
+                            Some(wrap_master_for_biometric(&device_secret, &device_id, pw)?);
                     }
                 }
             }
@@ -1032,11 +1119,7 @@ impl SecurityManager {
     ///
     /// Rejects with `AppError::ClientLocked` when locked and blind capture is disabled.
     /// Never exposes any existing notes or previously queued captures.
-    pub fn enqueue_blind_capture(
-        &self,
-        content: &str,
-        tags: Vec<String>,
-    ) -> AppResult<String> {
+    pub fn enqueue_blind_capture(&self, content: &str, tags: Vec<String>) -> AppResult<String> {
         let _ = self.check_grace_escalation();
         let now = self.clock.now_ms();
         {
@@ -1079,12 +1162,10 @@ impl SecurityManager {
 
     fn build_status_locked(&self, guard: &RuntimeState) -> SecurityStatus {
         let now = self.clock.now_ms();
-        let active_lockout = guard
-            .meta
-            .lockout_until
-            .filter(|&until| until > now);
+        let active_lockout = guard.meta.lockout_until.filter(|&until| until > now);
         SecurityStatus {
             initialized: guard.meta.initialized,
+            pin_only: guard.meta.pin_only,
             lock_state: guard.lock_state,
             pin_enabled: guard.meta.policy.pin_enabled && guard.meta.pin_record.is_some(),
             pin_format: guard.meta.policy.pin_format,

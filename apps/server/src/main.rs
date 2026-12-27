@@ -102,9 +102,12 @@ async fn main() -> Result<()> {
             }
         }
     });
-    axum::serve(listener, http::router(state, dist))
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    axum::serve(
+        listener,
+        http::router(state, dist).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await?;
     Ok(())
 }
 

@@ -162,9 +162,9 @@ impl AppCoreService {
         self.check_vault_destination(&id)?;
 
         validate_external_meta(&src)?;
-        let keys = src
-            .unlock_with_password(password)
-            .map_err(|_| AppError::InvalidInput("备份密码不正确或加密信息已损坏".into()))?;
+        let keys = unlock_source(&src, password).map_err(|_| {
+            AppError::InvalidInput("备份恢复词或密码不正确，或加密信息已损坏".into())
+        })?;
         let db_path = dir.join("vault.db");
         let source =
             VaultDb::open_existing(db_path.clone(), &src.workspace_id, &keys.db_key, true)?;
@@ -181,9 +181,10 @@ impl AppCoreService {
             )));
         }
         let master = self.security.get_cached_master_password()?;
-        let recovery = Zeroizing::new(self.load_recovery_words_with_password(&master).ok_or_else(
-            || AppError::InvalidInput("无法读取本机恢复信息，请使用主密码重新解锁".into()),
-        )?);
+        let recovery = Zeroizing::new(
+            self.load_recovery_words_with_password(&master)
+                .ok_or_else(|| AppError::InvalidInput("无法读取本机恢复信息，请重新解锁".into()))?,
+        );
         let target_password = match src.key_mode {
             KeyMode::SharedMaster => master.as_str(),
             KeyMode::IndependentPassword => password,
@@ -286,7 +287,7 @@ impl AppCoreService {
         }
         if self.security.get_cached_master_password()?.as_str() != master {
             return Err(AppError::InvalidInput(
-                "本机主密码已更改，请重新恢复".into(),
+                "本机保险库凭据已更改，请重新恢复".into(),
             ));
         }
         self.security.register_workspace_keys(id, target_keys)?;
@@ -420,4 +421,23 @@ impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for BlobReader<F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         (self.0)(buf)
     }
+}
+
+// A PIN belongs to the source device. Portable archives of PIN-only
+// installations are opened with their original full recovery kit.
+pub(super) fn unlock_source(meta: &VaultMeta, credential: &str) -> AppResult<VaultKeys> {
+    if meta.key_mode == KeyMode::SharedMaster
+        && credential.split_whitespace().count() == cn_crypto::RECOVERY_WORD_COUNT
+    {
+        let words = Zeroizing::new(
+            credential
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        );
+        if let Ok(keys) = meta.unlock_with_recovery(&words) {
+            return Ok(keys);
+        }
+    }
+    meta.unlock_with_password(credential)
 }

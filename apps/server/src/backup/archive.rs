@@ -44,7 +44,7 @@ fn included(path: &str, directory: bool) -> bool {
     }
     let parts: Vec<_> = path.split('/').collect();
     let local = match parts.as_slice() {
-        ["accounts.enc" | super::SETTINGS] => return !directory,
+        ["accounts.enc" | "security-audit.enc" | super::SETTINGS] => return !directory,
         ["users"] | ["users", _] => return directory,
         ["users", _, rest @ ..] => rest,
         other => other,

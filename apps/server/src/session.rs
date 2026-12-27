@@ -23,6 +23,10 @@ use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 mod actions;
+mod audit;
+mod auth;
+pub(crate) mod mail;
+use audit::{Audit, Kind};
 mod mcp;
 #[cfg(test)]
 mod tests;
@@ -33,6 +37,9 @@ const CHALLENGE_TTL: Duration = Duration::from_secs(180);
 
 pub struct Server {
     accounts: Accounts,
+    audit: Audit,
+    mail: mail::MailState,
+    word_challenges: HashMap<String, auth::WordChallenge>,
     grants: mcp::Grants,
     pub backups: Backups,
     pub captcha: CaptchaStore,
@@ -44,7 +51,7 @@ pub struct Server {
 struct Challenge {
     user: String,
     issued: Instant,
-    attempts: u8,
+    ip: String,
 }
 struct Session {
     id: String,
@@ -53,6 +60,7 @@ struct Session {
     active: Instant,
     last_active: i64,
     device: String,
+    recovered: bool,
     core: Option<AppCoreService>,
     binding: Option<(Instant, Zeroizing<String>)>,
 }
@@ -92,13 +100,15 @@ impl Attempts {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct Login {
     username: String,
     password: String,
     captcha_id: String,
     answer: String,
     code: Option<String>,
+    key: Option<String>,
 }
 #[derive(Deserialize)]
 pub struct Verify {
@@ -116,6 +126,9 @@ impl Server {
     ) -> AppResult<Self> {
         Ok(Self {
             accounts: Accounts::open(root, key, password)?,
+            audit: Audit::open(root, &key)?,
+            mail: mail::MailState::default(),
+            word_challenges: HashMap::new(),
             grants: mcp::Grants::open(root, &key)?,
             backups: Backups::open(root, key)?,
             secure_cookie,
@@ -127,6 +140,9 @@ impl Server {
     }
 
     pub fn expire(&mut self) {
+        self.mail.expire();
+        self.word_challenges
+            .retain(|_, p| p.issued.elapsed() < CHALLENGE_TTL);
         self.pending
             .retain(|_, v| v.issued.elapsed() < CHALLENGE_TTL);
         self.sessions.retain(|_, s| {
@@ -179,75 +195,6 @@ impl Server {
         format!("cn_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}")
     }
 
-    pub fn login(&mut self, h: &HeaderMap, input: Login) -> AppResult<SignIn> {
-        if !self.captcha.verify(&input.captcha_id, &input.answer) {
-            return Err(invalid("加法验证码错误或已过期，请刷新后重试。"));
-        }
-        self.credentials(h, &input.username, &input.password, input.code)
-    }
-    fn credentials(
-        &mut self,
-        h: &HeaderMap,
-        name: &str,
-        password: &str,
-        code: Option<String>,
-    ) -> AppResult<SignIn> {
-        let user = self.accounts.by_name(name);
-        let limit = self
-            .limits
-            .entry(user.map_or("", |u| &u.id).into())
-            .or_default();
-        limit.check()?;
-        // Perform the same Argon2 operation even if the account does not exist.
-        let check = user.unwrap_or(self.accounts.by_id(OWNER)?).check(password);
-        let user = limit.record(
-            check.and_then(|_| user.ok_or_else(|| invalid("账号或密码不正确，或账号已停用。"))),
-        )?;
-        let id = user.id.clone();
-        if user.factor.is_none() {
-            return self.issue(h, &id);
-        }
-        if self.pending.len() >= 512 {
-            return Err(invalid("登录请求过多，请稍后重试。"));
-        }
-        let challenge = random_token::<32>();
-        self.pending.insert(
-            challenge.clone(),
-            Challenge {
-                user: id,
-                issued: Instant::now(),
-                attempts: 0,
-            },
-        );
-        match code.filter(|v| !v.is_empty()) {
-            None => Ok((None, json!({"challenge":challenge}))),
-            Some(code) => self.verify(h, Verify { challenge, code }),
-        }
-    }
-
-    pub fn verify(&mut self, h: &HeaderMap, input: Verify) -> AppResult<SignIn> {
-        let mut pending = self
-            .pending
-            .remove(&input.challenge)
-            .filter(|p| p.issued.elapsed() < CHALLENGE_TTL)
-            .ok_or_else(|| invalid("二次验证已过期，请重新登录。"))?;
-        let mut user = self.accounts.by_id(&pending.user)?.clone();
-        let limit = self.limits.entry(format!("otp:{}", user.id)).or_default();
-        limit.check()?;
-        let result = limit.record(
-            user.factor
-                .as_mut()
-                .ok_or_else(|| invalid("请重新登录。"))?
-                .consume(&input.code),
-        );
-        if result.is_err() && pending.attempts < 4 {
-            pending.attempts += 1;
-            self.pending.insert(input.challenge, pending);
-        }
-        result?;
-        self.accounts.save(user.clone())?;
-        self.issue(h, &user.id)
-    }
     fn issue(&mut self, h: &HeaderMap, user: &str) -> AppResult<SignIn> {
         let mut info = self.accounts.info(self.accounts.by_id(user)?)?;
         if let Some(previous) = self.token(h, false) {
@@ -280,6 +227,7 @@ impl Server {
                 active: now,
                 last_active: now_ms(),
                 device,
+                recovered: false,
                 core: None,
                 binding: None,
             },
@@ -289,6 +237,8 @@ impl Server {
 
     fn revoke_others(&mut self, user: &str, keep: Option<&str>) {
         self.pending.retain(|_, p| p.user != user);
+        self.word_challenges
+            .retain(|_, p| p.user.as_deref() != Some(user));
         self.sessions
             .retain(|k, s| s.user != user || Some(k.as_str()) == keep);
         if let Some(s) = keep.and_then(|k| self.sessions.get_mut(k)) {
@@ -303,8 +253,11 @@ impl Server {
         self.accounts.by_id(&s.user)
     }
     pub fn ready(&self, token: &str, admin: bool) -> bool {
-        self.user(token)
-            .is_ok_and(|u| !u.disabled && !u.must_change && (!admin || u.admin()))
+        self.user(token).is_ok_and(|u| {
+            !u.disabled
+                && (!u.must_change || self.sessions[token].recovered)
+                && (!admin || u.admin())
+        })
     }
     pub fn logout(&mut self, token: &str) {
         self.sessions.remove(token);
@@ -324,10 +277,22 @@ impl Server {
         Ok(session.core.as_ref().unwrap())
     }
 
+    #[cfg(test)]
     pub fn command(&mut self, token: &str, cmd: &str, args: Value) -> AppResult<Value> {
+        self.command_request(&HeaderMap::new(), token, cmd, args)
+    }
+
+    pub fn command_request(
+        &mut self,
+        h: &HeaderMap,
+        token: &str,
+        cmd: &str,
+        args: Value,
+    ) -> AppResult<Value> {
         let user = self.user(token)?;
         let id = user.id.clone();
-        if user.quota_mb > 0
+        let quota_mb = user.quota_mb;
+        if quota_mb > 0
             && (cmd.starts_with("create_")
                 || cmd.starts_with("update_")
                 || matches!(
@@ -342,7 +307,7 @@ impl Server {
                         | "move_page_cross_workspace"
                         | "restore_page_snapshot"
                         | "ingest_attachment_bytes"
-                        | "init_master_security"
+                        | "init_pin_security"
                 ))
             && cmd != "update_security_policy"
         {
@@ -353,13 +318,20 @@ impl Server {
                     || serde_json::to_vec(&args).map_or(0, |b| b.len() as u64),
                     |b| (b.len() as u64).div_ceil(4) * 3,
                 );
-            if self.accounts.used(&id)?.saturating_add(extra) > user.quota_mb * MIB {
+            if self.accounts.used(&id)?.saturating_add(extra) > quota_mb * MIB {
                 return Err(invalid("存储配额不足，请清空回收站或联系管理员。"));
             }
         }
+        let resets_pin = matches!(cmd, "recover_pin" | "migrate_pin_security");
+        let limit_key = format!("recover-pin:{id}");
+        if resets_pin {
+            self.limits.entry(limit_key.clone()).or_default().check()?;
+        }
         let result = if cmd == "import_transfer" {
-            let remaining = if user.quota_mb == 0 { u64::MAX } else {
-                (user.quota_mb * MIB).saturating_sub(self.accounts.used(&id)?)
+            let remaining = if quota_mb == 0 {
+                u64::MAX
+            } else {
+                (quota_mb * MIB).saturating_sub(self.accounts.used(&id)?)
             };
             rpc::import_transfer(self.core(token, true)?, args, remaining)
         } else {
@@ -367,15 +339,16 @@ impl Server {
         };
         if matches!(
             cmd,
-            "init_master_security"
+            "init_pin_security"
                 | "create_workspace"
                 | "import_transfer"
                 | "update_workspace"
-                | "rotate_master_password"
+                | "change_pin"
                 | "update_security_policy"
-                | "unlock_with_recovery_kit"
+                | "recover_pin"
+                | "migrate_pin_security"
         ) && result.is_ok()
-            || cmd == "unlock_with_pin" && result.is_err()
+            || matches!(cmd, "unlock_with_pin" | "change_pin") && result.is_err()
         {
             // Other cores cache the registry and security policy. Drop stale keys.
             for (k, s) in &mut self.sessions {
@@ -384,9 +357,36 @@ impl Server {
                 }
             }
         }
-        if result.is_ok() && matches!(cmd, "rotate_master_password" | "unlock_with_recovery_kit") {
-            self.grants.revoke(&id)?;
+        if result.is_err()
+            && matches!(
+                cmd,
+                "change_pin" | "recover_pin" | "unlock_with_pin" | "migrate_pin_security"
+            )
+        {
+            self.audit
+                .warning(h, self.accounts.by_id(&id)?, "PIN 解锁、恢复或修改失败")?;
         }
-        result
+        let result = if resets_pin {
+            self.limits.entry(limit_key).or_default().record(result)
+        } else {
+            result
+        }?;
+        if matches!(cmd, "change_pin" | "recover_pin" | "migrate_pin_security") {
+            self.grants.revoke(&id)?;
+            self.revoke_others(&id, Some(token));
+            self.audit
+                .log(h, self.accounts.by_id(&id)?, "已修改或重置 PIN", true)?;
+        }
+        if resets_pin
+            || cmd == "init_pin_security"
+            || cmd == "unlock_with_pin" && self.accounts.by_id(&id)?.recovery_proofs.is_empty()
+        {
+            let mut user = self.accounts.by_id(&id)?.clone();
+            let core = self.sessions[token].core.as_ref().unwrap();
+            user.recovery_proofs =
+                core.recovery_login_proofs(|pos, word| self.accounts.word_proof(&id, pos, word))?;
+            self.accounts.save(user)?;
+        }
+        Ok(result)
     }
 }

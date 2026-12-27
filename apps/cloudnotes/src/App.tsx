@@ -3,6 +3,7 @@ import { Loader2 } from "lucide-react";
 import React, { useEffect } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { ConnectionGate, SwitchConnection } from "@/features/connection/ConnectionGate";
+import { SecurityAlert } from "@/features/account/SecurityAlert";
 import { WebSession, useWebLock } from "@/features/lock/WebSession";
 import { LockScreen } from "@/features/lock/LockScreen";
 import { OnboardingWizard } from "@/features/lock/OnboardingWizard";
@@ -58,7 +59,7 @@ function CloudNotesAppInner() {
   const setQuickCaptureOpen = useUiStore((s) => s.setQuickCaptureOpen);
 
   const isUnlockedWorkspaceReady = Boolean(
-    status && status.initialized && !onboardingActive && status.lock_state === "unlocked",
+    status && status.initialized && status.pin_only && !onboardingActive && status.lock_state === "unlocked",
   );
 
   useEffect(() => {
@@ -218,7 +219,7 @@ function CloudNotesAppInner() {
   }
 
   // SECURITY BOUNDARY 2: Locked -> COMPLETELY UNMOUNT workspace/editor DOM tree; render ONLY LockScreen!
-  if (status.lock_state !== "unlocked") {
+  if (!status.pin_only || status.lock_state !== "unlocked") {
     return <LockScreen />;
   }
 
@@ -285,7 +286,7 @@ class AppErrorBoundary extends React.Component<
 
 function ActiveClient() {
   const app = <ToastProvider><CloudNotesAppInner /></ToastProvider>;
-  return isTauriRuntime() ? app : <WebSession>{app}</WebSession>;
+  return isTauriRuntime() ? app : <WebSession>{app}<SecurityAlert /></WebSession>;
 }
 
 export default function App() {

@@ -2,6 +2,7 @@
 
 mod join;
 mod local_backup;
+mod pin_security;
 mod privacy;
 mod restore;
 mod starter;
@@ -415,18 +416,28 @@ impl AppCoreService {
         &self,
         input: InitMasterSecurityInput,
     ) -> AppResult<InitMasterSecurityResult> {
+        self.initialize_security(input, false)
+    }
+
+    fn initialize_security(
+        &self,
+        input: InitMasterSecurityInput,
+        pin_only: bool,
+    ) -> AppResult<InitMasterSecurityResult> {
         let pin_format = input.pin_format.unwrap_or(PinFormat::Digits6);
         let pin_ref = input.pin_code.as_deref();
+        let credential = Zeroizing::new(input.master_password);
 
-        let (recovery_words, _status) = self.security.init_master_security(
-            &input.master_password,
+        let (recovery_words, _status) = self.security.init_security(
+            &credential,
             pin_ref,
             pin_format,
             input.enable_biometric,
             input.enable_keychain,
+            pin_only,
         )?;
 
-        self.persist_recovery_envelope(&input.master_password, &recovery_words)?;
+        self.persist_recovery_envelope(&credential, &recovery_words)?;
 
         // Create default encrypted workspace immediately with a welcoming starter page.
         let ws_name = input
@@ -526,6 +537,9 @@ impl AppCoreService {
         &self,
         input: UpdateSecurityPolicyInput,
     ) -> AppResult<SecurityStatus> {
+        if self.get_security_status().pin_only && input.new_pin.is_some() {
+            return Err(AppError::InvalidInput("请先验证当前 PIN。".into()));
+        }
         self.security.update_security_policy(input)
     }
 

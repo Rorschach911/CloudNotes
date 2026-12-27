@@ -49,7 +49,7 @@ export function TransferPanel({ workspaceId }: { workspaceId: string }) {
       <p className="text-xs leading-relaxed text-[var(--cn-text-secondary)]">
         {local
           ? "制作当前工作空间的加密迁移包（最多 16 MiB），再登录目标服务器，进入数据管理导入。迁移不含未保存的草稿和同步凭据。"
-          : "上传本地客户端生成的迁移包和迁移码，服务器将解密并创建由本账号主密码保护的副本。仅在可信服务器上使用，支持 HTTPS 或本机连接，最大 16 MiB。"}
+          : "上传本地客户端生成的迁移包和迁移码，服务器将解密并创建由本账号 PIN 保护的副本。仅在可信服务器上使用，支持 HTTPS 或本机连接，最大 16 MiB。"}
         从服务器迁回本地时，请下载上方的加密归档，在本地模式恢复为独立副本。
       </p>
       {local ? code && (

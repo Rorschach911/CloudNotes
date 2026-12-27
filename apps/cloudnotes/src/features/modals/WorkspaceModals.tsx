@@ -205,7 +205,7 @@ export function WorkspaceModals() {
                     启用独立加密密码（可选）
                   </div>
                   <div className="text-[11px] text-[var(--cn-text-secondary)]">
-                    与主密码隔离派生独立数据密钥，切换进入时需单独验证密码
+                    使用独立的数据密钥，切换进入时需单独验证密码
                   </div>
                 </div>
               </div>

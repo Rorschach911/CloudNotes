@@ -1,29 +1,14 @@
 import { SwitchConnection } from "@/features/connection/ConnectionGate";
-import type { PinFormat } from "@cloudnotes/shared-types";
 import { Badge, Button, Input, useToast } from "@cloudnotes/ui";
-import {
-  AlertTriangle,
-  ArrowLeft,
-  ArrowRight,
-  Check,
-  CheckCircle2,
-  Copy,
-  Eye,
-  EyeOff,
-  Fingerprint,
-  KeyRound,
-  Lock,
-  Printer,
-} from "lucide-react";
-import React, { useMemo, useState } from "react";
+import { AlertTriangle, ArrowLeft, ArrowRight, Check, Copy, Printer } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { NewPinFields, readNewPin } from "./PinFields";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
-import { evaluatePasswordStrength } from "@/lib/format";
-import { passwordRule, validPassword, validPin } from "@/lib/password";
 import { WebLogoutButton } from "./WebSession";
 import { formatAppError } from "@/lib/ipc";
 import { useSecurityStore } from "@/stores/securityStore";
 
-type WizardStep = 1 | 2 | 3 | 4;
+type WizardStep = 1 | 2 | 3;
 
 function pickThreeDistinctIndices(total: number): number[] {
   const max = Math.max(3, total);
@@ -36,19 +21,16 @@ function pickThreeDistinctIndices(total: number): number[] {
 
 export function OnboardingWizard() {
   const { pushToast } = useToast();
-  const status = useSecurityStore((s) => s.status);
   const isTauri = useSecurityStore((s) => s.isTauri);
-  const initMaster = useSecurityStore((s) => s.initMaster);
-  const updatePolicy = useSecurityStore((s) => s.updatePolicy);
+  const initPin = useSecurityStore((s) => s.initPin);
   const completeOnboarding = useSecurityStore((s) => s.completeOnboarding);
 
   const [step, setStep] = useState<WizardStep>(1);
+  const screen = useRef<HTMLDivElement>(null);
+  useEffect(() => { screen.current?.scrollTo(0, 0); }, [step]);
 
   // Step 1 state
   const [workspaceName, setWorkspaceName] = useState("个人知识库");
-  const [masterPassword, setMasterPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
   const [step1Loading, setStep1Loading] = useState(false);
   const [step1Error, setStep1Error] = useState<string | null>(null);
 
@@ -62,44 +44,17 @@ export function OnboardingWizard() {
   const [challengeAnswers, setChallengeAnswers] = useState<Record<number, string>>({});
   const [step3Error, setStep3Error] = useState<string | null>(null);
 
-  // Step 4 state
-  const [enablePin, setEnablePin] = useState(true);
-  const [pinCode, setPinCode] = useState("");
-  const [pinConfirm, setPinConfirm] = useState("");
-  const [enableBiometric, setEnableBiometric] = useState(false);
-  const [enableKeychain, setEnableKeychain] = useState(true);
-  const [step4Loading, setStep4Loading] = useState(false);
-  const [step4Error, setStep4Error] = useState<string | null>(null);
-
-  const strength = useMemo(() => evaluatePasswordStrength(masterPassword), [masterPassword]);
-
-  const handleStep1Submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setStep1Error(null);
-
-    if (!validPassword(masterPassword)) {
-      setStep1Error(passwordRule);
-      return;
-    }
-    if (masterPassword !== confirmPassword) {
-      setStep1Error("两次输入的主密码不一致。");
-      return;
-    }
-
+  const handleStep1Submit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (step1Loading) return;
     setStep1Loading(true);
+    setStep1Error(null);
     try {
-      const res = await initMaster({
-        master_password: masterPassword,
-        pin_code: null,
-        pin_format: null,
-        enable_biometric: false,
-        enable_keychain: isTauri,
+      const pin = readNewPin(new FormData(event.currentTarget));
+      const res = await initPin({
+        pin,
         initial_workspace_name: workspaceName.trim() || "个人知识库",
       });
-      if (!isTauri) {
-        setMasterPassword("");
-        setConfirmPassword("");
-      }
       setRecoveryWords(res.recovery_words);
       setChallengeIndices(pickThreeDistinctIndices(res.recovery_words.length));
       setChallengeAnswers({});
@@ -112,7 +67,7 @@ export function OnboardingWizard() {
   };
 
   const handleCopyRecoveryWords = async () => {
-    const formatted = recoveryWords.map((w, idx) => `${idx + 1}. ${w}`).join("  ");
+    const formatted = recoveryWords.join(" ");
     try {
       await navigator.clipboard.writeText(formatted);
       setCopiedWords(true);
@@ -144,102 +99,36 @@ export function OnboardingWizard() {
       }
     }
 
-    setStep(4);
+    setRecoveryWords([]);
+    setChallengeAnswers({});
+    completeOnboarding();
+    pushToast({ title: "PIN 和恢复套件已设置", variant: "success" });
   };
 
-  const handleFinishStep4 = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setStep4Error(null);
-
-    if (enablePin) {
-      if (!validPin(pinCode)) {
-        setStep4Error("PIN 必须为 6 位数字。");
-        return;
-      }
-      if (pinCode !== pinConfirm) {
-        setStep4Error("两次输入的 PIN 不一致。");
-        return;
-      }
-    }
-
-    setStep4Loading(true);
-    try {
-      const basePolicy = status?.policy ?? {
-        pin_enabled: false,
-        pin_format: "digits6" as PinFormat,
-        auto_lock_idle_secs: 300,
-        deep_lock_grace_secs: 900,
-        lock_on_startup: true,
-        lock_on_minimize: false,
-        lock_on_system_sleep: true,
-        immediate_deep_lock: false,
-        clear_clipboard_on_lock: true,
-        exclude_from_capture: false,
-        blind_quick_capture_when_locked: false,
-        biometric_enabled: false,
-        keychain_enabled: true,
-        mobile_background_grace_secs: 30,
-        android_flag_secure: true,
-      };
-
-      await updatePolicy({
-        new_pin: enablePin ? pinCode : null,
-        clear_pin: !enablePin,
-        current_master_password: isTauri ? masterPassword : null,
-        policy: {
-          ...basePolicy,
-          pin_enabled: enablePin,
-          pin_format: "digits6",
-          biometric_enabled: Boolean(isTauri && status?.biometric_available && enableBiometric),
-          keychain_enabled: isTauri && enableKeychain,
-        },
-      });
-
-      // Clear plaintext password from component state before entering workspace
-      setMasterPassword("");
-      setConfirmPassword("");
-      setPinCode("");
-      setPinConfirm("");
-      setRecoveryWords([]);
-
-      pushToast({
-        title: "保险库初始化完成",
-        description: "欢迎使用 CloudNotes！",
-        variant: "success",
-      });
-      completeOnboarding();
-    } catch (err) {
-      setStep4Error(formatAppError(err));
-    } finally {
-      setStep4Loading(false);
-    }
-  };
-
-  const stepLabels: { id: WizardStep; title: string }[] = [
-    { id: 1, title: "设置主密码" },
-    { id: 2, title: "备份恢复套件" },
-    { id: 3, title: "核验恢复词" },
-    { id: 4, title: isTauri ? "PIN 与生物识别" : "快捷 PIN" },
+  const stepLabels = [
+    { id: 1, title: "设置 PIN" },
+    { id: 2, title: "备份恢复词" },
+    { id: 3, title: "核对备份" },
   ];
 
   return (
-    <div className="cn-auth-screen h-full w-full overflow-y-auto bg-[var(--cn-bg-app)]">
+    <div ref={screen} className="cn-auth-screen h-full w-full overflow-y-auto bg-[var(--cn-bg-app)]">
       {/* Dedicated printable 24-word BIP-39 Recovery Card */}
-      {recoveryWords.length > 0 && (
+      {step === 2 && recoveryWords.length > 0 && (
         <div className="cn-print-only p-8">
           <div className="cn-recovery-print-card">
             <div className="mb-4 flex items-center justify-between border-b border-gray-300 pb-3">
               <div>
                 <h1 className="text-xl font-bold text-gray-900">
-                  CloudNotes {isTauri ? "零知识加密" : "保险库"}恢复套件 (BIP-39)
+                  CloudNotes 保险库恢复套件 (BIP-39)
                 </h1>
                 <p className="mt-1 text-xs text-gray-600">
                   请妥善保存在防火/防潮的物理安全位置，切勿拍照上传至公网或分享给任何人。
                 </p>
               </div>
               <div className="text-right text-xs text-gray-500">
-                <div>工作空间：{workspaceName || "个人知识库"}</div>
-                <div>生成日期：{new Date().toLocaleDateString()}</div>
+                <div>工作空间 {workspaceName || "个人知识库"}</div>
+                <div>生成日期 {new Date().toLocaleDateString()}</div>
               </div>
             </div>
             <div className="grid grid-cols-4 gap-3 py-4">
@@ -256,7 +145,7 @@ export function OnboardingWizard() {
               ))}
             </div>
             <div className="mt-4 border-t border-gray-300 pt-3 text-xs text-gray-600">
-              {isTauri ? "说明：当您忘记主密码或 PIN 时，这 24 个英文助记词是恢复您本地与云端全库加密数据的唯一凭证。" : "忘记主密码时，可使用这 24 个恢复词重设主密码。请单独备份服务器数据。"}
+              忘记 PIN 时，按顺序输入全部 24 个恢复词即可重设 PIN。请另行备份笔记数据。
             </div>
           </div>
         </div>
@@ -264,7 +153,7 @@ export function OnboardingWizard() {
 
       {/* Interactive Screen UI */}
       <div className="cn-screen-only flex min-h-full items-center justify-center p-4 sm:p-8">
-        <div className="cn-auth-card w-full max-w-2xl rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-6 shadow-lg sm:p-8">
+        <div className="cn-auth-card w-full min-w-0 max-w-2xl rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-4 shadow-lg sm:p-8">
           {/* Header */}
           <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -274,7 +163,7 @@ export function OnboardingWizard() {
                   初始化 CloudNotes 加密保险库
                 </h1>
                 <p className="mt-0.5 text-xs text-[var(--cn-text-secondary)]">
-                  {isTauri ? "全平台默认零知识加密" : "服务器加密存储"} · SQLCipher + AES-256-GCM
+                  {isTauri ? "本机加密存储" : "服务器加密存储"}
                 </p>
               </div>
             </div>
@@ -283,11 +172,11 @@ export function OnboardingWizard() {
             </Badge>
           </div>
 
-          {!isTauri && (
+          {!isTauri && step === 1 && (
             <div className="mb-5 flex items-start gap-2.5 rounded-lg border border-[var(--cn-warning)] bg-[var(--cn-warning-soft)] p-3 text-xs text-[var(--cn-text-primary)]">
               <AlertTriangle size={16} className="mt-0.5 shrink-0 text-[var(--cn-warning)]" />
               <div>
-                请为保险库设置独立于账号密码的主密码。解锁期间，服务器可读取笔记和附件。
+                每次登录后仍需输入 PIN 才能查看笔记。解锁期间，服务器可读取笔记和附件。
               </div>
             </div>
           )}
@@ -296,7 +185,7 @@ export function OnboardingWizard() {
           {!isTauri && step === 1 && <div className="mb-4"><WebLogoutButton /></div>}
 
           {/* Progress Stepper */}
-          <div className="mb-6 grid grid-cols-4 gap-2">
+          <div className="mb-6 grid grid-cols-3 gap-2">
             {stepLabels.map((s) => {
               const done = step > s.id;
               const active = step === s.id;
@@ -329,100 +218,23 @@ export function OnboardingWizard() {
             })}
           </div>
 
-          {/* STEP 1: Master Password */}
           {step === 1 && (
-            <form onSubmit={(e) => void handleStep1Submit(e)} className="space-y-4">
-              <Input
-                label="初始工作空间名称"
-                value={workspaceName}
-                onChange={(e) => setWorkspaceName(e.target.value)}
-                placeholder="例如：个人知识库 / 工作文档"
-              />
-
-              <Input
-                label="设置主密码 (Master Password)"
-                type={showPassword ? "text" : "password"}
-                value={masterPassword}
-                onChange={(e) => setMasterPassword(e.target.value)}
-                placeholder="至少 12 个字符"
-                autoComplete="new-password"
-                leftIcon={<KeyRound size={15} />}
-                rightElement={
-                  <button
-                    type="button"
-                    className="cn-icon-btn cn-icon-btn--xs"
-                    onClick={() => setShowPassword((v) => !v)}
-                    aria-label={showPassword ? "隐藏密码" : "显示密码"}
-                  >
-                    {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
-                  </button>
-                }
-              />
-
-              {/* Strength Meter */}
-              <div className="rounded-lg border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-3">
-                <div className="mb-2 flex items-center justify-between text-xs">
-                  <span className="text-[var(--cn-text-secondary)]">密码强度</span>
-                  <span className="font-semibold" style={{ color: strength.color }}>
-                    {strength.label}
-                  </span>
+            <form onSubmit={handleStep1Submit}>
+              <fieldset disabled={step1Loading} className="min-w-0 space-y-4">
+                <Input label="首个工作空间名称" value={workspaceName} autoComplete="off"
+                  onChange={(event) => setWorkspaceName(event.target.value)} />
+                <p className="text-xs text-[var(--cn-text-secondary)]">
+                  设置 6 位数字 PIN 后，系统将生成一套仅在本次初始化时展示的恢复词。请准备好离线备份。
+                </p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <NewPinFields initial />
                 </div>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {[1, 2, 3, 4].map((lvl) => (
-                    <div
-                      key={lvl}
-                      className="h-1.5 rounded-full transition-colors"
-                      style={{
-                        background:
-                          strength.score >= lvl ? strength.color : "var(--cn-border-strong)",
-                      }}
-                    />
-                  ))}
+                {step1Error && <p role="alert" className="text-xs text-[var(--cn-danger)]">{step1Error}</p>}
+                <div className="flex justify-end">
+                  <Button type="submit" variant="primary" size="lg" loading={step1Loading}
+                    rightIcon={<ArrowRight size={16} />}>生成 24 词恢复套件</Button>
                 </div>
-                <p className="mt-2.5 text-xs text-[var(--cn-text-secondary)]">{passwordRule}</p>
-                <div className="mt-2 flex flex-wrap gap-3 text-xs">
-                  {[
-                    ["大写字母", strength.checks.hasUpper],
-                    ["小写字母", strength.checks.hasLower],
-                    ["数字", strength.checks.hasNumber],
-                    ["标点", strength.checks.hasSymbol],
-                  ].map(([label, present]) => (
-                    <span key={String(label)} className="flex items-center gap-1"
-                      style={{ color: present ? "var(--cn-success)" : "var(--cn-text-muted)" }}>
-                      <Check size={12} />{label}
-                    </span>
-                  ))}
-                </div>
-              </div>
-
-              <Input
-                label="确认主密码"
-                type={showPassword ? "text" : "password"}
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="再次输入主密码"
-                autoComplete="new-password"
-                leftIcon={<Lock size={15} />}
-              />
-
-              {step1Error && (
-                <div className="rounded-lg border border-[var(--cn-danger)] bg-[var(--cn-danger-soft)] px-3 py-2 text-xs text-[var(--cn-danger)]">
-                  {step1Error}
-                </div>
-              )}
-
-              <div className="flex items-center justify-end pt-2">
-                <Button
-                  type="submit"
-                  variant="primary"
-                  size="lg"
-                  loading={step1Loading}
-                  disabled={!masterPassword || !confirmPassword}
-                  rightIcon={<ArrowRight size={16} />}
-                >
-                  生成密钥与 24 词恢复套件
-                </Button>
-              </div>
+              </fieldset>
             </form>
           )}
 
@@ -430,12 +242,12 @@ export function OnboardingWizard() {
           {step === 2 && (
             <div className="space-y-4">
               <div className="rounded-lg border border-[var(--cn-warning)] bg-[var(--cn-warning-soft)] p-3 text-xs leading-relaxed text-[var(--cn-text-primary)]">
-                <strong>极其重要：</strong>{isTauri && "CloudNotes 采用零知识加密架构，任何服务器都不保存您的密码。"}若忘记主密码，以下{" "}
-                <strong>24 个 BIP-39 恢复词</strong> 是找回所有笔记的唯一方式。
-                {!isTauri && "请尽快离线备份，自动锁定或刷新后将无法重新查看。"}
+                <strong>请按顺序离线保存全部 24 个恢复词。</strong>
+                退出、刷新或锁定后，系统将不再展示。忘记 PIN 时，需要全部 24 个词来重设。
+                {!isTauri && "无法登录时，可用用户名和指定的 3 个恢复词登录，登录后仍需 PIN。"}
               </div>
 
-              <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-2 min-[420px]:grid-cols-3 sm:grid-cols-4">
                 {recoveryWords.map((word, idx) => (
                   <div
                     key={idx}
@@ -486,7 +298,7 @@ export function OnboardingWizard() {
                   rightIcon={<ArrowRight size={16} />}
                   onClick={() => setStep(3)}
                 >
-                  下一步：随机核验 3 个词
+                  核对 3 个恢复词
                 </Button>
               </div>
             </div>
@@ -496,14 +308,14 @@ export function OnboardingWizard() {
           {step === 3 && (
             <form onSubmit={handleVerifyStep3} className="space-y-4">
               <p className="m-0 text-sm text-[var(--cn-text-secondary)]">
-                为确保您的恢复套件备份准确无误，请根据刚才保存的列表填写以下 3 个指定位置的助记词：
+                请根据备份，按下列序号输入 3 个恢复词。
               </p>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 {challengeIndices.map((idx) => (
                   <Input
                     key={idx}
-                    label={`第 #${idx + 1} 个词`}
+                    label={`第 ${idx + 1} 个词`} type="password" autoCapitalize="none" required
                     value={challengeAnswers[idx] ?? ""}
                     onChange={(e) =>
                       setChallengeAnswers((prev) => ({
@@ -511,7 +323,7 @@ export function OnboardingWizard() {
                         [idx]: e.target.value,
                       }))
                     }
-                    placeholder={`输入 #${idx + 1} 单词`}
+                    placeholder="输入单词"
                     autoComplete="off"
                     spellCheck={false}
                   />
@@ -524,7 +336,7 @@ export function OnboardingWizard() {
                 </div>
               )}
 
-              <div className="flex items-center justify-between pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                 <Button
                   variant="ghost"
                   leftIcon={<ArrowLeft size={15} />}
@@ -538,134 +350,12 @@ export function OnboardingWizard() {
                   size="lg"
                   rightIcon={<ArrowRight size={16} />}
                 >
-                  验证并配置快捷解锁
+                  验证并进入
                 </Button>
               </div>
             </form>
           )}
 
-          {/* STEP 4: Optional PIN + Biometric/Keychain */}
-          {step === 4 && (
-            <form onSubmit={(e) => void handleFinishStep4(e)} className="space-y-4">
-              <div className="rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
-                <label className="flex cursor-pointer items-center justify-between">
-                  <div>
-                    <div className="text-sm font-medium text-[var(--cn-text-primary)]">
-                      启用 6 位数字 PIN 快捷解锁
-                    </div>
-                    <div className="text-xs text-[var(--cn-text-secondary)]">
-                      快速锁定后可用 PIN 解锁，连续输错 10 次将禁用 PIN。{!isTauri && "重新登录或深度锁定后仍需主密码。"}
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={enablePin}
-                    onChange={(e) => setEnablePin(e.target.checked)}
-                    className="h-4 w-4 accent-[var(--cn-accent)]"
-                  />
-                </label>
-
-                {enablePin && (
-                  <div className="mt-4 space-y-3 border-t border-[var(--cn-border)] pt-3">
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <Input
-                        label="输入 PIN"
-                        type="password"
-                        inputMode="numeric"
-                        maxLength={6}
-                        value={pinCode}
-                        onChange={(e) => setPinCode(e.target.value)}
-                        placeholder="6 位数字"
-                      />
-                      <Input
-                        label="确认 PIN"
-                        type="password"
-                        inputMode="numeric"
-                        maxLength={6}
-                        value={pinConfirm}
-                        onChange={(e) => setPinConfirm(e.target.value)}
-                        placeholder="再次输入 PIN"
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {isTauri && <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
-                <label className="flex cursor-pointer items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    <KeyRound size={16} className="text-[var(--cn-accent)]" />
-                    <div>
-                      <div className="text-sm font-medium text-[var(--cn-text-primary)]">
-                        系统钥匙串安全托管（Keychain / DPAPI）
-                      </div>
-                      <div className="text-xs text-[var(--cn-text-secondary)]">
-                        允许深度锁定后通过系统硬件安全模块配合 PIN/生物识别解封密钥
-                      </div>
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={enableKeychain}
-                    onChange={(e) => setEnableKeychain(e.target.checked)}
-                    className="h-4 w-4 accent-[var(--cn-accent)]"
-                  />
-                </label>
-
-                <label
-                  className={`flex items-center justify-between gap-3 pt-2 border-t border-[var(--cn-border)] ${
-                    status?.biometric_available ? "cursor-pointer" : "opacity-60 cursor-not-allowed"
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <Fingerprint size={16} className="text-[var(--cn-accent)]" />
-                    <div>
-                      <div className="text-sm font-medium text-[var(--cn-text-primary)]">
-                        生物识别解锁（Windows Hello / Touch ID / 指纹）
-                      </div>
-                      <div className="text-xs text-[var(--cn-text-secondary)]">
-                        {status?.biometric_available
-                          ? "当前设备支持系统生物识别，启用后可一键解锁"
-                          : "当前设备未检测到可用的系统生物识别模块"}
-                      </div>
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    disabled={!status?.biometric_available}
-                    checked={enableBiometric}
-                    onChange={(e) => setEnableBiometric(e.target.checked)}
-                    className="h-4 w-4 accent-[var(--cn-accent)]"
-                  />
-                </label>
-              </div>}
-
-              {step4Error && (
-                <div className="rounded-lg border border-[var(--cn-danger)] bg-[var(--cn-danger-soft)] px-3 py-2 text-xs text-[var(--cn-danger)]">
-                  {step4Error}
-                </div>
-              )}
-
-              <div className="flex items-center justify-between pt-2">
-                <Button
-                  variant="ghost"
-                  type="button"
-                  onClick={() => completeOnboarding()}
-                >
-                  跳过此步，直接进入
-                </Button>
-                <Button
-                  type="submit"
-                  variant="primary"
-                  size="lg"
-                  loading={step4Loading}
-                  leftIcon={<CheckCircle2 size={16} />}
-                >
-                  完成配置并进入工作空间
-                </Button>
-              </div>
-            </form>
-          )}
         </div>
       </div>
     </div>

@@ -19,7 +19,10 @@ pub struct RemoteState(Mutex<Option<Arc<Endpoint>>>);
 #[cfg(target_os = "ios")]
 impl RemoteState {
     pub(super) fn share_session_active(&self) -> Option<bool> {
-        self.0.lock().as_ref().map(|endpoint| endpoint.session.lock().is_some())
+        self.0
+            .lock()
+            .as_ref()
+            .map(|endpoint| endpoint.session.lock().is_some())
     }
 }
 
@@ -123,17 +126,28 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn login_api(path: &str) -> bool {
+    matches!(path, "login" | "login/verify" | "login/recovery")
+}
+
+fn public_post(path: &str) -> bool {
+    login_api(path)
+        || matches!(
+            path,
+            "login/recovery/start" | "password/start" | "password/reset"
+        )
+}
+
 fn check_api(path: &str, post: bool) -> bool {
     if path.len() > 300 || !path.split('/').all(valid_id) {
         return false;
     }
     if post {
-        matches!(
-            path,
-            "login" | "login/verify" | "activity" | "logout" | "devices/revoke"
-        ) || ["rpc/", "account/", "admin/"]
-            .iter()
-            .any(|p| path.starts_with(p))
+        public_post(path)
+            || matches!(path, "activity" | "logout" | "devices/revoke")
+            || ["rpc/", "account/", "admin/"]
+                .iter()
+                .any(|p| path.starts_with(p))
     } else {
         matches!(
             path,
@@ -141,9 +155,12 @@ fn check_api(path: &str, post: bool) -> bool {
                 | "session"
                 | "devices"
                 | "account/mcp"
+                | "account/security"
                 | "admin/users"
                 | "admin/devices"
                 | "admin/backups"
+                | "admin/logs"
+                | "admin/security"
         )
     }
 }
@@ -247,8 +264,9 @@ impl Endpoint {
                 .body(body),
             None => self.client.get(url),
         };
-        let login = matches!(path, "login" | "login/verify");
-        let request = if login || path == "captcha" {
+        let login = login_api(path);
+        let public = public_post(path) || path == "captcha";
+        let request = if public {
             request
         } else if path == "session" {
             self.authorized(request, None)?
@@ -284,7 +302,7 @@ impl Endpoint {
             } else if data["challenge"].as_str().is_none() {
                 return Err(MISMATCH.into());
             }
-        } else if (status == StatusCode::UNAUTHORIZED && !login)
+        } else if (status == StatusCode::UNAUTHORIZED && !public)
             || (path == "logout" && status.is_success())
         {
             let mut session = self.session.lock();
@@ -489,6 +507,25 @@ mod tests {
         assert!(check_api("account/mcp", false));
         assert!(check_api("account/mcp/enable", true));
         assert!(!check_api("account/mcp/enable", false));
+        for path in [
+            "password/start",
+            "password/reset",
+            "login/recovery/start",
+            "login/recovery",
+        ] {
+            assert!(check_api(path, true));
+            assert!(!check_api(path, false));
+        }
+        assert!(!check_api("password/other", true));
+        assert!(!check_api("login/recovery/other", true));
+        for path in ["account/security", "admin/logs", "admin/security"] {
+            assert!(check_api(path, false));
+            assert!(!public_post(path));
+        }
+        for path in ["account/security/read", "admin/security"] {
+            assert!(check_api(path, true));
+            assert!(!public_post(path));
+        }
     }
 
     #[tokio::test]
@@ -510,8 +547,16 @@ mod tests {
                 ),
                 ("GET /api/blob/ws/doc ", "sample"),
                 ("POST /api/logout ", "{}"),
+                ("POST /api/password/start ", r#"{"challenge":"reset"}"#),
+                ("POST /api/password/reset ", "{}"),
+                (
+                    "POST /api/login/recovery/start ",
+                    r#"{"challenge":"words","positions":[1,2,3]}"#,
+                ),
+                ("POST /api/login/recovery ", r#"{"session_id":"abc"}"#),
+                ("GET /api/session ", r#"{"session_id":"abc"}"#),
             ];
-            for (index, (route, body)) in steps.iter().enumerate() {
+            for (route, body) in steps {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut buffer = [0; 4096];
                 let mut used = 0;
@@ -529,12 +574,22 @@ mod tests {
                 let request = String::from_utf8_lossy(&buffer[..used]);
                 assert!(request.starts_with(route));
                 let headers = request.to_ascii_lowercase();
-                assert_eq!(headers.contains("cookie: cn_session="), index >= 3);
-                assert_eq!(headers.contains("x-cloudnotes-session: abc"), index >= 3);
+                let authorized = matches!(
+                    route,
+                    "GET /api/session "
+                        | "POST /api/rpc/get_security_status "
+                        | "GET /api/blob/ws/doc "
+                        | "POST /api/logout "
+                );
+                assert_eq!(headers.contains("cookie: cn_session="), authorized);
+                assert_eq!(headers.contains("x-cloudnotes-session: abc"), authorized);
                 if route.starts_with("POST") {
                     assert!(headers.contains("x-cloudnotes: 1"));
                 }
-                let cookie = if index == 2 {
+                let cookie = if matches!(
+                    route,
+                    "POST /api/login/verify " | "POST /api/login/recovery "
+                ) {
                     format!(
                         "Set-Cookie: cn_session={}; HttpOnly; Path=/\r\n",
                         "a".repeat(64)
@@ -542,7 +597,7 @@ mod tests {
                 } else {
                     String::new()
                 };
-                let mime = if index == 5 {
+                let mime = if route == "GET /api/blob/ws/doc " {
                     "image/png"
                 } else {
                     "application/json"
@@ -584,6 +639,15 @@ mod tests {
             .unwrap();
         assert!(endpoint.session.lock().is_none());
         assert_eq!(serve_blob(&state, req("abc")).await.status(), 403);
+        for path in ["password/start", "password/reset", "login/recovery/start"] {
+            endpoint.request(path, post(), None).await.unwrap();
+            assert!(endpoint.session.lock().is_none());
+        }
+        endpoint
+            .request("login/recovery", post(), None)
+            .await
+            .unwrap();
+        endpoint.request("session", None, None).await.unwrap();
         server.await.unwrap();
     }
 }

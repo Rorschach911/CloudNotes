@@ -11,7 +11,10 @@ fn rejects_native_commands_and_host_paths() {
     for cmd in [
         "ingest_attachment_path",
         "open_attachment_external",
-        "unlock_with_pin",
+        "init_master_security",
+        "unlock_with_password",
+        "unlock_with_recovery_kit",
+        "rotate_master_password",
         "unlock_with_biometric",
         "import_markdown_folder",
         "import_notion_zip",
@@ -23,11 +26,9 @@ fn rejects_native_commands_and_host_paths() {
         "regenerate_mcp_token",
         "update_background_config",
     ] {
-        assert!(
-            matches!(
-                dispatch(&core, cmd, json!({})),
-                Err(AppError::InvalidInput(_))
-            ),
+        assert_eq!(
+            dispatch(&core, cmd, json!({})).unwrap_err().to_string(),
+            unsupported().to_string(),
             "{cmd}"
         );
     }
@@ -54,12 +55,7 @@ fn rejects_native_commands_and_host_paths() {
             "export_vault_backup",
             json!({"workspace_id":"test","output_file_path":"../file"}),
         ),
-        (
-            "init_master_security",
-            json!({
-                "master_password":"test12345","enable_keychain":false,"enable_biometric":false,"pin_code":"123456"
-            }),
-        ),
+        ("init_pin_security", json!({"pin":"1234"})),
     ] {
         assert!(
             matches!(
@@ -92,23 +88,27 @@ fn encrypted_web_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let core = AppCoreService::open_web(dir.path().into(), [2; 32]).unwrap();
     let rpc = |cmd: &str, args| dispatch(&core, cmd, args).unwrap();
-    let init = rpc(
-        "init_master_security",
-        json!({"input":{
-            "master_password":"Test-Password-1", "enable_keychain":true, "enable_biometric":false
-        }}),
-    );
-    assert_eq!(init["status"]["policy"]["keychain_enabled"], false);
+    let init = rpc("init_pin_security", json!({"input":{"pin":"682951"}}));
+    assert_eq!(init["status"]["pin_only"], true);
+    assert_eq!(init["status"]["pin_enabled"], true);
     let ws = init["default_workspace_id"].as_str().unwrap();
     let workspaces = rpc("list_workspaces", json!({}));
     assert_eq!(workspaces[0]["local_path"], "");
     let mut policy = init["status"]["policy"].clone();
-    policy["pin_enabled"] = true.into();
     assert!(matches!(
         dispatch(
             &core,
             "update_security_policy",
-            json!({"input":{"policy":policy, "new_pin":"1234"}})
+            json!({"input":{"policy":policy, "new_pin":"396125"}})
+        ),
+        Err(AppError::InvalidInput(_))
+    ));
+    policy["pin_enabled"] = false.into();
+    assert!(matches!(
+        dispatch(
+            &core,
+            "update_security_policy",
+            json!({"input":{"policy":policy, "clear_pin":true}})
         ),
         Err(AppError::InvalidInput(_))
     ));
@@ -259,7 +259,7 @@ fn encrypted_web_round_trip() {
         assert!(zip.file_names().any(|path| path == entry));
     }
 
-    let status = rpc("lock_client", json!({"deep":false}));
+    let status = rpc("lock_client", json!({"deep":true}));
     assert_eq!(status["lock_state"], "deep_locked");
     assert!(matches!(
         blob(&core, ws, blob_id),
@@ -296,10 +296,8 @@ fn encrypted_web_round_trip() {
     }
     assert!(dispatch(
         &core,
-        "init_master_security",
-        json!({"input":{
-            "master_password":"Replace-Password", "enable_keychain":false, "enable_biometric":false
-        }})
+        "init_pin_security",
+        json!({"input":{"pin":"396125"}})
     )
     .is_err());
     assert_eq!(
@@ -309,49 +307,33 @@ fn encrypted_web_round_trip() {
     drop(core);
 
     let reopened = AppCoreService::open_web(dir.path().into(), [2; 32]).unwrap();
-    dispatch(
-        &reopened,
-        "unlock_with_password",
-        json!({"masterPassword":"Test-Password-1"}),
-    )
-    .unwrap();
+    dispatch(&reopened, "unlock_with_pin", json!({"pin":"682951"})).unwrap();
     let contents = dispatch(&reopened, "get_page_blocks", args).unwrap();
     assert!(dispatch(&reopened, "draft_cache_key", workspace).unwrap() == cache);
     assert_eq!(contents["blocks"][0]["plain_text"], "saffron");
     assert_eq!(blob(&reopened, ws, blob_id).unwrap().1, b"sample");
 
-    let rotate = |current| {
+    let change = |current| {
         dispatch(
             &reopened,
-            "rotate_master_password",
-            json!({"input":{
-                "current_master_password":current, "new_master_password":"Test-Password-2"
-            }}),
+            "change_pin",
+            json!({"currentPin":current, "newPin":"396125"}),
         )
     };
     assert!(matches!(
-        rotate("wrong-password"),
+        change("815609"),
         Err(AppError::InvalidCredentials { .. })
     ));
-    assert_eq!(rotate("Test-Password-1").unwrap()["workspaces_rotated"], 1);
+    assert_eq!(change("682951").unwrap()["pin_only"], true);
     dispatch(&reopened, "lock_client", json!({"deep":true})).unwrap();
     assert!(matches!(
-        dispatch(
-            &reopened,
-            "unlock_with_password",
-            json!({"masterPassword":"Test-Password-1"})
-        ),
+        dispatch(&reopened, "unlock_with_pin", json!({"pin":"682951"})),
         Err(AppError::InvalidCredentials { .. })
     ));
     assert!(matches!(
         blob(&reopened, ws, blob_id),
         Err(AppError::ClientLocked { .. })
     ));
-    dispatch(
-        &reopened,
-        "unlock_with_password",
-        json!({"masterPassword":"Test-Password-2"}),
-    )
-    .unwrap();
+    dispatch(&reopened, "unlock_with_pin", json!({"pin":"396125"})).unwrap();
     assert_eq!(blob(&reopened, ws, blob_id).unwrap().1, b"sample");
 }

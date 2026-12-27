@@ -98,7 +98,7 @@ export function evaluatePasswordStrength(password: string): PasswordStrength {
   const { minLength, ...classes } = checks;
   const count = Object.values(classes).filter(Boolean).length;
   if (!password) {
-    return { score: 0, label: "请输入主密码", color: "var(--cn-text-muted)", checks };
+    return { score: 0, label: "请输入密码", color: "var(--cn-text-muted)", checks };
   }
   if (!minLength) {
     return { score: 1, label: "至少 12 个字符", color: "var(--cn-danger)", checks };

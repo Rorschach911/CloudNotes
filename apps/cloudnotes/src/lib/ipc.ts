@@ -22,8 +22,9 @@ import type {
   ExportResult,
   FolderItemsResponse,
   ImportResult,
-  InitMasterSecurityInput,
+  InitPinSecurityInput,
   InitMasterSecurityResult,
+  MigratePinSecurityInput,
   LockState,
   McpServerStatus,
   MovePageCrossWorkspaceInput,
@@ -33,8 +34,7 @@ import type {
   PageNode,
   PageSnapshotMeta,
   QuickCaptureTarget,
-  RotateMasterPasswordInput,
-  RotateMasterPasswordResult,
+  RecoverPinInput,
   RowDatabaseContext,
   SearchHit,
   SearchQuery,
@@ -43,7 +43,6 @@ import type {
   SyncReport,
   SyncStateKind,
   SyncStatus,
-  UnlockRecoveryInput,
   UpdateDatabaseFieldInput,
   UpdateDatabaseInput,
   UpdateDatabaseRowInput,
@@ -204,16 +203,16 @@ export function formatAppError(err: unknown): string {
       case "ClientLocked":
         return parsed.detail.mode === "deep"
           ? "应用已进入深度锁定状态，需要重新验证身份。"
-          : "应用已快速锁定，请输入 PIN 或通过生物识别解锁。";
+          : "应用已快速锁定，请输入 PIN 解锁。";
       case "WorkspaceLocked":
         return "该独立加密工作空间尚未解锁，请先输入其独立密码。";
       case "InvalidCredentials":
-        if (!isTauriRuntime()) return "验证失败，请检查密码或恢复词。";
+        if (!isTauriRuntime()) return "验证失败，请检查 PIN、密码或恢复词。";
         return `凭据错误，剩余尝试次数：${parsed.detail.remaining_attempts} 次`;
       case "LockoutCooldown":
         return `错误次数过多，安全冷却中，请 ${parsed.detail.retry_after_sec} 秒后再试。`;
       case "PinDisabledRequireMaster":
-        return "PIN 连续输错 10 次已被暂时禁用，请使用主密码或 24 词恢复套件解锁。";
+        return "PIN 连续输错 10 次已被禁用，请用完整的 24 词恢复套件重设 PIN。";
       case "CryptoIntegrityFailed":
         return `加密完整性校验失败：${parsed.detail}`;
       case "NotFound":
@@ -255,10 +254,10 @@ export function getSecurityStatus(): Promise<SecurityStatus> {
   return safeInvoke<SecurityStatus>("get_security_status", {});
 }
 
-export function initMasterSecurity(
-  input: InitMasterSecurityInput,
+export function initPinSecurity(
+  input: InitPinSecurityInput,
 ): Promise<InitMasterSecurityResult> {
-  return safeInvoke<InitMasterSecurityResult>("init_master_security", { input });
+  return safeInvoke<InitMasterSecurityResult>("init_pin_security", { input });
 }
 
 export function lockClient(deep: boolean): Promise<SecurityStatus> {
@@ -279,28 +278,20 @@ export function authenticatorStatus(): Promise<boolean> {
   return invoke("authenticator_status");
 }
 
-export function beginAuthenticator(): Promise<[string, string]> {
-  return invoke("begin_authenticator");
+export function unlockWithPin(pin: string): Promise<SecurityStatus> {
+  return safeInvoke<SecurityStatus>("unlock_with_pin", { pin });
 }
 
-export function updateAuthenticator(bind: boolean, masterPassword: string, code: string): Promise<void> {
-  return invoke(bind ? "bind_authenticator" : "disable_authenticator", { masterPassword, code });
+export function migratePinSecurity(input: MigratePinSecurityInput, verification?: NativeVerification): Promise<SecurityStatus> {
+  return safeInvoke<SecurityStatus>("migrate_pin_security", { input, verification });
 }
 
-export function unlockWithPin(pin: string, verification?: NativeVerification): Promise<SecurityStatus> {
-  return safeInvoke<SecurityStatus>("unlock_with_pin", { pin, verification });
+export function recoverPin(input: RecoverPinInput): Promise<SecurityStatus> {
+  return safeInvoke<SecurityStatus>("recover_pin", { input });
 }
 
-export function unlockWithPassword(masterPassword: string, verification?: NativeVerification): Promise<SecurityStatus> {
-  return safeInvoke<SecurityStatus>("unlock_with_password", { masterPassword, verification });
-}
-
-export function unlockWithBiometric(reason?: string | null, verification?: NativeVerification): Promise<SecurityStatus> {
-  return safeInvoke<SecurityStatus>("unlock_with_biometric", { reason: reason ?? null, verification });
-}
-
-export function unlockWithRecoveryKit(input: UnlockRecoveryInput, verification?: NativeVerification): Promise<SecurityStatus> {
-  return safeInvoke<SecurityStatus>("unlock_with_recovery_kit", { input, verification });
+export function changePin(currentPin: string, newPin: string): Promise<SecurityStatus> {
+  return safeInvoke<SecurityStatus>("change_pin", { currentPin, newPin });
 }
 
 export function quickCaptureAppend(input: QuickCaptureInput): Promise<QuickCaptureResult> {
@@ -321,12 +312,6 @@ export function getBackgroundConfig(): Promise<BackgroundRunConfig> {
 
 export function updateBackgroundConfig(input: BackgroundRunConfig): Promise<BackgroundRunConfig> {
   return safeInvoke<BackgroundRunConfig>("update_background_config", { input });
-}
-
-export function rotateMasterPassword(
-  input: RotateMasterPasswordInput,
-): Promise<RotateMasterPasswordResult> {
-  return safeInvoke<RotateMasterPasswordResult>("rotate_master_password", { input });
 }
 
 export function listWorkspaces(): Promise<WorkspaceSummary[]> {
@@ -647,7 +632,7 @@ export async function exportTransfer(workspaceId: string, output: string) {
 export async function importTransfer(file: File, code: string) {
   if (isTauriRuntime()) throw new Error("请在服务器模式导入迁移包。");
   if (!/^CN-MOVE-[0-9a-f]{32}$/.test(code) || !/\.cnote-transfer$/i.test(file.name)) {
-    throw new Error("请选择 .cnote-transfer 文件并填写迁移码。请勿输入主密码。");
+    throw new Error("请选择 .cnote-transfer 文件并填写迁移码。请勿输入 PIN 或登录密码。");
   }
   if (!file.size || file.size > 16 * 1024 * 1024) throw new Error("迁移包不能为空，且不能超过 16 MiB。");
   const origin = remoteAddress() || window.location.origin;

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { exportVaultBackup, getPageTree, importTransfer, resolveBlobUrl, uploadAttachment } from "../ipc";
 import {
-  hasWebSession, loginWeb, logoutWeb, SESSION_ENDED, setWebSession, VAULT_LOCKED, watchWebSession, webGet, webPost,
+  hasWebSession, loginWeb, logoutWeb, readLoginKey, resetWebPassword, SESSION_ENDED, setWebSession,
+  startPasswordReset, startRecoveryLogin, VAULT_LOCKED, watchWebSession, webGet, webPost,
 } from "../web";
 import { useSecurityStore } from "../../stores/securityStore";
 
@@ -123,6 +124,87 @@ describe("Web client", () => {
     } finally {
       stopWatching();
     }
+  });
+
+  it("accepts email and paired credentials, or an imported key alone, and verifies the session", async () => {
+    setWebSession(null);
+    const key = "cnk1_" + "a".repeat(64);
+    expect(await readLoginKey(new File([key + "\n"], "login.cnkey"))).toBe(key);
+    expect(await readLoginKey("  " + key)).toBe(key);
+    await expect(readLoginKey("cnk1_bad")).rejects.toThrow(".cnkey");
+    await expect(readLoginKey({ size: 257 } as File)).rejects.toThrow(".cnkey");
+    const base = { username: "alice@example.test", captcha_id: "image", answer: "10" };
+    for (const credentials of [
+      { ...base, password: "password" }, { ...base, code: "001234" }, { username: "" as const, key },
+      { ...base, password: "password", code: "001234" }, { ...base, password: "password", key },
+      { ...base, code: "001234", key },
+    ]) {
+      http.mockResolvedValueOnce(Response.json(user)).mockResolvedValueOnce(Response.json(user));
+      expect(await loginWeb(credentials)).toEqual(user);
+      expect(http.mock.calls.at(-2)).toEqual(["/api/login", expect.objectContaining({
+        body: JSON.stringify(credentials), headers: { "X-CloudNotes": "1", "Content-Type": "application/json" },
+      })]);
+      expect(http.mock.calls.at(-1)?.[0]).toBe("/api/session");
+    }
+  });
+
+  it("requests a code for either reset method and preserves leading zeroes without opening a session", async () => {
+    setWebSession(null);
+    const username = "alice";
+    for (const proof of [
+      { username, method: "email" as const, email: "alice@example.test" },
+      { username, method: "totp" as const, code: "001234" },
+    ]) {
+      http.mockResolvedValueOnce(Response.json({ challenge: "mail" })).mockResolvedValueOnce(Response.json({}));
+      const { challenge } = await startPasswordReset(proof);
+      const reset = { username, challenge, answer: "0012" };
+      await resetWebPassword(reset);
+      expect(http.mock.calls.at(-2)).toEqual(["/api/password/start", expect.objectContaining({ body: JSON.stringify(proof) })]);
+      expect(http.mock.calls.at(-1)).toEqual(["/api/password/reset", expect.objectContaining({ body: JSON.stringify(reset) })]);
+      await expect(webGet("account/security")).rejects.toThrow("请重新登录");
+    }
+    await expect(webPost("password/other")).rejects.toThrow("请重新登录");
+    await expect(webGet("login/recovery")).rejects.toThrow("请重新登录");
+  });
+
+  it("accepts exactly three ordered recovery positions, verifies the cookie and leaves PIN unlock separate", async () => {
+    setWebSession(null);
+    for (const positions of [[0, 2, 3], [1, 2, 25], [1, 1, 2], [1, 3, 2], [1, 2], [1, 2, 3, 4]]) {
+      http.mockResolvedValueOnce(Response.json({ challenge: "bad", positions }));
+      await expect(startRecoveryLogin("alice")).rejects.toThrow("恢复词序号无效");
+    }
+    http.mockResolvedValueOnce(Response.json({ challenge: "test", positions: [1, 4, 24] }))
+      .mockResolvedValueOnce(Response.json(user)).mockResolvedValueOnce(Response.json(user));
+    const { challenge } = await startRecoveryLogin("alice");
+    const credentials = { username: "alice", challenge, words: ["one", "four", "last"] };
+    expect(await loginWeb(credentials)).toEqual(user);
+    expect(http.mock.calls.slice(-3).map(([url]) => url)).toEqual([
+      "/api/login/recovery/start", "/api/login/recovery", "/api/session",
+    ]);
+    expect(http.mock.calls.at(-2)?.[1]?.body).toBe(JSON.stringify(credentials));
+    setWebSession(user);
+    const status = { initialized: true, pin_only: true, lock_state: "deep_locked" };
+    http.mockResolvedValueOnce(Response.json(status)).mockResolvedValueOnce(Response.json({ ...status, lock_state: "unlocked" }));
+    const store = useSecurityStore.getState();
+    expect(await store.refreshStatus()).toEqual(status);
+    await store.unlockPin("001234");
+    expect(http).toHaveBeenLastCalledWith("/api/rpc/unlock_with_pin", expect.objectContaining({
+      headers: expect.objectContaining({ "X-CloudNotes-Session": user.session_id }),
+      body: JSON.stringify({ pin: "001234" }),
+    }));
+  });
+
+  it("reports the shared IP cooldown without treating recovery failures as session expiry", async () => {
+    const expired = vi.fn();
+    window.addEventListener(SESSION_ENDED, expired);
+    for (const path of ["login", "login/verify", "login/recovery/start", "login/recovery", "password/start", "password/reset"]) {
+      http.mockResolvedValueOnce(Response.json(
+        { code: "LockoutCooldown", detail: { retry_after_sec: 1800 } }, { status: 429 },
+      )).mockResolvedValueOnce(new Response(null, { status: 401 }));
+      await expect(webPost(path)).rejects.toThrow(/IP.*登录或找回密码.*30 分钟/);
+      await expect(webPost(path)).rejects.toThrow();
+    }
+    expect(expired).not.toHaveBeenCalled();
   });
 
   it("never adopts another tab's cookie on a poll or accepts a late response from an old account", async () => {

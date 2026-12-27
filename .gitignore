@@ -24,6 +24,8 @@ temp_external/
 *.cnpack
 *.cnsnap
 *.cnote-vault
+*.cnkey
+__pycache__/
 .env
 .env.local
 

@@ -19,3 +19,10 @@ export function validPassword(value: string): boolean {
 export function validPin(value: string): boolean {
   return /^\d{6}$/.test(value);
 }
+
+// Accept both the numbered legacy printout and a space-separated list.
+export function recoveryWords(value: string) {
+  return value.trim().split(/[\s,，、]+/)
+    .map((word) => word.replace(/^\d+\.?/, "").toLowerCase())
+    .filter(Boolean);
+}

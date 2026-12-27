@@ -53,7 +53,7 @@ docker compose ps
 ```
 
 1. Open [CloudNotes on this machine](http://127.0.0.1:8080). Sign in as `admin` with the generated `CLOUDNOTES_PASSWORD` from `.env` and answer the addition challenge.
-2. Choose a separate vault master password and save the 24 recovery words offline. Use **Settings → Account management** to change the initial login password and add users.
+2. Set a six-digit PIN and save the 24 recovery words offline. They are displayed once. Use **Settings → Account management** to change the initial login password and add users.
 3. For LAN or VPN access, set `CLOUDNOTES_LISTEN` in `.env` to a private address on the Docker host, for example `192.168.1.10:18080`. Run the same Compose command again. Enter `http://192.168.1.10:18080` in the app. Use the server root without a path.
 4. HTTP carries credentials and notes in cleartext. Limit it to a trusted network. For Internet access, use a trusted HTTPS reverse proxy and set `CLOUDNOTES_SECURE_COOKIE=true`. The server can read the vault while you use it. Only connect to a server you trust.
 
@@ -69,7 +69,7 @@ docker compose ps
 | Initial administrator | Account creation and suspension, quotas, login resets, device revocation across accounts, and encrypted site backups |
 | Docker host operator | Network exposure, image selection, installation key, data mounts and offline restore |
 
-Login passwords and vault master passwords have separate roles. New passwords require at least 12 characters and three of uppercase letters, lowercase letters, digits and punctuation. A six-digit PIN can unlock a quick lock. Keep recovery words and the server installation key separately from backups. A recovery phrase cannot reconstruct missing files.
+Server accounts support a password, Authenticator and a portable login key. Choose one or require two together. Each session also needs the vault PIN. Local mode uses the PIN alone. New passwords require at least 12 characters and three of uppercase letters, lowercase letters, digits and punctuation. Existing vaults require one-time migration with the old master password or the full recovery kit. See [account security](docs/Docker.md#账号管理) and [email setup](docs/Email.md). Keep recovery words and the server installation key separately from backups. A recovery phrase cannot reconstruct missing files.
 
 Admins can schedule daily encrypted backups and retain up to 90 copies. Move copies off the host and verify a restore in an empty directory before relying on them.
 
@@ -87,7 +87,7 @@ Admins can schedule daily encrypted backups and retain up to 90 copies. Move cop
 | Write | `create_page`, `append_text` | Create pages or append plain text to a known page. No overwrites or deletes |
 | Export | `export_page` | Return one page as Markdown (64 KiB limit). Excludes attachments and linked content |
 
-**The server keeps working when all apps are closed.** Locking a vault, signing out or restarting the container leaves this grant in effect. Each account has one active token. Replacing or revoking it, changing the login or master password, changing two-factor authentication or disabling the account invalidates it. Restoring a CloudNotes site backup requires a new token.
+**The server keeps working when all apps are closed.** Locking a vault, signing out or restarting the container leaves this grant in effect. Each account has one active token. Replacing or revoking it, changing the login password or PIN, changing two-factor authentication or disabling the account invalidates it. Restoring a CloudNotes site backup requires a new token.
 
 The server binds each grant to the account ID and selected workspace. Even an administrator's token has no access to other accounts. Tools exclude locked and trashed pages and their descendants. They cannot run system commands, access arbitrary files or URLs, or manage the server. Export alone reveals the requested page's contents, and anyone with read access can copy text. Grant only the permissions you need.
 

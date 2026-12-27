@@ -46,3 +46,27 @@ fn web_restart_requires_the_installation_key_and_unlock() {
     std::fs::remove_file(cn_security::security_meta_path(root.path())).unwrap();
     assert!(matches!(open([1; 32]), Err(AppError::CryptoIntegrityFailed(_))));
 }
+
+#[test]
+fn pin_vault_archive_uses_original_full_kit_when_restored_elsewhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let init = |dir: &str, key: u8, pin: &str| {
+        let core = AppCoreService::open_web(tmp.path().join(dir), [key; 32]).unwrap();
+        let setup = core.init_pin_security(cn_core::InitPinInput {
+            pin: pin.into(),
+            initial_workspace_name: None,
+        }).unwrap();
+        (core, setup)
+    };
+    let (src, setup) = init("source", 1, "157024");
+    let backup = tmp.path().join("archive.cnote-vault");
+    src.export_verified_backup(&setup.default_workspace_id, &backup, u64::MAX).unwrap();
+    let (dst, _) = init("destination", 2, "145328");
+    assert!(dst.restore_vault_backup(&backup, "157024", false).is_err());
+    assert!(dst.restore_vault_backup(&backup, &setup.recovery_words[..3].join(" "), false).is_err());
+    let (id, _) = dst.restore_vault_backup(&backup, &setup.recovery_words.join(" "), false).unwrap();
+    drop(dst);
+    let dst = AppCoreService::open_web(tmp.path().join("destination"), [2; 32]).unwrap();
+    dst.unlock_with_pin("145328").unwrap();
+    assert!(!dst.get_page_tree(&id).unwrap().is_empty());
+}

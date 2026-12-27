@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { validPassword, validPin } from "../password";
-import { loginChallenge, unlockWithBiometric, unlockWithPassword, unlockWithPin, unlockWithRecoveryKit } from "../ipc";
+import { recoveryWords, validPassword, validPin } from "../password";
+import { changePin, initPinSecurity, loginChallenge, migratePinSecurity, recoverPin, unlockWithPin } from "../ipc";
 
 describe("CloudNotes credential policy", () => {
   it("accepts any three classes and counts Unicode code points", () => {
@@ -23,20 +23,30 @@ describe("CloudNotes credential policy", () => {
 describe("Native Tauri login", () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it("passes verification through every native unlock path", async () => {
+  it("keeps the native verification challenge confined to legacy migration", async () => {
     const invoke = vi.fn().mockResolvedValue({});
     vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke } });
-    await loginChallenge();
-    expect(invoke).toHaveBeenCalledWith("login_challenge", expect.anything(), undefined);
+    const pin = "001234";
+    const init = { pin, initial_workspace_name: "notes" };
+    const migration = { pin, master_password: "existing" };
     const verification = { id: "challenge", answer: "31", code: "098765" };
-    await unlockWithPassword("existing", verification);
-    await unlockWithPin("1234", verification);
-    await unlockWithBiometric(null, verification);
-    await unlockWithRecoveryKit({
-      mnemonic_words: [], new_master_password: "Replacement12", new_pin: null, new_pin_format: null,
-    }, verification);
-    for (const path of ["password", "pin", "biometric", "recovery_kit"]) {
-      expect(invoke).toHaveBeenCalledWith("unlock_with_" + path, expect.objectContaining({ verification }), undefined);
-    }
+    const words = Array.from({ length: 24 }, (_, i) => (i % 2 ? "apple" : "banana"));
+    const numbered = words.map((w, i) => (i + 1) + ". " + w).join("  ");
+    expect(recoveryWords(numbered)).toEqual(words);
+    const recovery = { mnemonic_words: words, pin };
+    await initPinSecurity(init);
+    await loginChallenge();
+    await migratePinSecurity(migration, verification);
+    await unlockWithPin(pin);
+    await recoverPin(recovery);
+    await changePin(pin, "001235");
+    expect(invoke.mock.calls.map(([cmd, args]) => [cmd, args])).toEqual([
+      ["init_pin_security", { input: init }],
+      ["login_challenge", {}],
+      ["migrate_pin_security", { input: migration, verification }],
+      ["unlock_with_pin", { pin }],
+      ["recover_pin", { input: recovery }],
+      ["change_pin", { currentPin: pin, newPin: "001235" }],
+    ]);
   });
 });

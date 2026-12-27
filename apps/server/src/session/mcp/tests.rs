@@ -44,9 +44,8 @@ fn signin(s: &mut Server, name: &str) -> String {
 }
 
 fn workspace(s: &mut Server, token: &str) -> String {
-    let init = json!({"input":{"master_password":"Vault-test-personal1",
-        "enable_biometric":false,"enable_keychain":false}});
-    s.command(token, "init_master_security", init).unwrap()["default_workspace_id"]
+    let init = json!({"input":{"pin":"682951"}});
+    s.command(token, "init_pin_security", init).unwrap()["default_workspace_id"]
         .as_str()
         .unwrap()
         .to_owned()

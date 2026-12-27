@@ -1,9 +1,14 @@
 import { bindRemoteSession, serverFetch } from "./connection";
 import type { AppError, ExportResult } from "@cloudnotes/shared-types";
 
+export type LoginMethod = "password" | "totp" | "key";
+
 export interface WebUser {
   id: string;
   username: string;
+  email?: string | null;
+  login_methods?: LoginMethod[];
+  has_key?: boolean;
   admin: boolean;
   totp: boolean;
   must_change: boolean;
@@ -68,10 +73,15 @@ export async function hasWebSession(): Promise<boolean> {
   return current !== null && current.session_id === sessionId;
 }
 
-export async function loginWeb(credentials: { username: string; password: string; captcha_id: string; answer: string }
-  | { challenge: string; code: string }): Promise<WebSessionUser | { challenge: string }> {
+type LoginCredentials =
+  | { username: string; password?: string; code?: string; key?: string; captcha_id: string; answer: string }
+  | { username: ""; key: string }
+  | { challenge: string; code: string }
+  | { username: string; challenge: string; words: string[] };
+
+export async function loginWeb(credentials: LoginCredentials): Promise<WebSessionUser | { challenge: string }> {
   const result = await webPost<WebSessionUser | { challenge: string }>(
-    "challenge" in credentials ? "login/verify" : "login", credentials,
+    "words" in credentials ? "login/recovery" : "challenge" in credentials ? "login/verify" : "login", credentials,
   );
   if ("challenge" in result) return result;
   const current = await readWebSession();
@@ -80,6 +90,41 @@ export async function loginWeb(credentials: { username: string; password: string
   }
   lifecycleChannel?.postMessage(SESSION_ENDED);
   return current;
+}
+
+export async function readLoginKey(source: File | string) {
+  const invalid = "请导入有效的 .cnkey 文件或粘贴完整的登录密钥。";
+  if (typeof source !== "string" && source.size > 256) throw new Error(invalid);
+  const key = (typeof source === "string" ? source : await source.text()).trim();
+  if (!/^cnk1_[0-9a-f]{64}$/.test(key)) throw new Error(invalid);
+  return key;
+}
+
+export interface RecoveryChallenge { challenge: string; positions: number[] }
+
+export async function startRecoveryLogin(username: string) {
+  const result = await webPost<RecoveryChallenge>("login/recovery/start", { username });
+  const positions = result?.positions;
+  if (!result?.challenge || !Array.isArray(positions) || positions.length !== 3 ||
+      !positions.every((n, i) => Number.isInteger(n) && n <= 24 && n > (positions[i - 1] ?? 0))) {
+    throw new Error("恢复词序号无效，请重新获取。");
+  }
+  return result;
+}
+
+type PasswordResetProof = { username: string } & (
+  | { method: "email"; email: string }
+  | { method: "totp"; code: string }
+);
+
+export async function startPasswordReset(input: PasswordResetProof) {
+  const result = await webPost<{ challenge: string }>("password/start", input);
+  if (!result?.challenge) throw new Error("未能获取邮箱验证码，请重试。");
+  return result;
+}
+
+export function resetWebPassword(input: { username: string; challenge: string; answer: string }) {
+  return webPost("password/reset", input);
 }
 
 export function webGet<T>(path: string): Promise<T> {
@@ -101,8 +146,9 @@ export async function uploadTransfer(file: File, code: string, isSameServer: () 
 }
 
 async function webRequest<T>(path: string, method: "GET" | "POST", body?: unknown): Promise<T> {
-  const login = path === "login" || path === "login/verify";
-  const authenticated = !login && path !== "captcha";
+  const authenticated = method === "GET"
+    ? path !== "captcha"
+    : !["login", "login/verify", "login/recovery", "login/recovery/start", "password/start", "password/reset"].includes(path);
   const expected = sessionId;
   const headers: Record<string, string> = { "X-CloudNotes": "1" };
   if (method === "POST") headers["Content-Type"] = "application/json";
@@ -119,7 +165,12 @@ async function webRequest<T>(path: string, method: "GET" | "POST", body?: unknow
   });
   if (authenticated && expected !== sessionId) throw new Error("登录会话已切换。");
   if (response.status === 401) {
-    if (login) throw new Error(path === "login" ? "用户名、密码或验证码错误。" : "二次认证失败，请重新登录。");
+    if (!authenticated) {
+      if (path === "login") throw new Error("用户名、密码或验证码错误，请检查登录方式和密钥。");
+      if (path === "login/verify") throw new Error("二次认证失败，请重新登录。");
+      if (path.startsWith("login/recovery")) throw new Error("用户名或恢复词错误，请重新验证。");
+      throw new Error("用户名、邮箱或验证码不匹配，请重新验证。");
+    }
     window.dispatchEvent(new Event(SESSION_ENDED));
     throw new Error("登录已失效，请重新登录。");
   }
@@ -128,7 +179,15 @@ async function webRequest<T>(path: string, method: "GET" | "POST", body?: unknow
     if (error?.code === "ClientLocked") {
       window.dispatchEvent(new Event(error.detail.mode === "quick" ? VAULT_QUICK_LOCKED : VAULT_LOCKED));
     }
-    if (response.status === 429) throw new Error("尝试次数过多，请稍后重试。");
+    if (response.status === 429) {
+      if (!authenticated && error?.code === "LockoutCooldown") {
+        const seconds = error.detail.retry_after_sec;
+        const wait = seconds >= 60 ? `${Math.ceil(seconds / 60)} 分钟` : `${seconds} 秒`;
+        throw new Error(`当前 IP 已锁定，暂时无法登录或找回密码。请在 ${wait} 后重试。`);
+      }
+      if (error?.code === "LockoutCooldown") throw error;
+      throw new Error("尝试次数过多，请稍后重试。");
+    }
     if (error?.code) throw error;
     throw new Error(`服务器请求失败（HTTP ${response.status}）。`);
   }

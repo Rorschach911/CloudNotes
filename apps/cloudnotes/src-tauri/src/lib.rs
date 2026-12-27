@@ -35,15 +35,11 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         get_security_status,
         login_challenge,
         authenticator_status,
-        begin_authenticator,
-        bind_authenticator,
-        disable_authenticator,
-        init_master_security,
+        init_pin_security,
+        migrate_pin_security,
         lock_client,
         unlock_with_pin,
-        unlock_with_password,
-        unlock_with_biometric,
-        unlock_with_recovery_kit,
+        recover_pin,
         quick_capture_append,
         ios_share_message,
         recognize_local_image,
@@ -51,7 +47,7 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         update_security_policy,
         get_background_config,
         update_background_config,
-        rotate_master_password,
+        change_pin,
         list_workspaces,
         create_workspace,
         update_workspace,
@@ -320,6 +316,62 @@ mod tests {
             Err(AppError::ClientLocked { .. }) => {}
             other => panic!("expected AppError::ClientLocked, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn native_pin_unlock_survives_restarts_and_requires_all_words_for_reset() {
+        let dir = TempDir::new().unwrap();
+        let keyring = Arc::new(MemoryKeyringStore::new());
+        let open = || {
+            AppCoreService::open_with_dependencies(
+                dir.path().to_owned(),
+                keyring.clone(),
+                Arc::new(ManualClock::new(1_797_820_800_000)),
+                Arc::new(MockBiometricVerifier {
+                    available: false,
+                    verified: false,
+                }),
+                Some(fast_test_kdf()),
+            )
+            .unwrap()
+        };
+        let core = open();
+        let init = core
+            .init_pin_security(cn_core::InitPinInput {
+                pin: "682951".into(),
+                initial_workspace_name: None,
+            })
+            .unwrap();
+        assert!(init.status.pin_only);
+        assert_eq!(init.recovery_words.len(), 24);
+        core.lock_client(false, "test");
+        core.unlock_with_pin("682951").unwrap();
+        core.change_pin("682951", "396125").unwrap();
+        drop(core);
+
+        let core = open();
+        assert_eq!(core.get_security_status().lock_state, LockState::DeepLocked);
+        assert!(core.unlock_with_pin("682951").is_err());
+        core.unlock_with_pin("396125").unwrap();
+        core.lock_client(true, "test");
+        let recover = |words| {
+            core.recover_pin(cn_core::RecoverPinInput {
+                mnemonic_words: words,
+                pin: "815609".into(),
+            })
+        };
+        assert!(recover(init.recovery_words[..3].to_vec()).is_err());
+        assert_eq!(core.get_security_status().lock_state, LockState::DeepLocked);
+        recover(init.recovery_words).unwrap();
+        drop(core);
+
+        let core = open();
+        assert!(core.unlock_with_pin("396125").is_err());
+        core.unlock_with_pin("815609").unwrap();
+        assert_eq!(
+            core.list_workspaces().unwrap()[0].id,
+            init.default_workspace_id
+        );
     }
 
     #[test]

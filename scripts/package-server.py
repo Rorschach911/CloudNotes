@@ -81,7 +81,7 @@ def package(image, output):
         check_archive(tar, image, arch)
         (stage / "docker-compose.yml").write_text(offline_compose(image))
         shutil.copyfile(ROOT / "scripts/init-web.sh", stage / "init-web.sh")
-        for doc in ("Docker.md", "Backups.md"):
+        for doc in ("Docker.md", "Backups.md", "Email.md"):
             shutil.copyfile(ROOT / "docs" / doc, stage / doc)
         (stage / "SHA256SUMS").write_text("".join(
             f"{sha256(path)}  {path.name}\n" for path in sorted(stage.iterdir())

@@ -233,7 +233,7 @@ function McpGrantPanel({ endpoint, unlocked }: { endpoint: string; unlocked: boo
       )}
       {notice}
       <p className={hint}>服务地址 <code className="select-text break-all">{endpoint}</code></p>
-      {supported && <p className={hint}>变更二次认证、修改登录密码或主密码、停用账号时，服务器会撤销令牌。</p>}
+      {supported && <p className={hint}>更改登录方式、验证器、登录密钥、登录密码或停用账号时，服务器会撤销令牌。</p>}
     </section>
   );
 }

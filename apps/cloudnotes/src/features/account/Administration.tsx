@@ -98,8 +98,9 @@ function CreateUser({ refresh }: { refresh: () => Promise<void> }) {
 
 function UserRow({ account, refresh }: { account: ManagedUser; refresh: () => Promise<void> }) {
   const { user } = useWebAccount();
-  const [edit, setEdit] = useState(false);
-  const { busy, notice, run } = useAction();
+  const [mode, setMode] = useState<"view" | "edit" | "delete">("view");
+  const { busy, notice, run, clearNotice } = useAction();
+  const canManage = user.admin && !account.admin && account.id !== user.id;
   return (
     <div className="space-y-3 border-t border-[var(--cn-border)] pt-3">
       <div className={row}>
@@ -107,42 +108,74 @@ function UserRow({ account, refresh }: { account: ManagedUser; refresh: () => Pr
           <div className="flex flex-wrap items-center gap-2 text-sm">
             <strong className="break-all">{account.username}</strong>
             {account.admin && <Badge>管理员</Badge>}
-            {account.totp && <Badge variant="success">二次认证</Badge>}
+            {account.totp && <Badge variant="success">已绑定验证器</Badge>}
             {account.must_change && <Badge>待改密</Badge>}
             {account.disabled && <Badge>已停用</Badge>}
           </div>
           <p className={hint}>{usage(account)}</p>
         </div>
-        {account.id !== user.id && (
-          <Button size="sm" onClick={() => setEdit(!edit)} disabled={busy}>{edit ? "取消" : "管理"}</Button>
+        {canManage && (
+          <Button size="sm" onClick={() => {
+            clearNotice();
+            setMode(mode === "view" ? "edit" : "view");
+          }} disabled={busy}>{mode === "view" ? "管理" : "取消"}</Button>
         )}
       </div>
-      {edit && (
+      {canManage && mode === "edit" && (
         <form className="space-y-3" onSubmit={(event) => {
           event.preventDefault();
           const data = new FormData(event.currentTarget);
           void run(async () => {
+            const username = String(data.get("username")).trim();
             const password = data.get("new_password") ? getNewPassword(data) : undefined;
             const disabled = data.has("disabled");
             const reset_totp = data.has("reset_totp");
-            if ((password || disabled !== account.disabled || reset_totp)
+            if ((username !== account.username || password || disabled !== account.disabled || reset_totp)
               && !window.confirm(`确定更改「${account.username}」的登录设置吗？这可能会使该用户的设备退出登录。`)) return;
             await webPost("admin/users/update", {
-              id: account.id, quota_mb: Number(data.get("quota_mb")),
+              id: account.id, username: username === account.username ? undefined : username,
+              quota_mb: Number(data.get("quota_mb")),
               disabled, password, reset_totp,
             });
-            setEdit(false);
+            setMode("view");
             await refresh();
           });
         }}>
+          <Username current={account.username} />
           <Quota value={account.quota_mb} />
           <NewPassword label="重置登录密码（选填，留空保持不变）" optional />
-          <p className={hint}>重置后，用户必须修改登录密码。管理员无法通过此操作更改保险库主密码。</p>
+          <p className={hint}>重置后，用户必须修改登录密码。</p>
           <div className="flex flex-wrap gap-4 text-xs">
             <label><input type="checkbox" name="disabled" defaultChecked={account.disabled} /> 停用账号</label>
-            {account.totp && <label><input type="checkbox" name="reset_totp" /> 解除二次认证</label>}
+            {account.totp && <label><input type="checkbox" name="reset_totp" /> 解绑 Authenticator</label>}
           </div>
-          <Button variant="primary" loading={busy} type="submit">保存账号设置</Button>
+          <div className={row}>
+            <Button variant="primary" loading={busy} type="submit">保存账号设置</Button>
+            <Button variant="danger" disabled={busy} onClick={() => {
+              clearNotice();
+              setMode("delete");
+            }}>删除用户</Button>
+          </div>
+        </form>
+      )}
+      {canManage && mode === "delete" && (
+        <form className="space-y-3" onSubmit={(event) => {
+          event.preventDefault();
+          const form = event.currentTarget;
+          const password = new FormData(form).get("password");
+          void run(async () => {
+            form.reset();
+            await webPost("admin/users/delete", { id: account.id, password });
+            setMode("view");
+            await refresh();
+          });
+        }}>
+          <p className="break-all text-sm text-[var(--cn-danger)]">
+            将永久删除「{account.username}」及其服务器上的笔记与附件，并退出该用户的所有设备。此操作无法撤销。
+          </p>
+          <input type="hidden" name="username" value={user.username} autoComplete="username" />
+          <Input label="超级管理员登录密码" type="password" name="password" autoComplete="current-password" required />
+          <Button type="submit" variant="danger" loading={busy}>确认永久删除</Button>
         </form>
       )}
       {notice}
@@ -161,7 +194,7 @@ export function Users() {
           <Button size="sm" disabled={users.loading} onClick={() => void users.refresh()}>刷新列表</Button>
         </div>
         {users.notice}
-        {users.data?.map((item) => <UserRow key={item.id} account={item} refresh={users.refresh} />)}
+        {users.data?.map((item) => <UserRow key={item.id + ":" + item.username} account={item} refresh={users.refresh} />)}
       </section>
     </>
   );

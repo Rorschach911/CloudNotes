@@ -9,8 +9,7 @@ mod tests;
 pub use files::{blob, import_transfer};
 
 use cn_core::{
-    AppError, AppResult, CreateWorkspaceInput, InitMasterSecurityInput, KeyMode, LockMode,
-    LockState, RotateMasterPasswordInput, SearchQuery, UnlockRecoveryInput,
+    AppError, AppResult, CreateWorkspaceInput, LockMode, LockState, SearchQuery,
     UpdateSecurityPolicyInput, WorkspaceSummary,
 };
 use cn_service::AppCoreService;
@@ -65,17 +64,12 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
             params!(args;);
             encode(core.get_security_status())
         }
-        "init_master_security" => {
-            let mut request: InitMasterSecurityInput = input(args)?;
-            if core.get_security_status().initialized {
-                return Err(AppError::InvalidInput("已完成初始化".into()));
-            }
-            if request.enable_biometric {
-                return Err(unsupported());
-            }
-            cn_core::validate_password(&request.master_password)?;
-            request.enable_keychain = false;
-            encode(core.init_master_security(request)?)
+        "init_pin_security" => encode(core.init_pin_security(input(args)?)?),
+        "migrate_pin_security" => encode(core.migrate_pin_security(input(args)?)?),
+        "recover_pin" => encode(core.recover_pin(input(args)?)?),
+        "change_pin" => {
+            params!(args; current_pin:String,new_pin:String);
+            encode(core.change_pin(&current_pin, &new_pin)?)
         }
         "lock_client" => {
             params!(args; deep: bool);
@@ -83,38 +77,20 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
         }
         "unlock_with_pin" => {
             params!(args; pin:String);
-            if core.get_security_status().lock_state != LockState::QuickLocked {
-                return Err(AppError::InvalidInput("请使用主密码解锁。".into()));
+            if !core.get_security_status().pin_only {
+                return Err(AppError::InvalidInput("请先迁移到 PIN 解锁。".into()));
             }
             encode(core.unlock_with_pin(&pin)?)
-        }
-        "unlock_with_password" => {
-            params!(args; master_password: String);
-            encode(core.unlock_with_password(&master_password)?)
-        }
-        "unlock_with_recovery_kit" => {
-            let request: UnlockRecoveryInput = input(args)?;
-            cn_core::validate_password(&request.new_master_password)?;
-            // Never reset credentials without verifying the recovery kit against
-            // an existing shared vault. Fail closed on incomplete data volumes.
-            require_vault_metas(core)?;
-            encode(core.unlock_with_recovery_kit(request)?)
         }
         "update_security_policy" => {
             let mut request: UpdateSecurityPolicyInput = input(args)?;
             if request.policy.biometric_enabled {
                 return Err(unsupported());
             }
-            request.policy.keychain_enabled = false;
+            request.policy.keychain_enabled = true;
             request.policy.blind_quick_capture_when_locked = false;
             request.policy.pin_format = cn_core::PinFormat::Digits6;
             encode(core.update_security_policy(request)?)
-        }
-        "rotate_master_password" => {
-            let request: RotateMasterPasswordInput = input(args)?;
-            cn_core::validate_password(&request.new_master_password)?;
-            require_vault_metas(core)?;
-            encode(core.rotate_master_password(request)?)
         }
         "quick_capture_append" => {
             if core.get_security_status().lock_state != LockState::Unlocked {
@@ -211,7 +187,9 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
             let request: cn_core::ApplyBlockMutationsInput = input(args)?;
             encode(core.apply_checked_block_mutations(request.into())?)
         }
-        "apply_checked_block_mutations" => encode(core.apply_checked_block_mutations(input(args)?)?),
+        "apply_checked_block_mutations" => {
+            encode(core.apply_checked_block_mutations(input(args)?)?)
+        }
         "draft_cache_key" => {
             params!(args; workspace_id: String);
             encode(core.draft_cache_key(&workspace_id)?)
@@ -259,7 +237,12 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
         "restore_page_snapshot" => {
             params!(args; workspace_id: String, page_id: String, snapshot_id: String,
                 expected_hlcs: std::collections::BTreeMap<String, String>);
-            encode(core.restore_page_snapshot(&workspace_id, &page_id, &snapshot_id, &expected_hlcs)?)
+            encode(core.restore_page_snapshot(
+                &workspace_id,
+                &page_id,
+                &snapshot_id,
+                &expected_hlcs,
+            )?)
         }
         "ingest_attachment_bytes" => files::upload(core, input(args)?),
         "update_canvas_position" => {
@@ -345,20 +328,4 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
         }
         _ => Err(unsupported()),
     }
-}
-
-fn require_vault_metas(core: &AppCoreService) -> AppResult<()> {
-    let metas = core.load_all_vault_metas();
-    let registry = core.registry().read();
-    if metas.len() != registry.list().len()
-        || metas.iter().zip(registry.list()).any(|(meta, entry)| {
-            meta.workspace_id != entry.workspace_id || meta.key_mode != entry.key_mode
-        })
-        || !metas.iter().any(|m| m.key_mode == KeyMode::SharedMaster)
-    {
-        return Err(AppError::StorageError(
-            "工作空间元数据缺失，请检查数据卷".into(),
-        ));
-    }
-    Ok(())
 }

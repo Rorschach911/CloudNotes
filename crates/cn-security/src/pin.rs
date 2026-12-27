@@ -145,3 +145,22 @@ pub fn remaining_cooldown_secs(lockout_until_ms: Option<i64>, now_ms: i64) -> Op
         None
     }
 }
+
+// PIN-only installations keep a separate verifier. The Argon2 output used
+// to unwrap the device credential must never be written to security.meta.
+pub(super) fn pin_verifier(digest: &[u8; 32]) -> String {
+    BASE64.encode(cn_crypto::hmac_sha256(digest, b"cn-pin-verifier-v1"))
+}
+
+pub(super) fn verify_pin_only(
+    pin: &str,
+    record: &PinHashRecord,
+) -> AppResult<Option<Zeroizing<[u8; 32]>>> {
+    let digest = derive_kek_password(pin.as_bytes(), &record.kdf)?;
+    Ok(bool::from(
+        pin_verifier(&digest)
+            .as_bytes()
+            .ct_eq(record.hash_b64.as_bytes()),
+    )
+    .then_some(digest))
+}

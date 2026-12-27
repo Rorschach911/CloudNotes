@@ -1,6 +1,6 @@
 # 从终端登录 CloudNotes Web
 
-使用仓库中的 `scripts/cloudnotes-cli.py` 登录 Web 账号，查看在线设备、更新登录密码或下载整站加密备份。可在自己的电脑上运行，无需在群晖或 Docker 容器中安装 Python。脚本不会解锁保险库，也不需要主密码、PIN 或安装密钥。
+使用仓库中的 `scripts/cloudnotes-cli.py` 登录 Web 账号，查看在线设备、更新登录密码或下载整站加密备份。在自己的电脑上运行即可，无需在群晖或 Docker 容器中安装 Python。`login` 只验证账号登录。查看设备、主动修改密码或下载备份还需输入 6 位 PIN 解锁当前会话。
 
 ## 准备
 
@@ -20,12 +20,25 @@ python3 -m venv ~/.cloudnotes-cli
 ~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py https://notes.example.com devices
 ```
 
-1. 输入用户名和账号密码。首次使用系统内置管理员时，默认用户名为 `admin`。密码输入不回显。
-2. 终端以字符图显示带干扰的加法验证码。输入计算结果，直接按回车可换题。若图案换行，先加宽终端再换题。
-3. 已绑定 Authenticator 时，按提示输入新的六位动态验证码，或一份未使用的 Web 账号恢复码。恢复码只能用一次。
-4. 使用初始密码或重置密码时，如系统要求改密，按提示输入并确认新密码。新密码至少 12 个字符，大写字母、小写字母、数字、标点中至少包含三类。修改后该账号的其他登录会话将失效。
+1. 默认使用密码登录。输入用户名或已验证邮箱及登录密码。内置管理员的初始用户名为 `admin`。密码输入不回显。
+2. 终端以字符图显示加法验证码。输入计算结果，直接按回车可换题。若图案换行，先加宽终端再换题。
+3. 同时要求密码和 Authenticator 时，可在密码验证后的提示中输入动态验证码或一份未使用的账号恢复码。恢复码只能用一次。
+4. 使用初始密码或重置密码时，如系统要求改密，先按提示输入并确认新密码。新密码至少 12 个字符，大写字母、小写字母、数字、标点中至少包含三类。修改后该账号的其他登录会话将失效。
+5. 输入 6 位数字 PIN。首次设置需再输入一次确认。此时终端会**仅显示一次 24 个恢复词**。请按顺序离线保存，避免录屏、日志和共享终端。初始化时禁止重定向输出。旧版保险库请先在 CloudNotes 客户端完成 PIN 迁移。
 
 设备列表会显示账号、最近活跃时间（终端本地时区）和客户端名称。当前终端会话标记为“当前”。若只希望验证登录凭据，可将 `devices` 换为 `login`。每次命令结束会自动注销，密码、验证码、Cookie 和会话凭据均不写入文件。如果网络中断导致无法确认注销，可在 Web 端设备列表中撤销对应的 CloudNotes CLI 会话。
+
+### 选择登录方式
+
+`--method` 需匹配账号当前启用的方式。单项可选 `password`、`totp`、`key`，双项可选 `password+totp`、`password+key`、`totp+key`。双项验证需要同时通过两项。使用密钥时，可用 `--key-file` 指定下载的文件，也可按提示粘贴密钥。仅用密钥登录时，无需输入用户名或加法结果。
+
+```sh
+~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py https://notes.example.com devices --method totp
+~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py https://notes.example.com devices --method key --key-file "$HOME/cloudnotes-login.cnkey"
+~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py https://notes.example.com devices --method password+key
+```
+
+无法使用常规登录方式时，追加 `--method words`，按提示输入用户名及指定位置的 3 个恢复词。恢复词登录后，查看设备和管理账号仍需 PIN。主动修改登录密码还需提供当前密码。
 
 管理员可查看全部账号的登录设备。任何用户都可以主动修改自己的账号密码。
 

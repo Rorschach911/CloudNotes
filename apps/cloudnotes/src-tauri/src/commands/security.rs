@@ -1,42 +1,67 @@
 use std::sync::Arc;
 
 use cn_core::{
-    AppResult, BackgroundRunConfig, InitMasterSecurityInput, InitMasterSecurityResult, LockState,
-    RotateMasterPasswordInput, RotateMasterPasswordResult, SecurityLockChangedEvent,
-    SecurityStatus, UnlockRecoveryInput, UpdateSecurityPolicyInput, EVENT_SECURITY_LOCK_CHANGED,
+    AppError, AppResult, BackgroundRunConfig, InitMasterSecurityResult, InitPinInput,
+    MigratePinInput, RecoverPinInput, SecurityLockChangedEvent, SecurityStatus,
+    UpdateSecurityPolicyInput, EVENT_SECURITY_LOCK_CHANGED,
 };
 use tauri::{AppHandle, Emitter, State};
+use zeroize::Zeroizing;
 
+use super::native_login::{NativeLogin, NativeVerification};
 use crate::desktop_native::{
     apply_lock_side_effects, mark_user_active_unlock, sync_window_privacy,
 };
 use crate::state::AppCoreService;
-use super::native_login::{NativeLogin, NativeVerification};
 
 #[tauri::command]
 pub fn get_security_status(core: State<'_, Arc<AppCoreService>>) -> AppResult<SecurityStatus> {
     Ok(core.get_security_status())
 }
 
-#[tauri::command]
-pub fn init_master_security(
-    app: AppHandle,
-    core: State<'_, Arc<AppCoreService>>,
-    input: InitMasterSecurityInput,
-) -> AppResult<InitMasterSecurityResult> {
+fn notify_unlock(app: &AppHandle, core: &AppCoreService, status: &SecurityStatus, reason: &str) {
     mark_user_active_unlock();
-    let result = core.init_master_security(input)?;
-    mark_user_active_unlock();
-    sync_window_privacy(&app, &core);
+    sync_window_privacy(app, core);
     let _ = app.emit(
         EVENT_SECURITY_LOCK_CHANGED,
         SecurityLockChangedEvent {
-            lock_state: LockState::Unlocked,
-            reason: "initialized".to_string(),
-            lockout_until: None,
+            lock_state: status.lock_state,
+            reason: reason.to_owned(),
+            lockout_until: status.lockout_until,
         },
     );
+}
+
+#[tauri::command]
+pub fn init_pin_security(
+    app: AppHandle,
+    core: State<'_, Arc<AppCoreService>>,
+    input: InitPinInput,
+) -> AppResult<InitMasterSecurityResult> {
+    mark_user_active_unlock();
+    let result = core.init_pin_security(input)?;
+    notify_unlock(&app, &core, &result.status, "initialized");
     Ok(result)
+}
+
+// The legacy CAPTCHA and Authenticator checks belong to migration only.
+#[tauri::command]
+pub fn migrate_pin_security(
+    app: AppHandle,
+    core: State<'_, Arc<AppCoreService>>,
+    input: MigratePinInput,
+    login: State<'_, NativeLogin>,
+    verification: NativeVerification,
+) -> AppResult<SecurityStatus> {
+    let before = core.get_security_status();
+    if !before.initialized || before.pin_only {
+        return Err(AppError::InvalidInput("当前保险库无需迁移。".into()));
+    }
+    login.verify(&core, verification, false)?;
+    mark_user_active_unlock();
+    let status = core.migrate_pin_security(input)?;
+    notify_unlock(&app, &core, &status, "pin_migrated");
+    Ok(status)
 }
 
 #[tauri::command]
@@ -50,104 +75,73 @@ pub fn lock_client(
     Ok(status)
 }
 
+fn require_pin_security(core: &AppCoreService) -> AppResult<()> {
+    if !core.get_security_status().pin_only {
+        return Err(AppError::InvalidInput("请先为保险库设置 PIN。".into()));
+    }
+    Ok(())
+}
+
+fn on_pin_error(app: &AppHandle, core: &AppCoreService, error: &AppError) {
+    if matches!(error, AppError::PinDisabledRequireMaster) {
+        let status = core.get_security_status();
+        apply_lock_side_effects(
+            app,
+            core,
+            &SecurityLockChangedEvent {
+                lock_state: status.lock_state,
+                reason: "pin_disabled".to_owned(),
+                lockout_until: status.lockout_until,
+            },
+        );
+    }
+}
+
 #[tauri::command]
 pub fn unlock_with_pin(
     app: AppHandle,
     core: State<'_, Arc<AppCoreService>>,
     pin: String,
-    login: State<'_, NativeLogin>,
-    verification: NativeVerification,
 ) -> AppResult<SecurityStatus> {
-    login.verify(&core, verification, false)?;
+    let pin = Zeroizing::new(pin);
+    require_pin_security(&core)?;
     mark_user_active_unlock();
-    let status = core.unlock_with_pin(&pin)?;
-    mark_user_active_unlock();
-    sync_window_privacy(&app, &core);
-    let _ = app.emit(
-        EVENT_SECURITY_LOCK_CHANGED,
-        SecurityLockChangedEvent {
-            lock_state: LockState::Unlocked,
-            reason: "pin_unlock".to_string(),
-            lockout_until: None,
-        },
-    );
+    let status = core
+        .unlock_with_pin(&pin)
+        .inspect_err(|e| on_pin_error(&app, &core, e))?;
+    notify_unlock(&app, &core, &status, "pin_unlock");
     Ok(status)
 }
 
 #[tauri::command]
-pub fn unlock_with_password(
+pub fn recover_pin(
     app: AppHandle,
     core: State<'_, Arc<AppCoreService>>,
-    master_password: String,
-    login: State<'_, NativeLogin>,
-    verification: NativeVerification,
+    input: RecoverPinInput,
 ) -> AppResult<SecurityStatus> {
-    login.verify(&core, verification, false)?;
+    if input.mnemonic_words.len() != cn_crypto::RECOVERY_WORD_COUNT {
+        return Err(AppError::InvalidInput(
+            "恢复 PIN 需要完整的 24 个恢复词。".into(),
+        ));
+    }
     mark_user_active_unlock();
-    let status = core.unlock_with_password(&master_password)?;
-    mark_user_active_unlock();
-    sync_window_privacy(&app, &core);
-    let _ = app.emit(
-        EVENT_SECURITY_LOCK_CHANGED,
-        SecurityLockChangedEvent {
-            lock_state: LockState::Unlocked,
-            reason: "password_unlock".to_string(),
-            lockout_until: None,
-        },
-    );
+    let status = core.recover_pin(input)?;
+    notify_unlock(&app, &core, &status, "pin_recovered");
     Ok(status)
 }
 
 #[tauri::command]
-pub fn unlock_with_biometric(
+pub fn change_pin(
     app: AppHandle,
     core: State<'_, Arc<AppCoreService>>,
-    reason: Option<String>,
-    login: State<'_, NativeLogin>,
-    verification: NativeVerification,
+    current_pin: String,
+    new_pin: String,
 ) -> AppResult<SecurityStatus> {
-    login.verify(&core, verification, false)?;
-    mark_user_active_unlock();
-    let prompt = reason
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("解锁 CloudNotes 加密笔记库");
-    let status = core.unlock_with_biometric(prompt)?;
-    mark_user_active_unlock();
-    sync_window_privacy(&app, &core);
-    let _ = app.emit(
-        EVENT_SECURITY_LOCK_CHANGED,
-        SecurityLockChangedEvent {
-            lock_state: LockState::Unlocked,
-            reason: "biometric_unlock".to_string(),
-            lockout_until: None,
-        },
-    );
-    Ok(status)
-}
-
-#[tauri::command]
-pub fn unlock_with_recovery_kit(
-    app: AppHandle,
-    core: State<'_, Arc<AppCoreService>>,
-    input: UnlockRecoveryInput,
-    login: State<'_, NativeLogin>,
-    verification: NativeVerification,
-) -> AppResult<SecurityStatus> {
-    login.verify(&core, verification, true)?;
-    mark_user_active_unlock();
-    let status = core.unlock_with_recovery_kit(input)?;
-    mark_user_active_unlock();
-    sync_window_privacy(&app, &core);
-    let _ = app.emit(
-        EVENT_SECURITY_LOCK_CHANGED,
-        SecurityLockChangedEvent {
-            lock_state: LockState::Unlocked,
-            reason: "recovery_kit_unlock".to_string(),
-            lockout_until: None,
-        },
-    );
-    Ok(status)
+    let current_pin = Zeroizing::new(current_pin);
+    let new_pin = Zeroizing::new(new_pin);
+    require_pin_security(&core)?;
+    core.change_pin(&current_pin, &new_pin)
+        .inspect_err(|e| on_pin_error(&app, &core, e))
 }
 
 #[tauri::command]
@@ -162,7 +156,9 @@ pub fn update_security_policy(
 }
 
 #[tauri::command]
-pub fn get_background_config(core: State<'_, Arc<AppCoreService>>) -> AppResult<BackgroundRunConfig> {
+pub fn get_background_config(
+    core: State<'_, Arc<AppCoreService>>,
+) -> AppResult<BackgroundRunConfig> {
     Ok(core.get_background_config())
 }
 
@@ -172,12 +168,4 @@ pub fn update_background_config(
     input: BackgroundRunConfig,
 ) -> AppResult<BackgroundRunConfig> {
     core.update_background_config(input, true)
-}
-
-#[tauri::command]
-pub fn rotate_master_password(
-    core: State<'_, Arc<AppCoreService>>,
-    input: RotateMasterPasswordInput,
-) -> AppResult<RotateMasterPasswordResult> {
-    core.rotate_master_password(input)
 }

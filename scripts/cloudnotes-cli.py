@@ -73,7 +73,7 @@ class Client:
                     raise ClientError("已拒绝重定向，请直接使用最终的 HTTPS 服务地址。")
                 if response.status != 200:
                     message = {
-                        400: "验证失败或请求无效，请核对账号、密码、图片答案及动态验证码。",
+                        400: "验证失败或请求无效，请核对登录方式、凭据或 PIN。",
                         401: "会话已失效，请重新登录。",
                         403: "权限不足或请求被拒绝。",
                         404: "资源不存在，请检查服务版本和备份列表。",
@@ -90,7 +90,7 @@ class Client:
             if len(payload) > 2_000_000 or response.headers.get_content_type() != "application/json":
                 raise ClientError("服务器响应无效。")
             value = json.loads(payload)
-            if path in ("login", "login/verify") and "challenge" not in value:
+            if path in ("login", "login/verify", "login/recovery") and "challenge" not in value:
                 cookie = SimpleCookie(response.getheader("Set-Cookie", "")).get("cn_session")
                 if not cookie or (cookie["secure"] and not self.https):
                     raise ClientError("未收到可用的会话 Cookie，请检查 HTTPS 配置。")
@@ -101,28 +101,102 @@ class Client:
                 self.cookie, self.session = "cn_session=" + cookie.value, session
             return value
 
-    def login(self, change):
-        username = input("用户名：").strip()
-        password = getpass("账号密码：")
-        while True:
-            challenge = self.api("captcha")
-            show_captcha(challenge["image"])
-            answer = input("加法结果（回车换题）：").strip()
-            if answer:
-                break
-        account = self.api("login", {"username": username, "password": password,
-                                    "captcha_id": challenge["id"], "answer": answer})
+    def sign_in(self, method, key_file):
+        if method == "words":
+            username = input("用户名：").strip()
+            challenge = self.api("login/recovery/start", {"username": username})
+            positions = challenge["positions"]
+            if (not isinstance(positions, list) or len(positions) != 3
+                    or not all(type(pos) is int and 1 <= pos <= 24 for pos in positions)
+                    or sorted(set(positions)) != positions):
+                raise ClientError("恢复词序号无效。")
+            words = [getpass(f"第 {pos} 个恢复词：").strip() for pos in positions]
+            return self.api("login/recovery", {
+                "username": username, "challenge": challenge["challenge"], "words": words,
+            }), None
+
+        credentials = {}
+        if method != "key":
+            credentials["username"] = input("用户名或已验证邮箱：").strip()
+            if "password" in method:
+                credentials["password"] = getpass("登录密码：")
+            while True:
+                challenge = self.api("captcha")
+                show_captcha(challenge["image"])
+                answer = input("加法结果（回车换题）：").strip()
+                if answer:
+                    break
+            credentials.update(captcha_id=challenge["id"], answer=answer)
+        if "key" in method:
+            if key_file is None:
+                key = getpass("登录密钥：").strip()
+            else:
+                if not key_file.is_file() or key_file.stat().st_size > 256:
+                    raise ClientError("登录密钥文件无效。")
+                with key_file.open("rb") as stream:
+                    key = stream.read(257).decode("ascii").strip()
+            if not re.fullmatch(r"cnk1_[0-9a-f]{64}", key):
+                raise ClientError("登录密钥格式无效。")
+            credentials["key"] = key
+        if "totp" in method:
+            credentials["code"] = getpass("Authenticator 六位动态验证码：").strip()
+            if not re.fullmatch(r"[0-9]{6}", credentials["code"]):
+                raise ClientError("动态验证码必须为 6 位数字。")
+        account = self.api("login", credentials)
         if "challenge" in account:
             code = getpass("Authenticator 动态验证码或一次性恢复码：").strip()
             account = self.api("login/verify", {"challenge": account["challenge"], "code": code})
-        if account["must_change"] or change:
-            print("请更改登录密码。至少 12 个字符，包含大写、小写、数字和标点中的至少三类。")
-            print("修改成功后其他设备将退出此账号。")
-            new = getpass("新账号密码：")
-            if new == password or new != getpass("再次输入新密码："):
-                raise ClientError("新密码须与原密码不同，两次输入须一致。")
-            account = self.api("account/password", {"password": password, "new_password": new})
-            print("账号密码已修改。")
+        return account, credentials.get("password")
+
+    def change_password(self, password):
+        print("请更改登录密码。至少 12 个字符，包含大写、小写、数字和标点中的至少三类。")
+        print("修改成功后其他设备将退出此账号。")
+        password = password or getpass("当前登录密码：")
+        new = getpass("新账号密码：")
+        if new == password or new != getpass("再次输入新密码："):
+            raise ClientError("新密码须与原密码不同，两次输入须一致。")
+        account = self.api("account/password", {"password": password, "new_password": new})
+        print("账号密码已修改。")
+        return account
+
+    def unlock(self):
+        status = self.api("rpc/get_security_status", {})
+        first = not status["initialized"]
+        if first and not sys.stdout.isatty():
+            raise ClientError("首次设置 PIN 将显示一次性恢复词，请在交互终端运行并关闭输出重定向。")
+        if not first and not status["pin_only"]:
+            raise ClientError("请先在 CloudNotes 客户端完成旧版保险库的 PIN 迁移。")
+        pin = getpass("设置 6 位 PIN：" if first else "6 位 PIN：")
+        if not re.fullmatch(r"[0-9]{6}", pin):
+            raise ClientError("PIN 必须为 6 位数字。")
+        if first:
+            if pin != getpass("确认 PIN："):
+                raise ClientError("两次输入的 PIN 不一致。")
+            result = self.api("rpc/init_pin_security", {"input": {"pin": pin}})
+            words = result["recovery_words"]
+            if not isinstance(words, list) or len(words) != 24:
+                raise ClientError("服务器返回的恢复套件无效。")
+            print("24 个恢复词只显示一次，请按序离线保存，切勿分享。")
+            for start in range(0, 24, 4):
+                print("  ".join(f"{i+1:02}. {printable(words[i])}" for i in range(start, start+4)))
+            input("确认已保存恢复词后按回车继续。")
+            status = result["status"]
+        else:
+            status = self.api("rpc/unlock_with_pin", {"pin": pin})
+        if status["lock_state"] != "unlocked":
+            raise ClientError("PIN 解锁未完成。")
+
+    def login(self, action, method, key_file, everyone=False):
+        account, password = self.sign_in(method, key_file)
+        if (everyone or action == "backup") and not account["admin"]:
+            raise ClientError("此操作需要管理员账号。")
+        forced = account["must_change"]
+        if forced:
+            account = self.change_password(password)
+        if action != "login":
+            self.unlock()
+        if action == "password" and not forced:
+            account = self.change_password(password)
         return account
 
     def devices(self, everyone):
@@ -179,20 +253,23 @@ def main():
     parser = argparse.ArgumentParser(description="交互登录 CloudNotes，操作完成后自动注销。")
     parser.add_argument("url", help="服务根地址，如 https://notes.example.com")
     parser.add_argument("action", choices=("login", "devices", "password", "backup"), nargs="?", default="devices")
+    parser.add_argument("--method", default="password",
+                        choices=("password", "totp", "key", "password+totp", "password+key", "totp+key", "words"),
+                        help="账号启用的登录方式，默认使用密码")
+    parser.add_argument("--key-file", type=Path, help="从 .cnkey 文件导入登录密钥，省略时交互输入")
     parser.add_argument("--all", action="store_true", help="管理员查看全部账号的登录设备")
     parser.add_argument("--latest", action="store_true", help="下载已有最新备份，不创建新备份")
     parser.add_argument("--output", type=Path, help="已存在的备份下载目录，默认为当前目录")
     args = parser.parse_args()
-    if (args.all and args.action != "devices") or ((args.latest or args.output) and args.action != "backup"):
+    if ((args.all and args.action != "devices") or ((args.latest or args.output) and args.action != "backup")
+            or (args.key_file and "key" not in args.method)):
         parser.error("请检查操作与参数是否匹配。")
     client = Client(args.url)
     if not sys.stdin.isatty():
         raise ClientError("请在交互终端中登录，密码不接受管道输入。")
     warnings.simplefilter("error", GetPassWarning)
     try:
-        account = client.login(args.action == "password")
-        if (args.all or args.action == "backup") and not account["admin"]:
-            raise ClientError("此操作需要管理员账号。")
+        account = client.login(args.action, args.method, args.key_file, args.all)
         if args.action == "login":
             print("登录验证成功", printable(account["username"]))
         elif args.action == "devices":

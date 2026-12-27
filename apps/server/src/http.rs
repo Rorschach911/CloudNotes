@@ -3,7 +3,7 @@ use crate::{
     session::{Login, Server, Shared, SignIn, Verify},
 };
 use axum::{
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -12,7 +12,11 @@ use axum::{
 };
 use cn_core::{AppError, AppResult};
 use serde_json::{json, Value};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
 use tower_http::{services::ServeDir, timeout::TimeoutLayer};
 
 pub fn router(state: Shared, dist: PathBuf) -> Router {
@@ -23,6 +27,8 @@ pub fn router(state: Shared, dist: PathBuf) -> Router {
         .route("/api/devices", get(read))
         .route("/api/devices/revoke", post(write))
         .route("/api/account/mcp", get(read))
+        .route("/api/account/security", get(read))
+        .route("/api/account/email/start", post(send_mail))
         .route("/api/account/{*action}", post(write))
         .route("/api/admin/backups/download/{name}", get(download))
         .route("/api/admin/{*action}", get(read).post(write))
@@ -42,6 +48,22 @@ pub fn router(state: Shared, dist: PathBuf) -> Router {
             "/api/login/verify",
             post(verify).layer(DefaultBodyLimit::max(4096)),
         )
+        .route(
+            "/api/login/recovery/start",
+            post(words).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/login/recovery",
+            post(words).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/password/start",
+            post(send_mail).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/password/reset",
+            post(send_mail).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/api/login", post(login).layer(DefaultBodyLimit::max(4096)))
         .fallback_service(ServeDir::new(dist))
         .layer(TimeoutLayer::with_status_code(
@@ -52,7 +74,38 @@ pub fn router(state: Shared, dist: PathBuf) -> Router {
         .with_state(state)
 }
 
-async fn security_headers(req: Request, next: Next) -> Response {
+// Only accept a forwarding hop if the immediate sender is explicitly trusted.
+// A direct client cannot change its ban bucket with a header.
+fn client_ip(peer: IpAddr, h: &HeaderMap, trusted: &[IpAddr]) -> IpAddr {
+    let mut current = peer.to_canonical();
+    for value in h.get_all("x-forwarded-for").iter().rev() {
+        let Ok(chain) = value.to_str() else { break };
+        for address in chain.split(',').rev() {
+            if !trusted.contains(&current) {
+                return current;
+            }
+            let Ok(ip) = address.trim().parse::<IpAddr>() else {
+                return current;
+            };
+            current = ip.to_canonical();
+        }
+    }
+    current
+}
+
+async fn security_headers(mut req: Request, next: Next) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or(IpAddr::from([127, 0, 0, 1]), |v| v.0.ip());
+    let trusted: Vec<_> = std::env::var("CLOUDNOTES_TRUSTED_PROXIES")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|s| s.trim().parse::<IpAddr>().ok().map(|ip| ip.to_canonical()))
+        .collect();
+    let address = client_ip(peer, req.headers(), &trusted);
+    req.headers_mut()
+        .insert("x-cn-real-ip", address.to_string().parse().unwrap());
     // No CORS. A custom header forces cross-origin fetches to preflight.
     // MCP is a separate bearer-only API for non-browser clients. Never
     // accept a Web session cookie or calls from a browser origin here.
@@ -163,6 +216,56 @@ async fn verify(State(state): State<Shared>, h: HeaderMap, Json(input): Json<Ver
     .await
 }
 
+async fn words(
+    State(state): State<Shared>,
+    h: HeaderMap,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    run(state, move |s| {
+        if uri.path().ends_with("/start") {
+            return Ok(Json(s.challenge_words(&h, body)?).into_response());
+        }
+        let result = s.login_words(&h, body)?;
+        Ok(signed_in(s, result))
+    })
+    .await
+}
+
+async fn send_mail(
+    State(state): State<Shared>,
+    h: HeaderMap,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    // Do Argon2 and registry I/O outside async workers. Drop the guard
+    // before waiting on SMTP, then revalidate at delivery completion.
+    let mut server = state.clone().lock_owned().await;
+    let delivery = tokio::task::spawn_blocking(move || {
+        server.expire();
+        if uri.path() == "/api/account/email/start" {
+            let Some(token) = server.token(&h, true) else {
+                return Ok(None);
+            };
+            server.require_unlocked(&token)?;
+            return server.prepare_email(&token, &body).map(Some);
+        }
+        server
+            .reset_delivery(&h, &body, uri.path() == "/api/password/reset")
+            .map(Some)
+    })
+    .await;
+    match delivery {
+        Ok(Ok(Some(item))) => match item.deliver(state).await {
+            Ok(value) => Json(value).into_response(),
+            Err(err) => error(err),
+        },
+        Ok(Ok(None)) => StatusCode::UNAUTHORIZED.into_response(),
+        Ok(Err(err)) => error(err),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 async fn mcp(State(state): State<Shared>, h: HeaderMap, Json(body): Json<Value>) -> Response {
     if h.get_all(header::AUTHORIZATION).iter().count() != 1 {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -189,6 +292,9 @@ async fn logout(State(state): State<Shared>, h: HeaderMap) -> Response {
 
 async fn read(State(state): State<Shared>, h: HeaderMap, uri: Uri) -> Response {
     private(state, h, uri.path() != "/api/session", move |s, t| {
+        if uri.path() != "/api/session" {
+            s.require_unlocked(t)?;
+        }
         Ok(Json(s.read(t, &uri.path()[5..])?).into_response())
     })
     .await
@@ -200,8 +306,12 @@ async fn write(
     uri: Uri,
     Json(body): Json<Value>,
 ) -> Response {
-    private(state, h, true, move |s, t| {
-        Ok(Json(s.write(t, &uri.path()[5..], body)?).into_response())
+    private(state, h.clone(), true, move |s, t| {
+        let path = &uri.path()[5..];
+        if path != "account/password" || s.ready(t, false) {
+            s.require_unlocked(t)?;
+        }
+        Ok(Json(s.write_request(&h, t, path, body)?).into_response())
     })
     .await
 }
@@ -211,6 +321,7 @@ async fn download(State(state): State<Shared>, Path(name): Path<String>, h: Head
         if !s.ready(t, true) {
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
+        s.require_unlocked(t)?;
         let file = s.backups.download(&name)?;
         let len = file.metadata()?.len();
         let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
@@ -253,8 +364,8 @@ async fn command(
     headers: HeaderMap,
     Json(args): Json<Value>,
 ) -> Response {
-    private(state, headers, true, move |s, t| {
-        Ok(Json(s.command(t, &cmd, args)?).into_response())
+    private(state, headers.clone(), true, move |s, t| {
+        Ok(Json(s.command_request(&headers, t, &cmd, args)?).into_response())
     })
     .await
 }
@@ -289,4 +400,93 @@ async fn blob(
             .into_response())
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+    use tower::ServiceExt;
+
+    #[test]
+    fn forwarded_addresses_only_come_from_known_proxies() {
+        let peer = IpAddr::from([10, 0, 0, 1]);
+        let client = IpAddr::from([192, 0, 2, 1]);
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-forwarded-for",
+            "192.0.2.8, 192.0.2.1, 10.0.0.2".parse().unwrap(),
+        );
+        assert_eq!(client_ip(peer, &h, &[]), peer);
+        assert_eq!(
+            client_ip(peer, &h, &[peer, IpAddr::from([10, 0, 0, 2])]),
+            client
+        );
+        h.insert("x-forwarded-for", "192.0.2.8, malformed".parse().unwrap());
+        assert_eq!(client_ip(peer, &h, &[peer]), peer);
+    }
+
+    #[tokio::test]
+    async fn configured_ban_is_shared_by_all_authentication_routes() {
+        let root = tempfile::tempdir().unwrap();
+        let password = "Admin-Account-42";
+        let mut s = Server::open(root.path(), [33; 32], Some(password), false).unwrap();
+        let session = s
+            .credentials(&HeaderMap::new(), "admin", password, None)
+            .unwrap()
+            .0
+            .unwrap();
+        let policy = json!({"password":password,"lock_minutes":7,"password_limit":3,"totp_limit":1,"recovery_limit":2});
+        s.write(&session, "admin/security", policy).unwrap();
+        let id = s.read(&session, "session").unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let state = Arc::new(Mutex::new(s));
+        let app = router(state.clone(), root.path().join("static"));
+        let post = |path: &str, ip: u8| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/api/{path}"))
+                .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, ip], 1234))))
+                .header("content-type", "application/json")
+                .header("x-cloudnotes", "1")
+                .header("x-cn-real-ip", "192.0.2.99")
+                .header("x-forwarded-for", "192.0.2.99")
+                .body(Body::from(
+                    r#"{"username":"other","challenge":"bad","code":"bad","key":"bad"}"#,
+                ))
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        assert_eq!(post("password/start", 1).await.unwrap().status(), 400);
+        assert_eq!(post("password/reset", 1).await.unwrap().status(), 429);
+        for path in [
+            "login",
+            "login/verify",
+            "login/recovery/start",
+            "login/recovery",
+            "password/start",
+            "password/reset",
+        ] {
+            assert_eq!(post(path, 1).await.unwrap().status(), 429, "{path}");
+        }
+        assert_eq!(post("login/recovery/start", 2).await.unwrap().status(), 200);
+        let req = Request::builder()
+            .uri("/api/admin/logs")
+            .header("cookie", format!("cn_session={session}"))
+            .header("x-cloudnotes-session", id)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), 423);
+        let s = state.lock().await;
+        let logs = s.read(&session, "admin/logs").unwrap();
+        assert_eq!(logs["events"][0]["ip"], "192.0.2.1");
+        assert!(logs["events"][0]["event"]
+            .as_str()
+            .unwrap()
+            .contains("7 分钟"));
+    }
 }

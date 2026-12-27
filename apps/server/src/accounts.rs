@@ -52,6 +52,10 @@ impl Factor {
             codes,
         ))
     }
+    pub fn consume_totp(&mut self, code: &str) -> AppResult<()> {
+        self.last = cn_core::verify_totp(&self.secret, code.trim(), Some(self.last))?;
+        Ok(())
+    }
     pub fn consume(&mut self, code: &str) -> AppResult<()> {
         let code = code.trim();
         if code.len() == 20 {
@@ -80,6 +84,16 @@ pub struct User {
     pub username: String,
     password: Argon2HashRecord,
     pub factor: Option<Factor>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub password_expires_at: Option<i64>,
+    #[serde(default)]
+    pub login_methods: Vec<String>,
+    #[serde(default)]
+    pub key_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub recovery_proofs: Vec<[u8; 32]>,
     pub disabled: bool,
     pub must_change: bool,
     pub quota_mb: u64,
@@ -88,11 +102,25 @@ impl User {
     pub fn admin(&self) -> bool {
         self.id == OWNER
     }
+    pub fn methods(&self) -> Vec<String> {
+        if !self.login_methods.is_empty() {
+            return self.login_methods.clone();
+        }
+        let mut methods = vec!["password".into()];
+        if self.factor.is_some() {
+            methods.push("totp".into());
+        }
+        methods
+    }
+
     pub fn check(&self, password: &str) -> AppResult<()> {
         if password.len() > 256
             || verify_secret_argon2(password, &self.password.kdf, &self.password.hash_b64)?
                 .is_none()
             || self.disabled
+            || self
+                .password_expires_at
+                .is_some_and(|t| t <= cn_core::now_ms())
         {
             return Err(invalid("账号或密码不正确，或账号已停用。"));
         }
@@ -108,6 +136,7 @@ impl User {
         }
         self.password = hash_secret_argon2(new, None)?.0;
         self.must_change = temporary;
+        self.password_expires_at = None;
         Ok(())
     }
     pub fn set_quota(&mut self, mb: u64) -> AppResult<()> {
@@ -123,6 +152,7 @@ pub struct Accounts {
     root: PathBuf,
     key: Zeroizing<[u8; 32]>,
     registry_key: Zeroizing<[u8; 32]>,
+    recovery_key: Zeroizing<[u8; 32]>,
     pub users: Vec<User>,
 }
 impl Accounts {
@@ -131,6 +161,7 @@ impl Accounts {
             root: root.into(),
             key: Zeroizing::new(key),
             registry_key: hkdf_sha256_32(&key, None, AAD)?,
+            recovery_key: hkdf_sha256_32(&key, None, b"cloudnotes-recovery-login-v1")?,
             users: vec![],
         };
         let path = root.join(FILE);
@@ -163,6 +194,11 @@ impl Accounts {
                 username: "admin".into(),
                 password: hash_secret_argon2(password, None)?.0,
                 factor: None,
+                email: None,
+                password_expires_at: None,
+                login_methods: vec![],
+                key_hash: None,
+                recovery_proofs: vec![],
                 disabled: false,
                 must_change: weak,
                 quota_mb: 0,
@@ -170,6 +206,13 @@ impl Accounts {
         }
         fs::create_dir_all(root.join("users"))?;
         Ok(accounts)
+    }
+    pub fn word_proof(&self, id: &str, position: usize, word: &str) -> [u8; 32] {
+        let input = Zeroizing::new(format!(
+            "cloudnotes-login-word-v1:{id}:{position}:{}",
+            word.trim().to_ascii_lowercase()
+        ));
+        cn_crypto::hmac_sha256(&*self.recovery_key, input.as_bytes())
     }
     pub fn by_id(&self, id: &str) -> AppResult<&User> {
         self.users
@@ -199,16 +242,55 @@ impl Accounts {
         {
             return Err(invalid("用户名已被占用。"));
         }
+        if let Some(email) = &user.email {
+            if self.users.iter().any(|u| {
+                u.id != user.id
+                    && u.email
+                        .as_ref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(email))
+            }) {
+                return Err(invalid("邮箱已绑定其他账号。"));
+            }
+        }
         let mut users = self.users.clone();
         if let Some(old) = users.iter_mut().find(|u| u.id == user.id) {
             *old = user;
         } else {
             users.push(user)
         }
+        self.persist(users)
+    }
+    fn persist(&mut self, users: Vec<User>) -> AppResult<()> {
         let bytes = Zeroizing::new(serde_json::to_vec(&users)?);
         let packed = encrypt_aead_packed(&self.registry_key, &bytes, AAD)?;
         write_bytes_atomic(&self.root.join(FILE), &packed)?;
         self.users = users;
+        Ok(())
+    }
+    pub fn delete(&mut self, id: &str) -> AppResult<()> {
+        if self.by_id(id)?.admin()
+            || id.len() != 26
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(invalid("不能删除管理员或无效账号。"));
+        }
+        let path = self.dir(id);
+        let mut users = self.users.clone();
+        users.retain(|u| u.id != id);
+        if !path.try_exists()? {
+            return self.persist(users);
+        }
+        if path.canonicalize()? != self.root.canonicalize()?.join("users").join(id) {
+            return Err(invalid("账号数据目录无效。"));
+        }
+        // A failed registry update must not orphan a live user's vault.
+        let staged = self.root.join(format!(".deleted-{}", random_token::<16>()));
+        fs::rename(&path, &staged)?;
+        if let Err(err) = self.persist(users) {
+            fs::rename(staged, path)?;
+            return Err(err);
+        }
+        fs::remove_dir_all(staged)?;
         Ok(())
     }
     pub fn create(&mut self, name: &str, password: &str, quota: u64) -> AppResult<()> {
@@ -220,6 +302,11 @@ impl Accounts {
             id: cn_core::new_id(),
             username: name.trim().into(),
             factor: None,
+            email: None,
+            password_expires_at: None,
+            login_methods: vec![],
+            key_hash: None,
+            recovery_proofs: vec![],
             disabled: false,
             password: hash_secret_argon2(password, None)?.0,
             must_change: true,
@@ -316,7 +403,7 @@ impl Accounts {
     pub fn info(&self, u: &User) -> AppResult<Value> {
         Ok(
             json!({"id":u.id,"username":u.username,"admin":u.admin(),"disabled":u.disabled,
-            "totp":u.factor.is_some(),"must_change":u.must_change,"quota_mb":u.quota_mb,
+            "totp":u.factor.is_some(),"email":u.email,"login_methods":u.methods(),"has_key":u.key_hash.is_some(),"must_change":u.must_change,"quota_mb":u.quota_mb,
             "used_bytes":self.used(&u.id)?}),
         )
     }

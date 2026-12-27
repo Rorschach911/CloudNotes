@@ -1,0 +1,102 @@
+"""Exercise terminal login and PIN prompts without a real account or network."""
+from contextlib import redirect_stdout
+import importlib.util
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import call, Mock, patch
+
+spec = importlib.util.spec_from_file_location("cloudnotes_cli", Path(__file__).with_name("cloudnotes-cli.py"))
+cli = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cli)
+
+ACCOUNT = {"admin": True, "must_change": False}
+LOCKED = {"initialized": True, "pin_only": True, "lock_state": "deep_locked"}
+UNLOCKED = {"lock_state": "unlocked"}
+KEY = "cnk1_" + "a" * 64
+
+
+class Terminal(StringIO):
+    def isatty(self):
+        return True
+
+
+class ClientTests(unittest.TestCase):
+    def setUp(self):
+        self.client = cli.Client("https://notes.example.org")
+        self.client.api = Mock()
+
+    def test_first_use_displays_the_kit_once_and_later_sessions_require_pin(self):
+        words = [f"word{i:02}" for i in range(1, 25)]
+        self.client.api.side_effect = [
+            {"initialized": False}, {"recovery_words": words, "status": UNLOCKED}, LOCKED, UNLOCKED,
+        ]
+        terminal = Terminal()
+        with redirect_stdout(terminal), patch.object(cli, "getpass", return_value="012345"), patch("builtins.input"):
+            self.client.unlock()
+            self.client.unlock()
+        for index, word in enumerate(words, 1):
+            self.assertEqual(terminal.getvalue().count(f"{index:02}. {word}"), 1)
+        self.assertNotIn("012345", terminal.getvalue())
+        self.assertEqual(self.client.api.call_args_list, [
+            call("rpc/get_security_status", {}),
+            call("rpc/init_pin_security", {"input": {"pin": "012345"}}),
+            call("rpc/get_security_status", {}),
+            call("rpc/unlock_with_pin", {"pin": "012345"}),
+        ])
+
+    def test_redirected_output_and_invalid_pins_cannot_initialize_a_new_account(self):
+        self.client.api.return_value = {"initialized": False}
+        with redirect_stdout(StringIO()), self.assertRaises(cli.ClientError):
+            self.client.unlock()
+        for pins in (["１２３４５６"], ["0001"], ["123456", "654321"]):
+            with redirect_stdout(Terminal()), patch.object(cli, "getpass", side_effect=pins):
+                with self.assertRaises(cli.ClientError):
+                    self.client.unlock()
+        self.assertEqual(self.client.api.call_args_list, [call("rpc/get_security_status", {})] * 4)
+
+    def test_password_change_requires_unlock_except_when_forced(self):
+        for forced in (True, False):
+            with self.subTest(forced=forced):
+                self.client.sign_in = Mock(return_value=({**ACCOUNT, "must_change": forced}, "initial"))
+                change = call("account/password", {"password": "initial", "new_password": "Example-Pass-42"})
+                unlock = [call("rpc/get_security_status", {}), call("rpc/unlock_with_pin", {"pin": "654321"})]
+                passwords = ["Example-Pass-42"] * 2
+                self.client.api = Mock(side_effect=[ACCOUNT, LOCKED, UNLOCKED] if forced else [LOCKED, UNLOCKED, ACCOUNT])
+                inputs = passwords + ["654321"] if forced else ["654321"] + passwords
+                with redirect_stdout(Terminal()), patch.object(cli, "getpass", side_effect=inputs):
+                    self.client.login("password", "password", None)
+                self.assertEqual(self.client.api.call_args_list, [change] + unlock if forced else unlock + [change])
+
+    def test_login_with_a_key_file_creates_only_a_session(self):
+        self.client.api.return_value = ACCOUNT
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "login.cnkey"
+            path.write_text(KEY + "\n")
+            self.assertEqual(self.client.login("login", "key", path), ACCOUNT)
+        self.client.api.assert_called_once_with("login", {"key": KEY})
+
+    def test_key_and_totp_are_submitted_together_without_a_password(self):
+        self.client.api.side_effect = [{"id": "test", "image": "captcha"}, ACCOUNT]
+        with patch("builtins.input", side_effect=["alice@example.org", "11"]), patch.object(cli, "show_captcha"), \
+                patch.object(cli, "getpass", side_effect=[KEY, "012345"]):
+            self.client.login("login", "totp+key", None)
+        self.client.api.assert_called_with("login", {
+            "username": "alice@example.org", "captcha_id": "test", "answer": "11", "key": KEY, "code": "012345",
+        })
+
+    def test_recovery_requests_only_three_distinct_ordered_positions(self):
+        for positions in ([1, 1, 3], [1, 2, 3, 4], [1, 2, 25], [3, 2, 1]):
+            self.client.api.return_value = {"positions": positions}
+            with patch("builtins.input", return_value="alice"), self.assertRaises(cli.ClientError):
+                self.client.login("login", "words", None)
+        words = ["first", "third", "last"]
+        self.client.api.side_effect = [{"positions": [1, 3, 24], "challenge": "test"}, ACCOUNT]
+        with patch("builtins.input", return_value="alice"), patch.object(cli, "getpass", side_effect=words):
+            self.client.login("login", "words", None)
+        self.client.api.assert_called_with("login/recovery", {"username": "alice", "challenge": "test", "words": words})
+
+
+if __name__ == "__main__":
+    unittest.main()

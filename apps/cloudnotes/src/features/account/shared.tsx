@@ -3,7 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { formatBytes } from "@/lib/format";
 import { formatAppError } from "@/lib/ipc";
 import { passwordRule, validPassword } from "@/lib/password";
-import { webGet, type WebUser } from "@/lib/web";
+import { webGet, type LoginMethod, type WebUser } from "@/lib/web";
 
 export const WebAccountContext = createContext<{
   user: WebUser;
@@ -24,15 +24,27 @@ export function usage(user: WebUser) {
   return `已用 ${formatBytes(user.used_bytes)} · ${user.quota_mb ? `配额 ${user.quota_mb} MiB` : "不限容量"}`;
 }
 
+export function loginMethods(user: WebUser): LoginMethod[] {
+  return user.login_methods ?? (user.totp ? ["password", "totp"] : ["password"]);
+}
+
+export function onlyLoginMethod(user: WebUser, method: LoginMethod) {
+  const methods = loginMethods(user);
+  return methods.length === 1 && methods[0] === method;
+}
+
 export function useAction() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  function clearNotice() {
+    setMessage("");
+    setError("");
+  }
   async function run(action: () => Promise<void>, success = "") {
     if (busy) return;
     setBusy(true);
-    setMessage("");
-    setError("");
+    clearNotice();
     try {
       await action();
       setMessage(success);
@@ -45,7 +57,7 @@ export function useAction() {
   const notice = error
     ? <p role="alert" className="text-xs text-[var(--cn-danger)]">{error}</p>
     : message && <p role="status" className="text-xs text-[var(--cn-success)]">{message}</p>;
-  return { busy, run, notice };
+  return { busy, run, notice, clearNotice };
 }
 
 export function useResource<T>(path: string) {

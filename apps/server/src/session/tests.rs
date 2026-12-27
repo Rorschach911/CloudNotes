@@ -5,6 +5,7 @@ use tempfile::tempdir;
 use totp_rs::TOTP;
 
 const PASSWORD: &str = "Example-Pass-42";
+const PIN: &str = "682951";
 const KEY: [u8; 32] = [19; 32];
 fn signin(s: &mut Server, name: &str, password: &str) -> String {
     s.credentials(&HeaderMap::new(), name, password, None)
@@ -27,6 +28,7 @@ fn login_guards_expiry_and_switching_tabs() {
                 password: PASSWORD.into(),
                 captcha_id: challenge.id,
                 answer: "invalid".into(),
+                key: None,
                 code: None
             }
         )
@@ -140,7 +142,7 @@ fn authenticator_challenge_replay_recovery_and_restart() {
 }
 
 fn init() -> Value {
-    json!({"input":{"master_password":"Vault-Owner-01","enable_biometric":false,"enable_keychain":false}})
+    json!({"input":{"pin":PIN}})
 }
 
 #[test]
@@ -149,7 +151,7 @@ fn transfer_upload_is_session_scoped_and_never_accepts_a_server_path() {
     let tmp = tempdir().unwrap();
     let mut server = Server::open(tmp.path(), KEY, Some(PASSWORD), true).unwrap();
     let token = signin(&mut server, "admin", PASSWORD);
-    let original = server.command(&token, "init_master_security", init()).unwrap();
+    let original = server.command(&token, "init_pin_security", init()).unwrap();
     let ws = original["default_workspace_id"].as_str().unwrap();
     let file = tmp.path().join("export.cnote-transfer");
     let code = server.core(&token, true).unwrap().export_transfer(ws, &file).unwrap();
@@ -173,8 +175,18 @@ fn migrate_legacy_vault_isolate_accounts_revoke_devices_and_restore() {
     let root = tmp.path();
     let legacy = "aaaabbbbccccdddd111122223333444455556666";
     let core = AppCoreService::open_web(root.into(), KEY).unwrap();
-    let ws = rpc::dispatch(&core, "init_master_security", init()).unwrap()["default_workspace_id"]
-        .clone();
+    // Produce legacy data through the original service, outside the public RPC surface.
+    let ws = core
+        .init_master_security(cn_core::InitMasterSecurityInput {
+            master_password: "Vault-Owner-01".into(),
+            pin_code: None,
+            pin_format: None,
+            enable_biometric: false,
+            enable_keychain: false,
+            initial_workspace_name: None,
+        })
+        .unwrap()
+        .default_workspace_id;
     rpc::dispatch(
         &core,
         "create_page",
@@ -192,12 +204,12 @@ fn migrate_legacy_vault_isolate_accounts_revoke_devices_and_restore() {
         json!({"password":legacy,"new_password":PASSWORD}),
     )
     .unwrap();
-    s.command(
-        &a,
-        "unlock_with_password",
-        json!({"masterPassword":"Vault-Owner-01"}),
-    )
-    .unwrap();
+    let migration = json!({"input":{"master_password":"Vault-Owner-01","pin":PIN}});
+    let migrated = s
+        .command(&a, "migrate_pin_security", migration.clone())
+        .unwrap();
+    assert_eq!(migrated["pin_only"], true);
+    assert!(s.command(&a, "migrate_pin_security", migration).is_err());
     let tree = json!({"workspaceId":ws});
     assert!(s
         .command(&a, "get_page_tree", tree.clone())
@@ -234,7 +246,7 @@ fn migrate_legacy_vault_isolate_accounts_revoke_devices_and_restore() {
     assert!(s
         .write(&b, "devices/revoke", json!({"id":s.sessions[&a].id}))
         .is_err());
-    s.command(&b, "init_master_security", init()).unwrap();
+    s.command(&b, "init_pin_security", init()).unwrap();
     assert!(s.command(&b, "get_page_tree", tree.clone()).is_err());
     assert!(s.command(&a, "get_page_tree", tree).is_ok());
     assert!(s
@@ -279,20 +291,12 @@ fn migrate_legacy_vault_isolate_accounts_revoke_devices_and_restore() {
     let mut restored = Server::open(dest.path(), KEY, None, false).unwrap();
     let login = signin(&mut restored, "青山", pwd);
     restored
-        .command(
-            &login,
-            "unlock_with_password",
-            json!({"masterPassword":"Vault-Owner-01"}),
-        )
+        .command(&login, "unlock_with_pin", json!({"pin":PIN}))
         .unwrap();
     assert_eq!(restored.user(&login).unwrap().id, user);
     let admin = signin(&mut restored, "admin", PASSWORD);
     restored
-        .command(
-            &admin,
-            "unlock_with_password",
-            json!({"masterPassword":"Vault-Owner-01"}),
-        )
+        .command(&admin, "unlock_with_pin", json!({"pin":PIN}))
         .unwrap();
     assert!(restored
         .command(&admin, "get_page_tree", json!({"workspaceId":ws}))
@@ -311,6 +315,8 @@ async fn http_session_guard_and_backup_download() {
     let tmp = tempdir().unwrap();
     let mut server = Server::open(tmp.path(), KEY, Some(PASSWORD), false).unwrap();
     let token = signin(&mut server, "admin", PASSWORD);
+    server.command(&token, "init_pin_security", init()).unwrap();
+    server.command(&token, "lock_client", json!({"deep":true})).unwrap();
     let id = server.sessions[&token].id.clone();
     let router = crate::http::router(Arc::new(Mutex::new(server)), tmp.path().join("public"));
     let request = |method: &str, path: &str, session: &str, body: &str| {
@@ -324,6 +330,25 @@ async fn http_session_guard_and_backup_download() {
             .body(Body::from(body.to_string()))
             .unwrap()
     };
+    for (method, path) in [
+        ("GET", "/api/admin/users"),
+        ("POST", "/api/account/email/start"),
+        ("POST", "/api/admin/backups/create"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(request(method, path, &id, "{}"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 423, "{method} {path}");
+    }
+    let unlock = request(
+        "POST",
+        "/api/rpc/unlock_with_pin",
+        &id,
+        &json!({"pin":PIN}).to_string(),
+    );
+    assert_eq!(router.clone().oneshot(unlock).await.unwrap().status(), 200);
     for (method, path, session, expected) in [
         ("GET", "/api/session", "", 200),
         ("GET", "/api/admin/users", "wrong", 401),
@@ -395,7 +420,7 @@ async fn personal_mcp_is_scoped_read_only_and_revocable() {
     let mut s = Server::open(tmp.path(), KEY, Some(PASSWORD), false).unwrap();
     let owner = signin(&mut s, "admin", PASSWORD);
     let private =
-        s.command(&owner, "init_master_security", init()).unwrap()["default_workspace_id"].clone();
+        s.command(&owner, "init_pin_security", init()).unwrap()["default_workspace_id"].clone();
     let account = json!({"username":"river","password":PASSWORD,"quota_mb":128});
     s.write(&owner, "admin/users/create", account).unwrap();
     let user = signin(&mut s, "river", PASSWORD);
@@ -404,7 +429,7 @@ async fn personal_mcp_is_scoped_read_only_and_revocable() {
     assert!(s.read(&user, "admin/devices").is_err());
     assert!(s.write(&user, "admin/backups/create", json!({})).is_err());
     let ws =
-        s.command(&user, "init_master_security", init()).unwrap()["default_workspace_id"].clone();
+        s.command(&user, "init_pin_security", init()).unwrap()["default_workspace_id"].clone();
     assert!(s
         .write(&user, "account/mcp/enable", json!({"workspace_id":private}))
         .is_err());
