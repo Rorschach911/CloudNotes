@@ -5,7 +5,7 @@ import { rootCertificates } from "node:tls";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { build, options, checkApk, releaseVersion } from "./android-apk.mjs";
+import { build, options, checkApk, releasePreflight, releaseVersion } from "./android-apk.mjs";
 
 const metadata = "package: name='app.cloudnotes.desktop' versionCode='1000' versionName='0.1.0'\nuses-permission: name='android.permission.INTERNET'";
 const files = "lib/arm64-v8a/libcloudnotes_tauri_lib.so\nlib/x86_64/libcloudnotes_tauri_lib.so\n";
@@ -128,6 +128,35 @@ test("release rejects missing credentials and invalid encoded data before buildi
   assert.throws(() => build(opts, {}, root, assert.fail), /Release requires/);
   env.ANDROID_KEYSTORE_BASE64 = "#not-base64";
   assert.throws(() => build(opts, env, root, assert.fail), /Invalid ANDROID_KEYSTORE_BASE64/);
+});
+
+const releaseFlags = {
+  HAS_ANDROID_KEYSTORE_BASE64: "true",
+  HAS_ANDROID_KEY_ALIAS: "true",
+  HAS_ANDROID_KEYSTORE_PASSWORD: "true",
+  HAS_ANDROID_SIGNER_SHA256: "true",
+  HAS_ANDROID_PREVIOUS_VERSION_CODE: "true",
+};
+
+test("release preflight reports all missing settings by name without exposing values", () => {
+  assert.throws(() => releasePreflight({ HAS_ANDROID_KEY_ALIAS: "false", NEXT_CODE: "DO_NOT_LOG" }), {
+    message: "Missing android-release settings: ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS, ANDROID_KEYSTORE_PASSWORD, ANDROID_SIGNER_SHA256, ANDROID_PREVIOUS_VERSION_CODE.",
+  });
+  assert.throws(() => releasePreflight({ ...releaseFlags, HAS_ANDROID_KEY_ALIAS: "false", HAS_ANDROID_SIGNER_SHA256: "false" }), {
+    message: "Missing android-release settings: ANDROID_KEY_ALIAS, ANDROID_SIGNER_SHA256.",
+  });
+});
+
+test("release preflight resolves an empty dispatch input using the same version as the build", (t) => {
+  const { root } = setup(t, "release");
+  assert.equal(releasePreflight({ ...releaseFlags, NEXT_CODE: "" }, root), 1000);
+  writeFileSync(join(root, "apps/cloudnotes/src-tauri/tauri.conf.json"),
+    JSON.stringify({ version: "0.1.0", bundle: { android: { versionCode: 1010 } } }));
+  assert.equal(releasePreflight(releaseFlags, root), 1010);
+  assert.equal(releasePreflight({ ...releaseFlags, NEXT_CODE: "1011" }, root), 1011);
+  for (const value of ["0", "abc", "1000\nversion_code=1011"]) {
+    assert.throws(() => releasePreflight({ ...releaseFlags, NEXT_CODE: value }, root), /Invalid Android versionCode/);
+  }
 });
 
 test("rejects stale outputs and never exports an unverified APK", (t) => {

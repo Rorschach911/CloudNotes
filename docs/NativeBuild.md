@@ -28,6 +28,8 @@ pnpm tauri:build --ci --bundles nsis,msi -- --locked
 
 在 GitHub 创建仅允许 `main`、需审批的 `desktop-release` 环境。手动运行[桌面打包工作流](../.github/workflows/desktop-release.yml)即可生成 Windows x64 NSIS、macOS 通用 DMG 和更新清单。工作流只上传构建产物，发布由维护者控制。
 
+两个平台分别预检。若日志显示 `Missing desktop-release settings`，在该环境补齐列出的变量和 Secrets 后重跑。预检只接收 Secret 是否已设置的标记，实际导入证书、签名和验签仍在后续步骤执行。
+
 | 配置 | 内容 |
 | --- | --- |
 | 通用变量 | `CLOUDNOTES_UPDATE_BASE_URL` 为以斜杠结尾的 HTTPS 静态更新目录，`CLOUDNOTES_UPDATER_PUBLIC_KEY` 为 [Tauri 更新公钥](https://v2.tauri.app/plugin/updater/)内容 |

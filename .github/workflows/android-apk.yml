@@ -11,7 +11,7 @@ on:
         options: [debug, release]
         default: debug
       version_code:
-        description: 'Production versionCode, greater than the last published code'
+        description: 'Production versionCode (defaults to the app version and must exceed the last published code)'
         type: string
         required: false
 
@@ -42,6 +42,19 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
+      - name: Check production signing settings and resolve the version code
+        if: inputs.signing == 'release'
+        id: release_config
+        env:
+          HAS_ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          HAS_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_ANDROID_SIGNER_SHA256: ${{ vars.ANDROID_SIGNER_SHA256 != '' }}
+          HAS_ANDROID_PREVIOUS_VERSION_CODE: ${{ vars.ANDROID_PREVIOUS_VERSION_CODE != '' }}
+          NEXT_CODE: ${{ inputs.version_code }}
+        run: |
+          version_code=$(node scripts/android-apk.mjs --check-release)
+          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -99,7 +112,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_SIGNER_SHA256: ${{ vars.ANDROID_SIGNER_SHA256 }}
           ANDROID_PREVIOUS_VERSION_CODE: ${{ vars.ANDROID_PREVIOUS_VERSION_CODE }}
-          NEXT_CODE: ${{ inputs.version_code }}
+          NEXT_CODE: ${{ steps.release_config.outputs.version_code }}
         run: |
           : "${ANDROID_SIGNER_SHA256:?missing signing certificate fingerprint}"
           : "${ANDROID_PREVIOUS_VERSION_CODE:?missing previous version code}"

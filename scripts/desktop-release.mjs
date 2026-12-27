@@ -4,16 +4,37 @@ import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 function baseUrl(value) {
-  const url = new URL(value);
-  if (url.protocol !== "https:" || url.username || url.password || url.hash || url.search
-      || !url.pathname.endsWith("/")) throw new Error("Expected an HTTPS update directory ending in /");
+  const url = URL.canParse(value) ? new URL(value) : null;
+  if (!url || url.protocol !== "https:" || url.username || url.password || url.href.includes("#")
+      || url.href.includes("?") || !url.pathname.endsWith("/")) {
+    throw new Error("Set CLOUDNOTES_UPDATE_BASE_URL to an HTTPS update directory ending in /");
+  }
   return url.href;
+}
+
+// CI passes presence flags only. Actual secrets are scoped to the signing steps.
+export function releasePreflight(platform, env) {
+  const required = ["CLOUDNOTES_UPDATE_BASE_URL", "CLOUDNOTES_UPDATER_PUBLIC_KEY", "HAS_TAURI_SIGNING_PRIVATE_KEY"];
+  if (platform === "win32") {
+    required.push("WINDOWS_CERTIFICATE_THUMBPRINT", "HAS_WINDOWS_CERTIFICATE_BASE64", "HAS_WINDOWS_CERTIFICATE_PASSWORD");
+  } else if (platform === "darwin") {
+    required.push("APPLE_SIGNING_IDENTITY", "APPLE_TEAM_ID", "HAS_APPLE_CERTIFICATE",
+      "HAS_APPLE_CERTIFICATE_PASSWORD", "HAS_APPLE_ID", "HAS_APPLE_PASSWORD");
+  } else throw new Error("Unsupported desktop release platform");
+  const missing = required.filter((key) => key.startsWith("HAS_") ? env[key]?.toLowerCase() !== "true" : !env[key]?.trim())
+    .map((key) => key.replace(/^HAS_/, ""));
+  if (missing.length) throw new Error("Missing desktop-release settings: " + missing.join(", ") + ".");
+  return releaseConfig(platform, env);
 }
 
 export function releaseConfig(platform, env) {
   const endpoints = [baseUrl(env.CLOUDNOTES_UPDATE_BASE_URL) + "{{target}}-{{arch}}.json"];
-  const pubkey = env.CLOUDNOTES_UPDATER_PUBLIC_KEY?.trim();
-  if (!pubkey || !Buffer.from(pubkey, "base64").toString().startsWith("untrusted comment:")) {
+  const pubkey = env.CLOUDNOTES_UPDATER_PUBLIC_KEY?.trim() ?? "";
+  const decoded = Buffer.from(pubkey, "base64");
+  const [comment, key] = decoded.toString().split(/\r?\n/);
+  // Tauri wraps a two-line minisign public key. The second line encodes 42 bytes.
+  if (decoded.toString("base64") !== pubkey || !comment.startsWith("untrusted comment:")
+      || !/^[A-Za-z0-9+/]{56}$/.test(key)) {
     throw new Error("Set CLOUDNOTES_UPDATER_PUBLIC_KEY to the encoded Tauri public key.");
   }
   const bundle = { createUpdaterArtifacts: true };
@@ -67,8 +88,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const root = resolve("target");
   const config = JSON.parse(readFileSync("apps/cloudnotes/src-tauri/tauri.conf.json", "utf8"));
   if (process.argv[2] === "config") {
+    const configForRunner = process.argv.includes("--ci") ? releasePreflight : releaseConfig;
+    const settings = configForRunner(process.platform, process.env);
     mkdirSync(root, { recursive: true });
-    writeFileSync(join(root, "desktop.conf.json"), JSON.stringify(releaseConfig(process.platform, process.env)));
+    writeFileSync(join(root, "desktop.conf.json"), JSON.stringify(settings));
   } else if (process.argv[2] === "stage") {
     stageDesktop(process.platform, resolve(process.argv[3]), join(root, "desktop-release"),
       config.version, process.env.CLOUDNOTES_UPDATE_BASE_URL);

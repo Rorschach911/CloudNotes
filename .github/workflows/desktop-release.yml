@@ -29,10 +29,23 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
-      - name: Check configuration and build the UI before using signing credentials
+      - name: Check desktop release configuration
+        shell: bash
+        env:
+          HAS_TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          HAS_WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 != '' }}
+          HAS_WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          HAS_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          HAS_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          HAS_APPLE_ID: ${{ secrets.APPLE_ID != '' }}
+          HAS_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD != '' }}
         run: |
           node --test scripts/desktop-release.test.mjs
-          node scripts/desktop-release.mjs config
+          node scripts/desktop-release.mjs config --ci
+      - name: Build the UI before using signing credentials
+        shell: bash
+        run: |
           npm install -g pnpm@10.6.5 --registry=https://registry.npmjs.org
           pnpm install --frozen-lockfile --registry=https://registry.npmjs.org
           pnpm --filter @cloudnotes/app build

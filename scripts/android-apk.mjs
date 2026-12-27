@@ -36,6 +36,24 @@ export function releaseVersion(version, override, previous) {
   return code;
 }
 
+function appVersion(root, override, previous) {
+  const config = JSON.parse(readFileSync(join(root, "apps/cloudnotes/src-tauri/tauri.conf.json"), "utf8"));
+  const versionCode = releaseVersion(config.version, override ?? config.bundle?.android?.versionCode, previous);
+  return { config, versionCode };
+}
+
+// Only presence flags reach this step. The signing step validates actual values.
+export function releasePreflight(env, root = sourceRoot) {
+  const required = [
+    "ANDROID_KEYSTORE_BASE64", "ANDROID_KEY_ALIAS", "ANDROID_KEYSTORE_PASSWORD",
+    "ANDROID_SIGNER_SHA256", "ANDROID_PREVIOUS_VERSION_CODE",
+  ];
+  const missing = required.filter((name) => env["HAS_" + name]?.toLowerCase() !== "true");
+  if (missing.length) throw new Error("Missing android-release settings: " + missing.join(", ") + ".");
+  // GitHub supplies an empty string for an omitted workflow_dispatch input.
+  return appVersion(root, env.NEXT_CODE || undefined).versionCode;
+}
+
 export function options(args) {
   const { values } = parseArgs({ args, options: {
     mode: { type: "string", default: "debug" },
@@ -136,8 +154,7 @@ export function build(options, env = process.env, root = sourceRoot, exec = run)
   const key = signingKey(mode, env);
   const tools = toolchain(env);
   const tauri = join(root, "apps/cloudnotes/src-tauri");
-  const config = JSON.parse(readFileSync(join(tauri, "tauri.conf.json"), "utf8"));
-  const versionCode = releaseVersion(config.version, options.versionCode ?? config.bundle?.android?.versionCode,
+  const { config, versionCode } = appVersion(root, options.versionCode,
     mode === "release" ? env.ANDROID_PREVIOUS_VERSION_CODE : undefined);
   const fingerprint = mode === "release" ? env.ANDROID_SIGNER_SHA256 : undefined;
   if (fingerprint != null && !/^[a-f0-9]{64}$/i.test(fingerprint.replaceAll(":", ""))) {
@@ -210,6 +227,7 @@ export function build(options, env = process.env, root = sourceRoot, exec = run)
 if (process.argv[1] && resolve(process.argv[1]) === script) {
   try {
     if (process.argv.includes("--help")) console.log(usage);
+    else if (process.argv.length === 3 && process.argv[2] === "--check-release") console.log(releasePreflight(process.env));
     else console.log("Verified APK", build(options(process.argv.slice(2))));
   } catch (error) {
     console.error(error.message);
