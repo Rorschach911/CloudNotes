@@ -118,7 +118,10 @@ impl AppCoreService {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
-        let staged = tempfile::tempdir_in(parent)?;
+        // SQLite NOFOLLOW rejects links in any component (including macOS
+        // /var). Resolve the destination before creating the private staging
+        // directory so no links inside the archive are followed.
+        let staged = tempfile::tempdir_in(parent.canonicalize()?)?;
         let archive = staged.path().join("archive.cnote-vault");
         let mut result = cn_port::backup::export_vault_backup_for_device(
             &db,

@@ -140,7 +140,9 @@ impl AppCoreService {
         }
         let root = self.data_dir.join("workspaces");
         fs::create_dir_all(&root)?;
-        let staging = tempfile::tempdir_in(&root)?;
+        // Resolve only the trusted parent, before extraction. SQLite can
+        // then enforce NOFOLLOW on the entire path to the restored vault.
+        let staging = tempfile::tempdir_in(root.canonicalize()?)?;
         let dir = staging.path().join("vault");
         let limit = server_quota.map_or(u64::MAX, |quota| quota.min(TRANSFER_LIMIT));
         let restored = cn_port::backup::restore_limited(backup, &dir, limit)?;

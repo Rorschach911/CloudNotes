@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn legacy_v1_is_accepted_but_extra_schema_is_rejected_before_migration() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("legacy.db");
+        let path = root.path().canonicalize().unwrap().join("legacy.db");
         let key = [27; 32];
         // Reconstruct the schema from the previous release of CloudNotes.
         let db = VaultDb::open(&path, "v1", &key).unwrap();

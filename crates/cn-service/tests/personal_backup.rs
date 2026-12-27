@@ -321,7 +321,7 @@ fn v1_encrypted_archive_restores_database_and_blob_after_relock() {
 
     // Recreate the pre-v2 SQLCipher schema, then package the original v1
     // archive layout directly. The current exporter would migrate this copy.
-    let db_path = root.path().join("v1.db");
+    let db_path = root.path().canonicalize().unwrap().join("v1.db");
     db.online_backup_to(&db_path).unwrap();
     let old = cn_storage::VaultDb::open_existing(db_path.clone(), &id, &keys.db_key, true).unwrap();
     old.with_conn(|conn| {
@@ -399,6 +399,35 @@ fn v1_encrypted_archive_restores_database_and_blob_after_relock() {
             bytes
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_and_restore_through_a_symlinked_temp_root() {
+    use std::os::unix::fs::symlink;
+
+    // Reproduce macOS /var -> /private/var even on Linux.
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().canonicalize().unwrap().join("private");
+    fs::create_dir(&real).unwrap();
+    let alias = root.path().join("var");
+    symlink(&real, &alias).unwrap();
+    let (core, id) = initialize(&alias.join("data"), PASSWORD);
+    let archive = alias.join("backup.cnote-vault");
+    core.export_verified_backup(&id, &archive, u64::MAX)
+        .unwrap();
+    let (copy, _) = core
+        .restore_vault_backup(&archive, PASSWORD, false)
+        .unwrap();
+    assert_ne!(copy, id);
+    let (restored, _, _) = core.get_or_open_db(&copy).unwrap();
+    restored.verify_backup_db().unwrap();
+
+    // Resolving a trusted directory must not permit links to database files.
+    let (db, keys, _) = core.get_or_open_db(&id).unwrap();
+    let link = real.join("linked.db");
+    symlink(db.db_path(), &link).unwrap();
+    assert!(cn_storage::VaultDb::open_existing(link, &id, &keys.db_key, true).is_err());
 }
 
 #[test]
@@ -663,7 +692,8 @@ fn recover_fork_and_join_with_original_and_new_credentials() {
             block_type: "file".into(),
             props_json: serde_json::json!({
                 "src":blob.blob_uri.replace("cn-blob://localhost/","https://cn-blob.localhost/")
-            }).to_string(),
+            })
+            .to_string(),
             content_json: "[]".into(),
             plain_text: String::new(),
         }],
