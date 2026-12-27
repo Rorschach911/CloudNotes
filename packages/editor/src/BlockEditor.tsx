@@ -16,7 +16,7 @@ import type {
   PageProps,
   TocHeadingItem,
 } from "@cloudnotes/shared-types";
-import { EditorContent, useEditor, type Editor } from "@tiptap/react";
+import { EditorContent, useEditor, type Editor, type JSONContent } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Color from "@tiptap/extension-color";
 import Highlight from "@tiptap/extension-highlight";
@@ -30,12 +30,15 @@ import Underline from "@tiptap/extension-underline";
 import { ArrowLeft } from "lucide-react";
 import type { EditorView } from "@tiptap/pm/view";
 import { insertMediaFiles, pasteVideoLink } from "./utils/media";
+import { runEditorAction, type EditorAction, type EditorShortcuts } from "./utils/editorActions";
 
-import { blocksToTiptapDoc, extractTocHeadings } from "./codec/blockCodec";
-import { MutationFlushQueue } from "./codec/mutationTracker";
+import { blocksToTiptapDoc, extractTocHeadings, type BlockSnapshot } from "./codec/blockCodec";
+import { documentCache } from "./codec/documentCache";
+import { MutationFlushQueue, type EditorSaveState } from "./codec/mutationTracker";
 import { EditorRuntimeContext } from "./context/EditorContext";
 import { UniqueBlockId } from "./extensions/UniqueBlockId";
 import { BlockAttributes } from "./extensions/BlockAttributes";
+import { TaskScheduling } from "./extensions/TaskScheduling";
 import { ToggleBlock } from "./extensions/ToggleBlock";
 import { CalloutBlock } from "./extensions/CalloutBlock";
 import { CodeBlockEnhanced } from "./extensions/CodeBlockEnhanced";
@@ -81,6 +84,8 @@ import { MobileEditorToolbar } from "./components/MobileEditorToolbar";
 export interface BlockEditorHandle {
   /** Synchronously flushes any pending debounced mutations immediately (e.g., before tab switch or PIN lock). */
   flushNow: () => Promise<void>;
+  /** Clear edits already persisted by explicit conflict resolution. */
+  discardPending: () => void;
   /** Returns the underlying TipTap Editor instance. */
   getEditor: () => Editor | null;
   /** Returns current H1-H3 headings for the right-side TOC inspector. */
@@ -100,7 +105,11 @@ export interface BlockEditorProps {
   /** Render the built-in MobileEditorToolbar inside BlockEditor when `isMobile` is true (default: true). */
   showMobileToolbar?: boolean;
   debounceMs?: number;
+  shortcuts?: EditorShortcuts;
   onMutations: (mutations: BlockMutation[]) => Promise<void> | void;
+  onDocumentChange?: (doc: JSONContent, baseline: ReadonlyMap<string, BlockSnapshot>, uncertain: ReadonlySet<string>) => void;
+  onSaveStateChange?: (state: EditorSaveState) => void;
+  shouldRetry?: (error: unknown) => boolean;
   onNavigatePage?: (pageId: string, blockId?: string) => void;
   onCreateLinkedPage?: (title: string) => Promise<string | null>;
   resolveMediaUrl?: (uri: string) => string;
@@ -211,7 +220,12 @@ function detectTriggers(editor: Editor): {
   return { slash: null, link: null, emoji: null };
 }
 
-export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(function BlockEditor(
+// Keep the editor, its undo history, callbacks and queue bound to one document.
+export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(function BlockEditor(props, ref) {
+  return <PageEditor key={`${props.workspaceId}:${props.pageId}`} {...props} ref={ref} />;
+});
+
+const PageEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(function PageEditor(
   {
     workspaceId,
     pageId,
@@ -222,7 +236,11 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
     isMobile = false,
     showMobileToolbar = true,
     debounceMs = 300,
+    shortcuts,
     onMutations,
+    onDocumentChange,
+    onSaveStateChange,
+    shouldRetry,
     onNavigatePage,
     onCreateLinkedPage,
     resolveMediaUrl,
@@ -249,19 +267,27 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
 
   const effectiveReadOnly = readOnly || Boolean(pageProps?.read_only_lock);
 
+  const readDocument = useMemo(() => documentCache(), [pageId]);
   const initialDoc = useMemo(() => blocksToTiptapDoc(blocks), [pageId]);
 
-  const queueRef = useRef<MutationFlushQueue | null>(null);
-  if (!queueRef.current) {
-    queueRef.current = new MutationFlushQueue(blocks, {
+  const callbacks = useRef({ onDocumentChange, onSaveStateChange, shouldRetry });
+  callbacks.current = { onDocumentChange, onSaveStateChange, shouldRetry };
+  const [queue] = useState(() => {
+    const initial = new MutationFlushQueue(blocks, {
       debounceMs,
       onMutations,
+      onSaveStateChange: (state) => callbacks.current.onSaveStateChange?.(state),
+      shouldRetry: (err) => callbacks.current.shouldRetry?.(err) ?? true,
     });
-  }
+    // Normalize optional attributes before diffing, so typing into one block
+    // will not rewrite otherwise unchanged blocks with default attributes.
+    if (blocks.length) initial.reset(blocks, initialDoc);
+    return initial;
+  });
 
   useEffect(() => {
-    queueRef.current?.setCallback(onMutations);
-  }, [onMutations]);
+    queue.setCallback(onMutations);
+  }, [onMutations, queue]);
 
   const onUploadRef = useRef(onUploadFile);
   onUploadRef.current = onUploadFile;
@@ -305,6 +331,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
           },
         }),
         TaskList,
+        TaskScheduling,
         TaskItem.configure({ nested: true }),
         ToggleBlock,
         CalloutBlock,
@@ -344,9 +371,10 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
         },
       },
       onUpdate({ editor: ed }) {
-        const json = ed.getJSON();
-        queueRef.current?.schedule(json);
-        onTocChangeRef.current?.(extractTocHeadings(json));
+        const { doc: json, headings, changed } = readDocument(ed.state.doc);
+        queue.schedule(json);
+        callbacks.current.onDocumentChange?.(json, queue.acknowledgedBlocks(), queue.uncertainBlocks());
+        if (changed) onTocChangeRef.current?.(headings);
         dismissedTriggerKeyRef.current = null;
         const { slash, link, emoji } = detectTriggers(ed);
         setSlashTrigger(slash);
@@ -378,47 +406,47 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
 
   // Notify parent when editor instance changes
   useEffect(() => {
+    if (!editor || !shortcuts) return;
+    const dom = editor.view.dom;
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey || e.isComposing || !editor.isEditable) return;
+      const action = (Object.keys(shortcuts) as EditorAction[]).find(key => e.code === "Key" + shortcuts[key]);
+      if (action && runEditorAction(editor, action)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    dom.addEventListener("keydown", onKey, true);
+    return () => dom.removeEventListener("keydown", onKey, true);
+  }, [editor, shortcuts]);
+
+  useEffect(() => {
     onEditorReady?.(editor);
     if (editor) {
-      onTocChangeRef.current?.(extractTocHeadings(editor.getJSON()));
+      onTocChangeRef.current?.(readDocument(editor.state.doc).headings);
     }
     return () => {
       onEditorReady?.(null);
     };
-  }, [editor, onEditorReady]);
+  }, [editor, onEditorReady, readDocument]);
 
   // Keep editable synced with readOnly / pageProps.read_only_lock
   useEffect(() => {
     if (editor && editor.isEditable === effectiveReadOnly) {
-      editor.setEditable(!effectiveReadOnly);
+      editor.setEditable(!effectiveReadOnly, false);
     }
   }, [editor, effectiveReadOnly]);
-
-  // Reset baseline & content when switching pageId
-  const lastPageIdRef = useRef(pageId);
-  useEffect(() => {
-    if (lastPageIdRef.current !== pageId) {
-      void queueRef.current?.flushNow();
-      lastPageIdRef.current = pageId;
-      setZoomedBlockId(null);
-      setSlashTrigger(null);
-      setLinkTrigger(null);
-      setEmojiTrigger(null);
-      const nextDoc = blocksToTiptapDoc(blocks);
-      queueRef.current?.reset(blocks, nextDoc);
-      if (editor) {
-        editor.commands.setContent(nextDoc, false);
-        onTocChangeRef.current?.(extractTocHeadings(editor.getJSON()));
-      }
-    }
-  }, [pageId, blocks, editor]);
 
   // Flush synchronously on visibilitychange, window blur, and component unmount (critical before PIN lock!)
   useEffect(() => {
     const flushPending = () => {
-      if (queueRef.current?.hasPending()) {
-        void queueRef.current.flushNow();
-      }
+      if (queue.hasPending()) void queue.flushNow().catch(() => {});
+    };
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (!queue.hasPending()) return;
+      flushPending();
+      event.preventDefault();
+      event.returnValue = true;
     };
 
     const handleVisibility = () => {
@@ -429,15 +457,19 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
 
     document.addEventListener("visibilitychange", handleVisibility);
     window.addEventListener("blur", flushPending);
-    window.addEventListener("beforeunload", flushPending);
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    window.addEventListener("online", flushPending);
+    window.addEventListener("pagehide", flushPending);
     return () => {
       document.removeEventListener("visibilitychange", handleVisibility);
       window.removeEventListener("blur", flushPending);
-      window.removeEventListener("beforeunload", flushPending);
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      window.removeEventListener("online", flushPending);
+      window.removeEventListener("pagehide", flushPending);
       flushPending();
-      queueRef.current?.dispose();
+      queue.dispose();
     };
-  }, []);
+  }, [queue]);
 
   // Apply Zoom-in Focus styling cleanly on DOM
   useEffect(() => {
@@ -456,14 +488,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
     });
   }, [zoomedBlockId, editor?.state.doc]);
 
-  const flushNow = useCallback(async () => {
-    if (!queueRef.current) return;
-    if (editor && queueRef.current.hasPending()) {
-      await queueRef.current.flushNow(editor.getJSON());
-    } else {
-      await queueRef.current.flushNow();
-    }
-  }, [editor]);
+  const flushNow = useCallback(() => queue.flushNow(), [queue]);
 
   const focusBlock = useCallback((blockId: string) => {
     const el = canvasRef.current?.querySelector(`[data-block-id="${blockId}"]`) as HTMLElement | null;
@@ -478,11 +503,12 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(funct
     ref,
     () => ({
       flushNow,
+      discardPending: () => queue.discardPending(),
       getEditor: () => editor,
       getTocHeadings: () => (editor ? extractTocHeadings(editor.getJSON()) : []),
       focusBlock,
     }),
-    [flushNow, editor, focusBlock],
+    [flushNow, editor, focusBlock, queue],
   );
 
   const handleConvertSelectionToPageLink = useCallback(

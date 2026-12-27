@@ -6,6 +6,7 @@ import type {
   BackgroundRunConfig,
   BacklinkItem,
   BlockPreview,
+  BlockRecord,
   CreateDatabaseFieldInput,
   CreateDatabaseInput,
   CreateDatabaseRowInput,
@@ -53,7 +54,7 @@ import type {
   UpdateWorkspaceInput,
   WorkspaceSummary,
 } from "@cloudnotes/shared-types";
-import { downloadWebExport, fileBase64, webPost } from "./web";
+import { downloadWebExport, fileBase64, uploadTransfer, webPost } from "./web";
 import { nativeShell, remoteAddress, remoteBlob } from "./connection";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -217,6 +218,8 @@ export function formatAppError(err: unknown): string {
         return `加密完整性校验失败：${parsed.detail}`;
       case "NotFound":
         return `未找到目标资源：${parsed.detail}`;
+      case "BlockConflict":
+        return "同一段内容已在其他窗口或设备上修改，请比较两个版本。";
       case "SyncTransportError":
         return `云同步传输失败：${parsed.detail}`;
       case "IoError":
@@ -237,7 +240,7 @@ export function formatAppError(err: unknown): string {
   return "发生未知错误，请重试。";
 }
 
-async function safeInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+export async function safeInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauriRuntime()) {
     return webPost<T>("rpc/" + cmd, args);
   }
@@ -407,6 +410,59 @@ export function applyBlockMutations(
   return safeInvoke<ApplyBlockMutationsResult>("apply_block_mutations", { input });
 }
 
+export function applyCheckedBlockMutations(
+  input: ApplyBlockMutationsInput & {
+    expected_hlcs: Record<string, string | null>;
+    resolving_conflict?: boolean;
+  },
+): Promise<ApplyBlockMutationsResult> {
+  return safeInvoke("apply_checked_block_mutations", { input });
+}
+
+export interface PageDraft {
+  id: string;
+  base_hlc: string;
+  doc_json: string;
+}
+
+type DraftPane = "left" | "right";
+let browserDraftClient: string | undefined;
+function draftClient(pane: DraftPane) {
+  if (isTauriRuntime()) return "native-" + pane;
+  // Only a random client identifier crosses sessions. Draft content stays in SQLCipher.
+  if (!browserDraftClient) {
+    const key = "cloudnotes.draft-client";
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    try {
+      browserDraftClient = window.localStorage.getItem(key) || id;
+      window.localStorage.setItem(key, browserDraftClient);
+    } catch {
+      browserDraftClient = id;
+    }
+  }
+  return browserDraftClient + "-" + pane;
+}
+
+export function getPageDraft(workspaceId: string, pageId: string, pane: DraftPane = "left"): Promise<PageDraft | null> {
+  return safeInvoke("get_page_draft", { workspaceId, pageId, clientId: draftClient(pane) });
+}
+
+export function savePageDraft(workspaceId: string, pageId: string, draft: PageDraft, pane: DraftPane = "left"): Promise<void> {
+  return safeInvoke("save_page_draft", { workspaceId, pageId, clientId: draftClient(pane), draft });
+}
+
+export function deletePageDraft(workspaceId: string, pageId: string, id: string, pane: DraftPane = "left"): Promise<void> {
+  return safeInvoke("delete_page_draft", { workspaceId, pageId, clientId: draftClient(pane), id });
+}
+
+export function getSnapshotBlocks(workspaceId: string, pageId: string, snapshotId: string): Promise<BlockRecord[]> {
+  return safeInvoke("get_snapshot_blocks", { workspaceId, pageId, snapshotId });
+}
+
+export function createSnapshotCopy(workspaceId: string, pageId: string, snapshotId: string): Promise<PageMeta> {
+  return safeInvoke("create_snapshot_copy", { workspaceId, pageId, snapshotId });
+}
+
 export function getBacklinks(
   workspaceId: string,
   targetPageId: string,
@@ -444,9 +500,12 @@ export function createPageSnapshot(
 
 export function restorePageSnapshot(
   workspaceId: string,
+  pageId: string,
   snapshotId: string,
+  preview: BlockRecord[],
 ): Promise<PageBlocksResponse> {
-  return safeInvoke<PageBlocksResponse>("restore_page_snapshot", { workspaceId, snapshotId });
+  const expectedHlcs = Object.fromEntries(preview.map(b => [b.id, b.hlc]));
+  return safeInvoke<PageBlocksResponse>("restore_page_snapshot", { workspaceId, pageId, snapshotId, expectedHlcs });
 }
 
 // ============================================================================
@@ -509,12 +568,26 @@ export function setPageTags(
   return safeInvoke<TagItem[]>("set_page_tags", { workspaceId, pageId, tagIds });
 }
 
+export function listPageTags(workspaceId: string): Promise<Record<string, TagItem[]>> {
+  return safeInvoke("list_page_tags", { workspaceId });
+}
+
+export function changePageTag(workspaceId: string, pageId: string, tagId: string, assigned: boolean): Promise<TagItem[]> {
+  return safeInvoke("change_page_tag", { workspaceId, pageId, tagId, assigned });
+}
+
 // ============================================================================
 // Sync & Port [Unlocked]
 // ============================================================================
 
 export function configureSync(input: SyncConfigInput): Promise<SyncStatus> {
   return safeInvoke<SyncStatus>("configure_sync", { input });
+}
+
+export async function joinCloudWorkspace(input: SyncConfigInput, password: string) {
+  // Only the local native service may receive the original vault password.
+  if (!isTauriRuntime()) throw new Error("请切换到本地模式后再加入云端工作空间。");
+  return invoke<SyncReport>("join_cloud_workspace", { input, password });
 }
 
 export function testSyncConnection(input: SyncConfigInput): Promise<string> {
@@ -542,6 +615,47 @@ export function exportPageDocument(input: ExportPageInput): Promise<ExportResult
 export function exportVaultBackup(input: ExportVaultBackupInput): Promise<ExportResult> {
   if (!isTauriRuntime()) return downloadWebExport("export_vault_backup", input);
   return safeInvoke<ExportResult>("export_vault_backup", { input });
+}
+
+export async function restoreVaultBackup(backupPath: string, password: string, joinSync = false) {
+  // The original vault password must never be sent to a web server.
+  if (!isTauriRuntime()) throw new Error("请在客户端切换到本地模式后再恢复备份。");
+  const [workspaceId, blobsRestored] = await invoke<[string, number]>("restore_vault_backup", {
+    backupPath, password, joinSync,
+  });
+  return { workspaceId, blobsRestored };
+}
+
+export interface LocalBackupStatus {
+  interval_hours: number;
+  keep: number;
+  directory: string;
+  last_failure: number | null;
+  files: { path: string; created_at: number }[];
+}
+
+export async function localBackup(workspaceId: string, schedule: [number, number] | null = null, create = false) {
+  if (!isTauriRuntime()) throw new Error("本机定时备份只适用于本地模式。");
+  return invoke<LocalBackupStatus>("local_backup", { workspaceId, schedule, create });
+}
+
+export async function exportTransfer(workspaceId: string, output: string) {
+  if (!isTauriRuntime()) throw new Error("请在本地模式制作迁移包。");
+  return invoke<string>("export_transfer", { workspaceId, output });
+}
+
+export async function importTransfer(file: File, code: string) {
+  if (isTauriRuntime()) throw new Error("请在服务器模式导入迁移包。");
+  if (!/^CN-MOVE-[0-9a-f]{32}$/.test(code) || !/\.cnote-transfer$/i.test(file.name)) {
+    throw new Error("请选择 .cnote-transfer 文件并填写迁移码。请勿输入主密码。");
+  }
+  if (!file.size || file.size > 16 * 1024 * 1024) throw new Error("迁移包不能为空，且不能超过 16 MiB。");
+  const origin = remoteAddress() || window.location.origin;
+  const url = new URL(origin);
+  if (url.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+    throw new Error("迁移需要 HTTPS 或本机服务器连接。");
+  }
+  return uploadTransfer(file, code, () => origin === (remoteAddress() || window.location.origin));
 }
 
 export function importMarkdownFolder(input: ImportInput): Promise<ImportResult> {

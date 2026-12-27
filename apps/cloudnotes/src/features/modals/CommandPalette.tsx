@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { formatRelativeTime, splitHighlightedSegments } from "@/lib/format";
-import { createDatabase, formatAppError, isTauriRuntime, searchWorkspace } from "@/lib/ipc";
+import { createDatabase, formatAppError, isTauriRuntime, searchWorkspace, safeInvoke } from "@/lib/ipc";
 import { useSecurityStore } from "@/stores/securityStore";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
@@ -51,7 +51,7 @@ export function CommandPalette() {
 
   const workspaces = useWorkspaceStore((s) => s.workspaces);
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
-  const pageTree = useWorkspaceStore((s) => s.pageTree);
+  const tags = useWorkspaceStore(s => s.tags);
   const createPage = useWorkspaceStore((s) => s.createPage);
   const loadPageTree = useWorkspaceStore((s) => s.loadPageTree);
   const switchWorkspace = useWorkspaceStore((s) => s.switchWorkspace);
@@ -66,9 +66,24 @@ export function CommandPalette() {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<SearchScope>("all");
+  const [everywhere, setEverywhere] = useState(false);
+  const [tag, setTag] = useState("");
+  const [days, setDays] = useState(0);
+  const [history, setHistory] = useState<string[]>([]);
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState(0);
+
+  useEffect(() => {
+    let live = true;
+    setHistory([]);
+    setTag("");
+    if (open && activeWorkspaceId) {
+      void safeInvoke<string[]>("search_history", { workspaceId: activeWorkspaceId, term: null })
+        .then(list => { if (live) setHistory(list); }, () => {});
+    }
+    return () => { live = false; };
+  }, [open, activeWorkspaceId]);
 
   useEffect(() => {
     if (open) {
@@ -81,7 +96,7 @@ export function CommandPalette() {
 
   // Debounced real search_workspace call (Chinese + Pinyin + FTS)
   useEffect(() => {
-    if (!open) return;
+    if (!open) { setHits([]); setQuery(""); return; }
     const trimmed = query.trim();
     if (!trimmed) {
       setHits([]);
@@ -90,11 +105,15 @@ export function CommandPalette() {
     }
 
     let cancelled = false;
+    setHits([]);
     setSearching(true);
     const timer = window.setTimeout(() => {
       void searchWorkspace({
         query: trimmed,
-        workspace_ids: activeWorkspaceId ? [activeWorkspaceId] : null,
+        workspace_ids: everywhere ? workspaces.filter(ws => !ws.is_locked).map(ws => ws.id)
+          : activeWorkspaceId ? [activeWorkspaceId] : null,
+        tag_ids: !everywhere && tag ? [tag] : null,
+        updated_since: days ? Date.now() - days * 86_400_000 : null,
         scope,
         limit: 25,
       })
@@ -117,7 +136,7 @@ export function CommandPalette() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, query, scope, activeWorkspaceId]);
+  }, [open, query, scope, activeWorkspaceId, everywhere, workspaces, tag, days]);
 
   const actions = useMemo<QuickAction[]>(() => {
     const current = THEME_OPTIONS.findIndex((option) => option.mode === theme);
@@ -312,14 +331,27 @@ export function CommandPalette() {
     return list;
   }, [hits, filteredActions]);
 
-  const executeItem = (item: CombinedItem) => {
+  const executeItem = async (item: CombinedItem) => {
     setOpen(false);
     if (item.kind === "action") {
       void item.action.run();
       return;
     }
     const { hit } = item;
-    const node = pageTree.find((n) => n.id === hit.page_id);
+    if (activeWorkspaceId && query.trim()) {
+      void safeInvoke("search_history", { workspaceId: activeWorkspaceId, term: query.trim() }).catch(() => {});
+    }
+    if (hit.workspace_id !== activeWorkspaceId) {
+      try {
+        const target = await switchWorkspace(hit.workspace_id);
+        if (target.is_locked || useWorkspaceStore.getState().activeWorkspaceId !== target.id) return;
+        resetForWorkspace(target.id);
+      } catch (err) {
+        pushToast({ title: "切换工作空间失败", description: formatAppError(err), variant: "error" });
+        return;
+      }
+    }
+    const node = useWorkspaceStore.getState().pageTree.find(n => n.id === hit.page_id);
     openPage({
       workspaceId: hit.workspace_id,
       pageId: hit.page_id,
@@ -341,6 +373,7 @@ export function CommandPalette() {
       <div
         className="flex w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] shadow-2xl"
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.target instanceof HTMLSelectElement) return;
           if (e.key === "Escape") {
             e.preventDefault();
             setOpen(false);
@@ -377,7 +410,7 @@ export function CommandPalette() {
         </div>
 
         {/* Scope Filter Pills */}
-        <div className="flex items-center gap-1.5 border-b border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] px-4 py-2">
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] px-4 py-2">
           <span className="text-[11px] text-[var(--cn-text-muted)]">范围：</span>
           {SCOPES.map((s) => (
             <button
@@ -394,6 +427,32 @@ export function CommandPalette() {
             </button>
           ))}
         </div>
+
+        <div className="flex flex-wrap items-center gap-3 border-b border-[var(--cn-border)] px-4 py-2 text-xs text-[var(--cn-text-secondary)]">
+          <select aria-label="搜索工作区" value={everywhere ? "all" : "current"} onChange={e => setEverywhere(e.target.value === "all")}>
+            <option value="current">当前工作区</option><option value="all">所有已解锁工作区</option>
+          </select>
+          {!everywhere && <select className="max-w-36" aria-label="筛选标签" value={tag} onChange={e => setTag(e.target.value)}>
+            <option value="">全部标签</option>
+            {tags.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+          </select>}
+          <select aria-label="更新时间" value={days} onChange={e => setDays(Number(e.target.value))}>
+            <option value={0}>不限时间</option><option value={1}>24 小时内</option>
+            <option value={7}>近 7 天</option><option value={30}>近 30 天</option>
+          </select>
+          <button type="button" className="ml-auto text-[var(--cn-accent)]" onClick={() => {
+            setOpen(false);
+            useUiStore.getState().setLibraryOpen(true);
+          }}>资料管理</button>
+        </div>
+        {!query && history.length > 0 && <div className="flex flex-wrap gap-2 px-4 pt-3 text-xs">
+          {history.map(term => <button type="button" key={term} className="max-w-32 truncate rounded bg-[var(--cn-bg-hover)] px-2 py-1"
+            onClick={() => { setQuery(term); inputRef.current?.focus(); }}>{term}</button>)}
+          <button type="button" className="text-[var(--cn-text-muted)]" onClick={() => {
+            void safeInvoke("search_history", { workspaceId: activeWorkspaceId, term: "" })
+              .then(() => setHistory([]), err => pushToast({ title: formatAppError(err), variant: "error" }));
+          }}>清空搜索记录</button>
+        </div>}
 
         {/* Results List */}
         <div className="max-h-[55vh] overflow-y-auto p-2">
@@ -426,11 +485,12 @@ export function CommandPalette() {
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate text-xs font-semibold text-[var(--cn-text-primary)]">
+                          {everywhere && <span className="mr-2 text-[var(--cn-text-muted)]">{workspaces.find(w => w.id === hit.workspace_id)?.name}</span>}
                           {hit.title || "无标题"}
                         </span>
                         <div className="flex shrink-0 items-center gap-1.5">
                           <Badge variant="default" size="sm">
-                            {hit.entity_type === "attachment"
+                            {hit.entity_type.startsWith("attachment")
                               ? "附件"
                               : hit.block_id
                                 ? "内容块"

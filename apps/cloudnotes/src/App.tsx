@@ -7,14 +7,18 @@ import { WebSession, useWebLock } from "@/features/lock/WebSession";
 import { LockScreen } from "@/features/lock/LockScreen";
 import { OnboardingWizard } from "@/features/lock/OnboardingWizard";
 import { CommandPalette } from "@/features/modals/CommandPalette";
+import { LibraryModal } from "@/features/library/LibraryModal";
 import { QuickCaptureModal } from "@/features/modals/QuickCaptureModal";
+import { IncomingShareModal } from "@/features/modals/IncomingShareModal";
+import { DesktopUpdateNotice } from "@/features/modals/DesktopUpdates";
 import { SettingsModal } from "@/features/modals/SettingsModal";
 import { TrashModal } from "@/features/modals/TrashModal";
 import { WorkspaceModals } from "@/features/modals/WorkspaceModals";
 import { DesktopShell } from "@/layouts/desktop/DesktopShell";
+import { WorkbenchProvider } from "@/features/workspace/WorkbenchProvider";
 import { MobileShell } from "@/layouts/mobile/MobileShell";
 import { remoteAddress } from "@/lib/connection";
-import { emitPageBlocksSynced, flushAllEditors } from "@/lib/editorRegistry";
+import { emitPageBlocksSynced, flushAllEditors, refreshSyncedEditors } from "@/lib/editorRegistry";
 import { useGlobalShortcuts, useResponsiveMobile, useThemeSync } from "@/lib/hooks";
 import {
   formatAppError,
@@ -113,6 +117,13 @@ function CloudNotesAppInner() {
         }),
         onSyncProgress((ev) => {
           handleSyncProgressEvent(ev);
+          const state = useWorkspaceStore.getState();
+          // A failed cycle can still have committed earlier packs.
+          if ((ev.pulled_ops > 0 || ev.state === "error") && state.activeWorkspaceId === ev.workspace_id &&
+              useSecurityStore.getState().status?.lock_state === "unlocked") {
+            refreshSyncedEditors(ev.workspace_id);
+            void Promise.allSettled([state.loadPageTree(), state.loadTrash(), state.loadTags(), state.loadSyncStatus()]);
+          }
         }),
         onWorkspaceSwitched((ev) => {
           if (useSecurityStore.getState().status?.lock_state === "unlocked") {
@@ -163,23 +174,6 @@ function CloudNotesAppInner() {
     }
 
     void loadWorkspaces(status?.active_workspace_id ?? null)
-      .then((list) => {
-        const wsId = status?.active_workspace_id ?? list[0]?.id ?? null;
-        if (!wsId) return;
-        const tree = useWorkspaceStore.getState().pageTree;
-        const tabsState = useTabsStore.getState();
-        if (tabsState.tabs.length === 0 && tree.length > 0) {
-          const firstDoc = tree.find((n) => !n.is_deleted && n.node_type === "document") ?? tree[0];
-          if (firstDoc) {
-            tabsState.openPage({
-              workspaceId: wsId,
-              pageId: firstDoc.id,
-              title: firstDoc.title,
-              icon: firstDoc.icon,
-            });
-          }
-        }
-      })
       .catch((err) => {
         pushToast({
           title: "加载加密工作空间失败",
@@ -231,9 +225,14 @@ function CloudNotesAppInner() {
   // Unlocked Workspace Shell (Desktop / Mobile Adaptive) + Feature Modals
   return (
     <>
-      {isMobile ? <MobileShell /> : <DesktopShell />}
+      <WorkbenchProvider>
+        {isMobile ? <MobileShell /> : <DesktopShell />}
+      </WorkbenchProvider>
       <CommandPalette />
+      <LibraryModal />
       <QuickCaptureModal />
+      <IncomingShareModal />
+      <DesktopUpdateNotice />
       <TrashModal />
       <WorkspaceModals />
       <SettingsModal />

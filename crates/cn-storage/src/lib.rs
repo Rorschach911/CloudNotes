@@ -12,13 +12,18 @@ pub mod blocks;
 pub mod cipher;
 pub mod databases;
 pub mod db;
+mod drafts;
 pub mod fractional;
+mod library;
+mod page_transfer;
 pub mod pages;
 pub mod registry;
+mod restore;
 pub mod snapshots;
 pub mod starter;
 pub mod sync_store;
 pub mod tags;
+mod workbench;
 
 pub use attachments::{generate_webp_thumbnail, GeneratedThumbnail, DEFAULT_THUMB_MAX_DIM};
 pub use cipher::{
@@ -160,6 +165,7 @@ mod tests {
                         query: canary.to_string(),
                         workspace_ids: None,
                         scope: SearchScope::All,
+                        updated_since: None,
                         tag_ids: None,
                         limit: Some(10),
                     },
@@ -275,6 +281,7 @@ mod tests {
                         query: q.into(),
                         workspace_ids: None,
                         scope: SearchScope::All,
+                        updated_since: None,
                         tag_ids: None,
                         limit: Some(20),
                     },

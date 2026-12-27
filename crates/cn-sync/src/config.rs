@@ -56,12 +56,62 @@ fn set_local_kv_no_sync_op(db: &VaultDb, key: &str, value_json: &str) -> AppResu
     })
 }
 
-/// Persist `SyncConfigInput` encrypted inside `workspace_kv` (SQLCipher + `sync_key` AEAD).
-pub fn save_sync_config(
+pub use cn_core::SyncDevice;
+
+/// Labels are local to this encrypted vault. A cursor is evidence of a
+/// previous transfer only. The provider controls device credentials.
+pub fn sync_devices(
     db: &VaultDb,
-    keys: &VaultKeys,
-    config: &SyncConfigInput,
-) -> AppResult<()> {
+    local_id: &str,
+    rename: Option<(String, String)>,
+) -> AppResult<Vec<SyncDevice>> {
+    const KEY: &str = "local.sync.device_names";
+    let mut names: std::collections::BTreeMap<String, String> = db
+        .get_kv(KEY)?
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()?
+        .unwrap_or_default();
+    let state = load_local_sync_state(db)?;
+    let peers = db.list_sync_cursors()?;
+    if let Some((id, name)) = rename {
+        let label = name.trim();
+        if (id != local_id && !peers.iter().any(|peer| peer.remote_device_id == id))
+            || label.chars().count() > 48
+            || label.chars().any(char::is_control)
+        {
+            return Err(AppError::InvalidInput("无效的设备标识或备注".into()));
+        }
+        if label.is_empty() {
+            names.remove(&id);
+        } else {
+            names.insert(id, label.to_owned());
+        }
+        set_local_kv_no_sync_op(db, KEY, &serde_json::to_string(&names)?)?;
+    }
+    let mut devices = vec![SyncDevice {
+        id: local_id.to_owned(),
+        name: names.remove(local_id).unwrap_or_default(),
+        local: true,
+        sequence: state.last_pushed_seq,
+        last_seen: state.last_synced_at,
+    }];
+    for peer in peers {
+        if peer.remote_device_id == local_id {
+            continue;
+        }
+        devices.push(SyncDevice {
+            name: names.remove(&peer.remote_device_id).unwrap_or_default(),
+            id: peer.remote_device_id,
+            local: false,
+            sequence: peer.last_pack_seq as u64,
+            last_seen: Some(peer.updated_at),
+        });
+    }
+    Ok(devices)
+}
+
+/// Persist `SyncConfigInput` encrypted inside `workspace_kv` (SQLCipher + `sync_key` AEAD).
+pub fn save_sync_config(db: &VaultDb, keys: &VaultKeys, config: &SyncConfigInput) -> AppResult<()> {
     let plain = serde_json::to_vec(config)?;
     let aad = config_aad(db.workspace_id());
     let packed = encrypt_aead_packed(&keys.sync_key, &plain, aad.as_bytes())?;

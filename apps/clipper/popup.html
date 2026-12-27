@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>CloudNotes 剪藏</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.mjs"></script>
+</head>
+<body>
+  <header><strong>CloudNotes 剪藏</strong>
+    <select id="mode" aria-label="剪藏范围"><option value="selection">选区</option><option value="article">正文</option></select>
+  </header>
+  <label>标题<input id="title" maxlength="512"></label>
+  <label>来源<input id="source" type="url"></label>
+  <label>内容<textarea id="body" rows="10" maxlength="100000"></textarea></label>
+  <div role="status" id="status">正在读取当前网页…</div>
+  <footer><button type="button" id="copy" disabled>复制文字</button><button type="button" id="download" disabled>下载剪藏文件</button></footer>
+  <p>文件是明文。请在 CloudNotes 的“速记”中导入，确认保存后妥善处理文件。</p>
+</body>
+</html>

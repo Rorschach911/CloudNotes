@@ -35,8 +35,13 @@ export {
 export {
   diffBlockSnapshots,
   MutationFlushQueue,
+  type EditorSaveState,
   type MutationFlushQueueOptions,
 } from "./codec/mutationTracker";
+
+export type { JSONContent as EditorDocument } from "@tiptap/react";
+export type { EditorAction, EditorShortcuts } from "./utils/editorActions";
+export { nextTaskDue, taskSchedule, type TaskSchedule, type TaskRepeat } from "./utils/taskSchedule";
 
 export {
   BASE62_DIGITS,

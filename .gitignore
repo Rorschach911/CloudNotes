@@ -50,5 +50,9 @@ cloudnotes.env
 *.jks
 *.p12
 *.pfx
+*.ipa
+*.p8
+*.mobileprovision
+*.key
 keystore.properties
 local.properties

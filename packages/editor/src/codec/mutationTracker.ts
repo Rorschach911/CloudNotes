@@ -18,6 +18,7 @@ import {
 export function diffBlockSnapshots(
   prevMap: Map<string, BlockSnapshot>,
   nextList: BlockSnapshot[],
+  uncertain: ReadonlySet<string> = new Set(),
 ): BlockMutation[] {
   const mutations: BlockMutation[] = [];
   const nextIds = new Set<string>();
@@ -27,7 +28,9 @@ export function diffBlockSnapshots(
     nextIds.add(next.id);
     const prev = prevMap.get(next.id);
 
-    if (!prev) {
+    // A transport error may mean a lost acknowledgement. Even after an undo
+    // returns the block to its original value we must verify the stored value.
+    if (!prev || uncertain.has(next.id)) {
       mutations.push({
         kind: "upsert_block",
         id: next.id,
@@ -71,8 +74,8 @@ export function diffBlockSnapshots(
     }
   }
 
-  // 2. Deletes (reverse order so children are deleted cleanly)
-  for (const prevId of prevMap.keys()) {
+  // Include an undone insert whose acknowledgement may have been lost.
+  for (const prevId of new Set([...prevMap.keys(), ...uncertain])) {
     if (!nextIds.has(prevId)) {
       mutations.push({
         kind: "delete_block",
@@ -84,81 +87,116 @@ export function diffBlockSnapshots(
   return mutations;
 }
 
+export type EditorSaveState =
+  | { status: "pending" | "saving" | "saved" }
+  | { status: "retrying" | "error"; error: unknown; mutations: BlockMutation[] };
+
 export interface MutationFlushQueueOptions {
   debounceMs?: number;
   onMutations: (mutations: BlockMutation[]) => Promise<void> | void;
+  onSaveStateChange?: (state: EditorSaveState) => void;
+  shouldRetry?: (error: unknown) => boolean;
 }
 
-/**
- * Manages 300ms debounced incremental mutation flushing PLUS synchronous imperative `flushNow()`
- * for tab switches, `visibilitychange`, window blur, and PIN lock transitions.
- */
+interface PendingEdit {
+  doc: JSONContent;
+  submitted: boolean;
+  failures: number;
+}
+
+/** Only a successful write advances the baseline. Each queued diff is computed
+ * after the previous write settles, so it includes every unacknowledged edit. */
 export class MutationFlushQueue {
-  private prevSnapshots: Map<string, BlockSnapshot>;
-  private pendingDoc: JSONContent | null = null;
+  private baseline: { snapshots: Map<string, BlockSnapshot>; uncertain: ReadonlySet<string> };
+  private pending: PendingEdit | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlight: Promise<void> = Promise.resolve();
-  private readonly debounceMs: number;
-  private onMutations: (mutations: BlockMutation[]) => Promise<void> | void;
+  private disposed = false;
+  private onMutations: MutationFlushQueueOptions["onMutations"];
 
-  constructor(initialBlocks: BlockRecord[], options: MutationFlushQueueOptions) {
-    this.prevSnapshots = blockRecordsToSnapshotMap(initialBlocks);
-    this.debounceMs = options.debounceMs ?? 300;
+  constructor(initialBlocks: BlockRecord[], private readonly options: MutationFlushQueueOptions) {
+    this.baseline = { snapshots: blockRecordsToSnapshotMap(initialBlocks), uncertain: new Set() };
     this.onMutations = options.onMutations;
   }
 
-  public setCallback(onMutations: (mutations: BlockMutation[]) => Promise<void> | void): void {
+  public setCallback(onMutations: MutationFlushQueueOptions["onMutations"]): void {
     this.onMutations = onMutations;
   }
 
   public reset(blocks: BlockRecord[], syncedDoc?: JSONContent): void {
+    this.discardPending();
+    const records = blockRecordsToSnapshotMap(blocks);
+    this.baseline = {
+      uncertain: new Set(),
+      snapshots: syncedDoc
+        ? new Map(tiptapDocToSnapshots(syncedDoc, records).map((s) => [s.id, s]))
+        : records,
+    };
+  }
+
+  /** Used after an explicit conflict resolution has persisted the merged content. */
+  public discardPending(): void {
     this.cancelTimer();
-    this.pendingDoc = null;
-    if (syncedDoc) {
-      const normalized = tiptapDocToSnapshots(syncedDoc, blockRecordsToSnapshotMap(blocks));
-      this.prevSnapshots = new Map(normalized.map((s) => [s.id, s]));
-    } else {
-      this.prevSnapshots = blockRecordsToSnapshotMap(blocks);
-    }
+    this.pending = null;
+    this.inFlight = Promise.resolve();
   }
 
   public schedule(doc: JSONContent): void {
-    this.pendingDoc = doc;
-    this.cancelTimer();
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      void this.flushNow();
-    }, this.debounceMs);
+    this.disposed = false;
+    this.pending = { doc, submitted: false, failures: 0 };
+    this.options.onSaveStateChange?.({ status: "pending" });
+    this.scheduleFlush(this.options.debounceMs ?? 300);
   }
 
   public hasPending(): boolean {
-    return this.pendingDoc !== null;
+    return this.pending !== null;
   }
 
-  /**
-   * Immediately flushes any pending document edits without waiting for the debounce timer.
-   */
+  public acknowledgedBlocks(): ReadonlyMap<string, BlockSnapshot> {
+    return this.baseline.snapshots;
+  }
+
+  public uncertainBlocks(): ReadonlySet<string> {
+    return this.baseline.uncertain;
+  }
+
   public flushNow(overrideDoc?: JSONContent): Promise<void> {
     this.cancelTimer();
-    const docToFlush = overrideDoc ?? this.pendingDoc;
-    this.pendingDoc = null;
+    if (overrideDoc) this.pending = { doc: overrideDoc, submitted: false, failures: 0 };
+    const edit = this.pending;
+    if (!edit || edit.submitted) return this.inFlight;
+    edit.submitted = true;
 
-    if (!docToFlush) {
-      return this.inFlight;
-    }
-
-    const nextList = tiptapDocToSnapshots(docToFlush, this.prevSnapshots);
-    const mutations = diffBlockSnapshots(this.prevSnapshots, nextList);
-
-    if (mutations.length === 0) {
-      return this.inFlight;
-    }
-
-    // Optimistically advance baseline snapshot before async IPC completes so rapid follow-up edits diff cleanly
-    this.prevSnapshots = new Map(nextList.map((s) => [s.id, s]));
-
+    // A tab switch can replace both the callback and the baseline before this
+    // task runs. Keep both associated with the page that produced the edit.
+    const save = this.onMutations;
+    const baseline = this.baseline;
     const run = async () => {
-      await this.onMutations(mutations);
+      if (this.pending === edit) this.options.onSaveStateChange?.({ status: "saving" });
+      let mutations: BlockMutation[] = [];
+      try {
+        const nextList = tiptapDocToSnapshots(edit.doc, baseline.snapshots);
+        mutations = diffBlockSnapshots(baseline.snapshots, nextList, baseline.uncertain);
+        if (mutations.length) {
+          baseline.uncertain = new Set(mutations.map(m => m.id));
+          await save(mutations);
+          baseline.uncertain = new Set();
+        }
+        baseline.snapshots = new Map(nextList.map((s) => [s.id, s]));
+      } catch (error) {
+        // A newer edit already includes this one. Leave its own timer intact.
+        if (this.pending === edit) {
+          edit.submitted = false;
+          const retry = !this.disposed && edit.failures < 3 && (this.options.shouldRetry?.(error) ?? true);
+          if (retry) this.scheduleFlush(1000 * 2 ** edit.failures++);
+          this.options.onSaveStateChange?.({ status: retry ? "retrying" : "error", error, mutations });
+        }
+        throw error;
+      }
+      if (this.pending === edit) {
+        this.pending = null;
+        this.options.onSaveStateChange?.({ status: "saved" });
+      }
     };
 
     this.inFlight = this.inFlight.then(run, run);
@@ -166,8 +204,20 @@ export class MutationFlushQueue {
   }
 
   public dispose(): void {
+    this.disposed = true;
     this.cancelTimer();
-    this.pendingDoc = null;
+    // Let a final submitted write finish and acknowledge its encrypted draft.
+    if (!this.pending?.submitted) this.pending = null;
+  }
+
+  private scheduleFlush(delay: number): void {
+    this.cancelTimer();
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      // Background errors are surfaced through onSaveStateChange. Imperative
+      // callers still get the rejection and can stop an export or snapshot.
+      void this.flushNow().catch(() => {});
+    }, delay);
   }
 
   private cancelTimer(): void {

@@ -17,6 +17,7 @@ interface TabsStoreState {
   activePane: "left" | "right";
   pendingFocusBlockId: string | null;
   recentPageIds: string[];
+  openHome: () => void;
 
   openPage: (params: {
     workspaceId: string;
@@ -56,6 +57,11 @@ export const useTabsStore = create<TabsStoreState>((set, get) => ({
   activePane: "left",
   pendingFocusBlockId: null,
   recentPageIds: [],
+
+  openHome: () => {
+    void flushAllEditors();
+    set({ activeTabId: null, activePane: "left", splitPageId: null, pendingFocusBlockId: null });
+  },
 
   openPage: ({ workspaceId, pageId, title, icon = null, blockId = null, pane }) => {
     void flushAllEditors();
@@ -239,7 +245,7 @@ export const useTabsStore = create<TabsStoreState>((set, get) => ({
       const activeStillExists = nextTabs.some((t) => t.id === state.activeTabId);
       return {
         tabs: nextTabs,
-        activeTabId: activeStillExists ? state.activeTabId : nextTabs[0]?.id ?? null,
+        activeTabId: !state.activeTabId || activeStillExists ? state.activeTabId : nextTabs[0]?.id ?? null,
         splitPageId:
           state.splitPageId && idSet.has(state.splitPageId) ? null : state.splitPageId,
         recentPageIds: state.recentPageIds.filter((id) => !idSet.has(id)),

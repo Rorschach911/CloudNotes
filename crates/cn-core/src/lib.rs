@@ -15,6 +15,7 @@ pub mod search;
 pub mod security;
 pub mod sync;
 pub mod workspace;
+pub mod workbench;
 
 pub use attachment::*;
 pub use block::*;
@@ -29,6 +30,7 @@ pub use search::*;
 pub use security::*;
 pub use sync::*;
 pub use workspace::*;
+pub use workbench::*;
 
 /// Generate a new monotonic ULID string.
 pub fn new_id() -> String {

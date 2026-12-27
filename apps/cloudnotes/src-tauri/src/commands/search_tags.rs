@@ -9,6 +9,34 @@ use tauri::{AppHandle, Emitter, State};
 use crate::state::AppCoreService;
 
 #[tauri::command]
+pub fn update_canvas_position(
+    core: State<'_, Arc<AppCoreService>>, workspace_id: String, page_id: String, x: u32, y: u32,
+) -> AppResult<()> {
+    core.update_canvas_position(&workspace_id, &page_id, x, y)
+}
+
+#[tauri::command]
+pub fn library_index(
+    core: State<'_, Arc<AppCoreService>>, workspace_id: String,
+) -> AppResult<cn_core::LibraryIndex> {
+    core.library_index(&workspace_id)
+}
+
+#[tauri::command]
+pub fn search_history(
+    core: State<'_, Arc<AppCoreService>>, workspace_id: String, term: Option<String>,
+) -> AppResult<Vec<String>> {
+    core.search_history(&workspace_id, term.as_deref())
+}
+
+#[tauri::command]
+pub fn delete_tag(
+    core: State<'_, Arc<AppCoreService>>, workspace_id: String, tag_id: String,
+) -> AppResult<()> {
+    core.delete_tag(&workspace_id, &tag_id)
+}
+
+#[tauri::command]
 pub fn search_workspace(
     core: State<'_, Arc<AppCoreService>>,
     query: SearchQuery,
@@ -33,6 +61,25 @@ pub fn upsert_tag(
     color: String,
 ) -> AppResult<TagItem> {
     core.upsert_tag(&workspace_id, id.as_deref(), &name, &color)
+}
+
+#[tauri::command]
+pub fn list_page_tags(
+    core: State<'_, Arc<AppCoreService>>,
+    workspace_id: String,
+) -> AppResult<std::collections::BTreeMap<String, Vec<TagItem>>> {
+    core.list_page_tags(&workspace_id)
+}
+
+#[tauri::command]
+pub fn change_page_tag(
+    core: State<'_, Arc<AppCoreService>>,
+    workspace_id: String,
+    page_id: String,
+    tag_id: String,
+    assigned: bool,
+) -> AppResult<Vec<TagItem>> {
+    core.change_page_tag(&workspace_id, &page_id, &tag_id, assigned)
 }
 
 #[tauri::command]

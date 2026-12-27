@@ -17,6 +17,9 @@ pub enum DatabaseFieldType {
     CreatedTime,
     UpdatedTime,
     AutoId,
+    Relation,
+    Rollup,
+    Formula,
 }
 
 impl DatabaseFieldType {
@@ -35,6 +38,9 @@ impl DatabaseFieldType {
             Self::CreatedTime => "created_time",
             Self::UpdatedTime => "updated_time",
             Self::AutoId => "auto_id",
+            Self::Relation => "relation",
+            Self::Rollup => "rollup",
+            Self::Formula => "formula",
         }
     }
 
@@ -52,6 +58,9 @@ impl DatabaseFieldType {
             "created_time" => Self::CreatedTime,
             "updated_time" => Self::UpdatedTime,
             "auto_id" => Self::AutoId,
+            "relation" => Self::Relation,
+            "rollup" => Self::Rollup,
+            "formula" => Self::Formula,
             _ => Self::Text,
         }
     }
@@ -65,6 +74,7 @@ pub enum DatabaseViewType {
     Calendar,
     Gallery,
     List,
+    Timeline,
 }
 
 impl DatabaseViewType {
@@ -75,6 +85,7 @@ impl DatabaseViewType {
             Self::Calendar => "calendar",
             Self::Gallery => "gallery",
             Self::List => "list",
+            Self::Timeline => "timeline",
         }
     }
 
@@ -84,6 +95,7 @@ impl DatabaseViewType {
             "calendar" => Self::Calendar,
             "gallery" => Self::Gallery,
             "list" => Self::List,
+            "timeline" => Self::Timeline,
             _ => Self::Table,
         }
     }
@@ -134,10 +146,16 @@ pub struct DatabaseRowItem {
     pub page_id: String,
     pub order_key: String,
     pub auto_id: i64,
+    /// Read-time disambiguation for offline allocations of the same number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_id_suffix: Option<String>,
     pub title: String,
     pub icon: Option<String>,
     pub cover_json: Option<String>,
     pub values_json: String,
+    /// Only unresolved concurrent writes, grouped by field and version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_conflicts_json: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub hlc: String,
@@ -172,6 +190,8 @@ pub struct CreateDatabaseInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct UpdateDatabaseInput {
+    pub expected_title: Option<String>,
+    pub expected_description: Option<String>,
     pub workspace_id: String,
     pub database_id: String,
     pub title: Option<String>,
@@ -234,6 +254,7 @@ pub struct CreateDatabaseRowInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct UpdateDatabaseRowInput {
+    pub expected_title: Option<String>,
     pub workspace_id: String,
     pub database_id: String,
     pub row_id: String,
@@ -241,4 +262,9 @@ pub struct UpdateDatabaseRowInput {
     pub icon: Option<Option<String>>,
     pub order_key: Option<String>,
     pub values_json: Option<String>,
+    /// If supplied, merge just this field into the current row in the write transaction.
+    pub changed_field_id: Option<String>,
+    pub expected_value_json: Option<String>,
+    /// Acknowledge exactly the candidate versions compared by the user.
+    pub resolve_cell_hlcs: Option<Vec<String>>,
 }

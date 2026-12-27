@@ -452,45 +452,54 @@ impl VaultDb {
 
     /// Soft-delete a page and cascade soft-delete to all of its active descendants.
     pub fn trash_page(&self, page_id: &str, hlc_clock: &HlcClock) -> AppResult<Vec<String>> {
-        self.with_tx(|tx| {
-            let _ = load_page_meta_in_conn(tx, page_id)?;
-            let ids = collect_subtree_ids(tx, page_id, Some(false))?;
-            let now = now_ms();
+        self.with_tx(|tx| Self::trash_page_in_tx(tx, page_id, hlc_clock))
+    }
 
-            for id in &ids {
-                let meta = load_page_meta_in_conn(tx, id)?;
-                if meta.is_deleted {
-                    continue;
-                }
-                let hlc = hlc_clock.tick();
-                tx.execute(
-                    "UPDATE pages SET is_deleted = 1, deleted_at = ?1, updated_at = ?1, hlc = ?2 WHERE id = ?3",
-                    params![now, hlc, id],
-                )
-                .map_err(map_sql_err)?;
+    pub(crate) fn trash_page_in_tx(
+        tx: &Transaction<'_>,
+        page_id: &str,
+        hlc_clock: &HlcClock,
+    ) -> AppResult<Vec<String>> {
+        let _ = load_page_meta_in_conn(tx, page_id)?;
+        let ids = collect_subtree_ids(tx, page_id, Some(false))?;
+        let now = now_ms();
 
-                let tombstone = serde_json::json!({
-                    "id": id,
-                    "is_deleted": true,
-                    "deleted_at": now,
-                    "updated_at": now,
-                    "hlc": hlc,
-                });
-                insert_sync_op(
-                    tx,
-                    &hlc,
-                    hlc_clock.device_id(),
-                    "page",
-                    id,
-                    "delete",
-                    Some(&meta.hlc),
-                    &tombstone.to_string(),
-                    now,
-                )?;
+        for id in &ids {
+            let meta = load_page_meta_in_conn(tx, id)?;
+            if meta.is_deleted {
+                continue;
             }
+            let hlc = hlc_clock.tick();
+            tx.execute(
+                "UPDATE pages SET is_deleted = 1, deleted_at = ?1, updated_at = ?1, hlc = ?2 WHERE id = ?3",
+                params![now, hlc, id],
+            )
+            .map_err(map_sql_err)?;
 
-            Ok(ids)
-        })
+            let tombstone = serde_json::json!({
+                "id": id,
+                "is_deleted": true,
+                "deleted_at": now,
+                "updated_at": now,
+                "hlc": hlc,
+            });
+            crate::databases::sync::set_page_deleted(
+                tx, id, true, now, &hlc, hlc_clock.device_id(),
+            )?;
+            insert_sync_op(
+                tx,
+                &hlc,
+                hlc_clock.device_id(),
+                "page",
+                id,
+                "delete",
+                Some(&meta.hlc),
+                &tombstone.to_string(),
+                now,
+            )?;
+        }
+
+        Ok(ids)
     }
 
     /// Restore a trashed page (and its trashed descendants).
@@ -538,6 +547,9 @@ impl VaultDb {
                 }
 
                 let updated = load_page_meta_in_conn(tx, id)?;
+                crate::databases::sync::set_page_deleted(
+                    tx, id, false, now, &hlc, hlc_clock.device_id(),
+                )?;
                 upsert_fts_entry(tx, id, id, ENTITY_PAGE_TITLE, &updated.title)?;
                 let payload_json = serde_json::to_string(&updated)?;
                 insert_sync_op(
@@ -659,6 +671,10 @@ impl VaultDb {
                 .map_err(map_sql_err)?;
                 tx.execute("DELETE FROM page_tags WHERE page_id = ?1", params![pid])
                     .map_err(map_sql_err)?;
+                tx.execute("DELETE FROM workspace_kv WHERE key = 'page_tags:' || ?1", [pid])
+                    .map_err(map_sql_err)?;
+                tx.execute("DELETE FROM database_rows WHERE page_id = ?1", [pid])
+                    .map_err(map_sql_err)?;
                 tx.execute("DELETE FROM page_snapshots WHERE page_id = ?1", params![pid])
                     .map_err(map_sql_err)?;
                 tx.execute("DELETE FROM attachments WHERE page_id = ?1", params![pid])
@@ -758,6 +774,16 @@ fn clone_template_blocks(
     now: i64,
 ) -> AppResult<()> {
     let source_blocks = load_page_blocks_in_conn(tx, template_id)?;
+    clone_blocks(tx, source_blocks, target_page_id, hlc_clock, now)
+}
+
+pub(crate) fn clone_blocks(
+    tx: &Transaction<'_>,
+    source_blocks: Vec<BlockRecord>,
+    target_page_id: &str,
+    hlc_clock: &HlcClock,
+    now: i64,
+) -> AppResult<()> {
     if source_blocks.is_empty() {
         return Ok(());
     }

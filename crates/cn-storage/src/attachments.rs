@@ -67,7 +67,7 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn row_to_attachment_meta(
+pub(crate) fn row_to_attachment_meta(
     workspace_id: &str,
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<AttachmentMeta> {

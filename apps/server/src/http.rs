@@ -238,6 +238,7 @@ fn error(err: AppError) -> Response {
         ),
         AppError::LockoutCooldown { .. } => (StatusCode::TOO_MANY_REQUESTS, err),
         AppError::NotFound(_) => (StatusCode::NOT_FOUND, err),
+        AppError::BlockConflict => (StatusCode::CONFLICT, err),
         AppError::ClientLocked { .. } | AppError::WorkspaceLocked { .. } => {
             (StatusCode::LOCKED, err)
         }

@@ -13,6 +13,12 @@ export interface SelectOption {
 }
 
 export interface FieldOptions {
+  targetDatabaseId?: string;
+  relationFieldId?: string;
+  sourceFieldId?: string;
+  rollup?: "count" | "sum" | "avg" | "min" | "max";
+  formula?: string;
+  automation?: { targetFieldId: string; checked: boolean; value: string };
   choices?: SelectOption[];
   options?: SelectOption[];
   format?: string;
@@ -50,6 +56,7 @@ export interface ViewConfig {
   sorts?: ViewSortRule[];
   groupByFieldId?: string | null;
   dateFieldId?: string | null;
+  endDateFieldId?: string | null;
   hiddenFieldIds?: string[];
   aggregations?: Record<string, AggregationType>;
 }
@@ -84,6 +91,9 @@ export const FIELD_TYPE_META: Record<DatabaseFieldType, { label: string; icon: s
   created_time: { label: "创建时间", icon: "🕒" },
   updated_time: { label: "更新时间", icon: "↻" },
   auto_id: { label: "自动编号", icon: "ID" },
+  relation: { label: "关联记录", icon: "⇄" },
+  rollup: { label: "关联汇总", icon: "Σ" },
+  formula: { label: "公式", icon: "ƒ" },
 };
 
 export const VIEW_TYPE_META: Record<DatabaseViewType, { label: string; icon: string }> = {
@@ -92,6 +102,7 @@ export const VIEW_TYPE_META: Record<DatabaseViewType, { label: string; icon: str
   calendar: { label: "日历", icon: "📅" },
   gallery: { label: "画廊", icon: "▦" },
   list: { label: "列表", icon: "≡" },
+  timeline: { label: "时间轴", icon: "↦" },
 };
 
 export function parseFieldOptions(field: DatabaseFieldDef): FieldOptions {
@@ -128,6 +139,11 @@ export function parseViewConfig(view: DatabaseViewDef | null): ViewConfig {
   }
 }
 
+export function autoIdLabel(row: DatabaseRowItem, prefix: string) {
+  const number = `${prefix || "REC"}-${row.auto_id}`;
+  return row.auto_id_suffix ? number + "·" + row.auto_id_suffix : number;
+}
+
 export function getCellRawValue(
   row: DatabaseRowItem,
   field: DatabaseFieldDef,
@@ -142,7 +158,7 @@ export function getCellRawValue(
     case "updated_time":
       return row.updated_at;
     case "auto_id":
-      return `${autoIdPrefix || "REC"}-${row.auto_id}`;
+      return autoIdLabel(row, autoIdPrefix);
     default: {
       const map = values ?? parseRowValues(row);
       return map[field.id];
@@ -225,7 +241,7 @@ export function applyFiltersAndSorts(
       const hay = [
         row.title,
         row.icon ?? "",
-        `${autoIdPrefix}-${row.auto_id}`,
+        autoIdLabel(row, autoIdPrefix),
         ...Object.values(vals).map((v) => (Array.isArray(v) ? v.join(" ") : String(v ?? ""))),
       ]
         .join(" ")
@@ -255,10 +271,10 @@ export function applyFiltersAndSorts(
         const va = getCellRawValue(a, field, undefined, autoIdPrefix);
         const vb = getCellRawValue(b, field, undefined, autoIdPrefix);
         let cmp = 0;
-        if (field.field_type === "number" || field.field_type === "created_time" || field.field_type === "updated_time") {
+        if (["number", "formula", "rollup", "created_time", "updated_time"].includes(field.field_type)) {
           const na = Number(va ?? 0);
           const nb = Number(vb ?? 0);
-          cmp = na - nb;
+          cmp = (Number.isFinite(na) ? na : 0) - (Number.isFinite(nb) ? nb : 0);
         } else if (field.field_type === "checkbox") {
           cmp = Number(Boolean(va)) - Number(Boolean(vb));
         } else {

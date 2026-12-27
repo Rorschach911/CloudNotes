@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use rusqlite::{params, OptionalExtension, Transaction};
 
@@ -13,6 +13,49 @@ use crate::db::{insert_sync_op, map_sql_err, VaultDb};
 use crate::pages::load_page_meta_in_conn;
 
 const ZSTD_LEVEL: i32 = 3;
+
+// Preserve the pre-edit state at most once per five minutes. Manual, restore
+// and conflict snapshots are never candidates for automatic pruning.
+pub(crate) fn auto_snapshot_if_due(tx: &Transaction<'_>, page: &str, now: i64) -> AppResult<()> {
+    let due: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM blocks WHERE page_id=?1 AND is_deleted=0)
+         AND NOT EXISTS(SELECT 1 FROM page_snapshots WHERE page_id=?1 AND created_at>=?2)",
+            params![page, now - 300_000],
+            |r| r.get(0),
+        )
+        .map_err(map_sql_err)?;
+    if due {
+        create_page_snapshot_in_tx(tx, page, "auto")?;
+        tx.execute(
+            "DELETE FROM page_snapshots WHERE rowid IN
+             (SELECT rowid FROM page_snapshots WHERE page_id=?1 AND snapshot_reason='auto'
+              ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 100)",
+            params![page],
+        )
+        .map_err(map_sql_err)?;
+    }
+    Ok(())
+}
+
+fn read_snapshot(conn: &rusqlite::Connection, id: &str) -> AppResult<(String, Vec<BlockRecord>)> {
+    let (page, compressed): (String, Vec<u8>) = conn
+        .query_row(
+            "SELECT page_id, blocks_zstd FROM page_snapshots WHERE id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(map_sql_err)?
+        .ok_or_else(|| AppError::NotFound(format!("snapshot '{id}' not found")))?;
+    let raw = zstd::decode_all(compressed.as_slice())
+        .map_err(|e| AppError::StorageError(format!("zstd decompress failed: {e}")))?;
+    let blocks: Vec<BlockRecord> = serde_json::from_slice(&raw)?;
+    if blocks.iter().any(|b| b.page_id != page) {
+        return Err(AppError::StorageError("快照页面不匹配".into()));
+    }
+    Ok((page, blocks))
+}
 
 pub(crate) fn create_page_snapshot_in_tx(
     tx: &Transaction<'_>,
@@ -48,6 +91,72 @@ pub(crate) fn create_page_snapshot_in_tx(
 }
 
 impl VaultDb {
+    /// A history copy has its own block and attachment ids. Retain references to
+    /// the same encrypted blobs so purging the source cannot orphan the copy.
+    pub fn copy_snapshot(
+        &self,
+        page_id: &str,
+        id: &str,
+        clock: &HlcClock,
+    ) -> AppResult<cn_core::PageMeta> {
+        self.with_tx(|tx| {
+            let (source, mut blocks) = read_snapshot(tx, id)?;
+            if source != page_id {
+                return Err(AppError::NotFound("快照不属于此页面".into()));
+            }
+            let page = load_page_meta_in_conn(tx, page_id)?;
+            let copy = Self::create_page_in_tx(tx, &cn_core::CreatePageInput {
+                workspace_id: self.workspace_id().to_owned(), parent_id: page.parent_id,
+                after_page_id: Some(source.clone()), node_type: cn_core::NodeType::Document,
+                title: format!("{} · 历史副本", page.title), icon: page.icon,
+                template_id: None, is_template: None,
+            }, clock)?;
+            let now = now_ms();
+            for att in crate::attachments::load_page_attachments_in_conn(tx, self.workspace_id(), &source)? {
+                let new = new_id();
+                let mut used = false;
+                for block in &mut blocks {
+                    for field in [&mut block.props_json, &mut block.content_json] {
+                        if field.contains(&att.id) || field.contains(&att.blob_id) {
+                            *field = field.replace(&att.id, &new);
+                            used = true;
+                        }
+                    }
+                }
+                if !used { continue; }
+                let hlc = clock.tick();
+                tx.execute(
+                    "INSERT INTO attachments (id,page_id,block_id,blob_id,thumb_blob_id,original_name,
+                       mime_type,size_bytes,sha256_plain,meta_json,is_deleted,created_at,hlc)
+                     SELECT ?1,?2,NULL,blob_id,thumb_blob_id,original_name,mime_type,size_bytes,
+                       sha256_plain,meta_json,0,?3,?4 FROM attachments WHERE id=?5",
+                    params![new, copy.id, now, hlc, att.id],
+                ).map_err(map_sql_err)?;
+                upsert_fts_entry(tx, &new, &copy.id, cn_search::ENTITY_ATTACHMENT_NAME, &att.original_name)?;
+                let mut payload = serde_json::to_value(att)?;
+                payload["id"] = new.clone().into();
+                payload["page_id"] = copy.id.clone().into();
+                payload["block_id"] = serde_json::Value::Null;
+                payload["created_at"] = now.into();
+                payload["hlc"] = hlc.clone().into();
+                payload["is_deleted"] = false.into();
+                insert_sync_op(tx, &hlc, clock.device_id(), "attachment", &new, "upsert", None, &payload.to_string(), now)?;
+            }
+            crate::pages::clone_blocks(tx, blocks, &copy.id, clock, now)?;
+            Ok(copy)
+        })
+    }
+
+    pub fn get_snapshot_blocks(&self, page_id: &str, id: &str) -> AppResult<Vec<BlockRecord>> {
+        self.with_conn(|conn| {
+            let (page, blocks) = read_snapshot(conn, id)?;
+            if page != page_id {
+                return Err(AppError::NotFound("快照不属于此页面".into()));
+            }
+            Ok(blocks)
+        })
+    }
+
     /// Capture a Zstd-compressed local history snapshot of a page's active block tree.
     /// `reason` is typically `'auto'`, `'manual'`, or `'conflict_backup'`.
     pub fn create_page_snapshot(&self, page_id: &str, reason: &str) -> AppResult<PageSnapshotMeta> {
@@ -63,7 +172,7 @@ impl VaultDb {
                     SELECT id, page_id, snapshot_reason, block_count, created_at
                     FROM page_snapshots
                     WHERE page_id = ?1
-                    ORDER BY created_at DESC
+                    ORDER BY created_at DESC, rowid DESC
                     "#,
                 )
                 .map_err(map_sql_err)?;
@@ -93,27 +202,57 @@ impl VaultDb {
         snapshot_id: &str,
         hlc_clock: &HlcClock,
     ) -> AppResult<PageBlocksResponse> {
-        let page_id = self.with_tx(|tx| {
-            let (page_id, compressed): (String, Vec<u8>) = tx
-                .query_row(
-                    "SELECT page_id, blocks_zstd FROM page_snapshots WHERE id = ?1",
-                    params![snapshot_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(map_sql_err)?
-                .ok_or_else(|| AppError::NotFound(format!("snapshot '{snapshot_id}' not found")))?;
+        self.restore_snapshot(snapshot_id, None, hlc_clock)
+    }
 
-            let _ = load_page_meta_in_conn(tx, &page_id)?;
-            let decompressed = zstd::decode_all(compressed.as_slice())
-                .map_err(|e| AppError::StorageError(format!("zstd decompress failed: {e}")))?;
-            let snapshot_blocks: Vec<BlockRecord> = serde_json::from_slice(&decompressed)?;
+    /// Require the exact live block set shown to the user. A remote insertion
+    /// can have an older HLC than the page's maximum, so checking only the
+    /// maximum could silently delete a newly synced paragraph.
+    pub fn restore_checked_page_snapshot(
+        &self,
+        page_id: &str,
+        snapshot_id: &str,
+        expected_hlcs: &BTreeMap<String, String>,
+        hlc_clock: &HlcClock,
+    ) -> AppResult<PageBlocksResponse> {
+        self.restore_snapshot(snapshot_id, Some((page_id, expected_hlcs)), hlc_clock)
+    }
+
+    fn restore_snapshot(
+        &self,
+        snapshot_id: &str,
+        preview: Option<(&str, &BTreeMap<String, String>)>,
+        hlc_clock: &HlcClock,
+    ) -> AppResult<PageBlocksResponse> {
+        let page_id = self.with_tx(|tx| {
+            let (page_id, snapshot_blocks) = read_snapshot(tx, snapshot_id)?;
+            let current_blocks = load_page_blocks_in_conn(tx, &page_id)?;
+            if let Some((requested, versions)) = preview {
+                if requested != page_id || load_page_meta_in_conn(tx, &page_id)?.is_deleted {
+                    return Err(AppError::NotFound("快照不属于当前页面或页面已删除".into()));
+                }
+                if current_blocks.len() != versions.len()
+                    || current_blocks.iter().any(|b| versions.get(&b.id) != Some(&b.hlc))
+                {
+                    return Err(AppError::BlockConflict);
+                }
+            }
+            create_page_snapshot_in_tx(tx, &page_id, "before_restore")?;
+            let revision: Option<String> = tx
+                .query_row(
+                    "SELECT max(hlc) FROM blocks WHERE page_id=?1",
+                    [&page_id],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            if let Some(hlc) = revision {
+                hlc_clock.observe(&hlc);
+            }
             let keep_ids: HashSet<String> = snapshot_blocks.iter().map(|b| b.id.clone()).collect();
 
             let now = now_ms();
 
             // Soft-delete current blocks that are not in the restored snapshot
-            let current_blocks = load_page_blocks_in_conn(tx, &page_id)?;
             for cur in current_blocks {
                 if !keep_ids.contains(&cur.id) {
                     let hlc = hlc_clock.tick();
@@ -153,6 +292,9 @@ impl VaultDb {
             // Upsert every block from the snapshot
             for mut b in snapshot_blocks {
                 let existing = load_block_by_id(tx, &b.id)?;
+                if existing.as_ref().is_some_and(|old| old.page_id != page_id) {
+                    return Err(AppError::BlockConflict);
+                }
                 let base_hlc = existing.as_ref().map(|e| e.hlc.clone());
                 let hlc = hlc_clock.tick();
 

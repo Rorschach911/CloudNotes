@@ -96,6 +96,9 @@ export const CalloutBlock = Node.create({
 
   addAttributes() {
     return {
+      // Keep recovery metadata in the encrypted document only. Do not
+      // export a hidden copy of note content to HTML or the clipboard.
+      conflict: { default: null, rendered: false },
       icon: {
         default: "💡",
         parseHTML: (el) => el.getAttribute("data-icon") || "💡",

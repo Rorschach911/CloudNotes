@@ -1,4 +1,4 @@
-// Build the same self-contained APK for both modes. Only the signing key differs.
+// Ship self-contained APKs with separate application IDs and signing identities.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import {
@@ -15,11 +15,31 @@ const sourceRoot = resolve(dirname(script), "..");
 const abis = new Map([
   ["aarch64", "arm64-v8a"], ["armv7", "armeabi-v7a"], ["i686", "x86"], ["x86_64", "x86_64"],
 ]);
-const usage = "node scripts/android-apk.mjs [--mode debug|release] [--targets aarch64,armv7,i686,x86_64] [--out-dir target/mobile/android]";
+const usage = "node scripts/android-apk.mjs [--mode debug|release] [--version-code N] [--targets aarch64,armv7,i686,x86_64] [--out-dir target/mobile/android]";
+
+function versionCode(raw, allowZero = false) {
+  if (!/^(0|[1-9]\d*)$/.test(raw) || Number(raw) > 2100000000 || (!allowZero && Number(raw) === 0)) {
+    throw new Error("Invalid Android versionCode.");
+  }
+  return Number(raw);
+}
+
+export function releaseVersion(version, override, previous) {
+  const parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+  if (!parts || Number(parts[2]) >= 1000 || Number(parts[3]) >= 1000) {
+    throw new Error("Use a stable major.minor.patch version with minor and patch below 1000.");
+  }
+  const code = versionCode(override ?? Number(parts[1]) * 1000000 + Number(parts[2]) * 1000 + Number(parts[3]));
+  if (previous != null && code <= versionCode(previous, true)) {
+    throw new Error("Android versionCode must increase over the previous release.");
+  }
+  return code;
+}
 
 export function options(args) {
   const { values } = parseArgs({ args, options: {
     mode: { type: "string", default: "debug" },
+    "version-code": { type: "string" },
     targets: { type: "string", default: "aarch64" },
     "out-dir": { type: "string", default: "target/mobile/android" },
   } });
@@ -28,7 +48,7 @@ export function options(args) {
       || targets.some((target) => !abis.has(target)) || new Set(targets).size !== targets.length) {
     throw new Error(usage);
   }
-  return { mode: values.mode, targets, out: resolve(values["out-dir"]) };
+  return { mode: values.mode, targets, versionCode: values["version-code"], out: resolve(values["out-dir"]) };
 }
 
 function signingKey(mode, env) {
@@ -84,9 +104,13 @@ function run(executable, args, env, showLog = false) {
   return result.stdout;
 }
 
-export function checkApk({ metadata, files, certificates, expectedCertificate }, { mode, targets }, identifier) {
+export function checkApk({ metadata, files, certificates, expectedCertificate }, { mode, targets, versionCode, version, fingerprint }, identifier) {
   if (!metadata.includes("package: name='" + identifier + "'") || !metadata.includes("android.permission.INTERNET")
       || metadata.includes("application-debuggable")) throw new Error("Unexpected Android package ID, network permission or debug mode.");
+  if ((versionCode != null && !metadata.includes("versionCode='" + versionCode + "'"))
+      || (version != null && !metadata.includes("versionName='" + version + "'"))) {
+    throw new Error("Packaged Android version does not match the requested version.");
+  }
   const libraries = [...files.matchAll(/^lib\/([^/]+)\/libcloudnotes_tauri_lib\.so\r?$/gm)].map((match) => match[1]);
   if (libraries.length !== targets.length || !targets.every((target) => libraries.includes(abis.get(target)))) {
     throw new Error("APK does not contain the selected native architectures.");
@@ -95,6 +119,9 @@ export function checkApk({ metadata, files, certificates, expectedCertificate },
   const pems = certificates.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || [];
   if (pems.length !== 1) throw new Error("Expected exactly one verified APK signing certificate.");
   const signer = new X509Certificate(pems[0]);
+  if (fingerprint != null && signer.fingerprint256.replaceAll(":", "") !== fingerprint.replaceAll(":", "").toUpperCase()) {
+    throw new Error("Release certificate differs from the installed app's pinned signing identity.");
+  }
   if (!signer.raw.equals(new X509Certificate(expectedCertificate).raw)) {
     throw new Error("APK signer does not match the selected keystore entry.");
   }
@@ -110,9 +137,16 @@ export function build(options, env = process.env, root = sourceRoot, exec = run)
   const tools = toolchain(env);
   const tauri = join(root, "apps/cloudnotes/src-tauri");
   const config = JSON.parse(readFileSync(join(tauri, "tauri.conf.json"), "utf8"));
+  const versionCode = releaseVersion(config.version, options.versionCode ?? config.bundle?.android?.versionCode,
+    mode === "release" ? env.ANDROID_PREVIOUS_VERSION_CODE : undefined);
+  const fingerprint = mode === "release" ? env.ANDROID_SIGNER_SHA256 : undefined;
+  if (fingerprint != null && !/^[a-f0-9]{64}$/i.test(fingerprint.replaceAll(":", ""))) {
+    throw new Error("Invalid ANDROID_SIGNER_SHA256.");
+  }
   const clean = Object.fromEntries(Object.entries(env).filter(([name]) =>
     !/^(ANDROID_KEY|TAURI_SIGNING_|GITHUB_TOKEN$|GH_TOKEN$)/i.test(name)));
   clean.ANDROID_HOME ||= env.ANDROID_SDK_ROOT;
+  clean.CLOUDNOTES_TEST_APK = mode === "debug" ? "1" : "0";
   // Tauri's universal flavor packages just the requested --target list. Keep
   // existing artifacts out of the candidate set, even on incremental builds.
   const release = join(tauri, "gen/android/app/build/outputs/apk/universal/release");
@@ -126,7 +160,7 @@ export function build(options, env = process.env, root = sourceRoot, exec = run)
   });
   const work = mkdtempSync(join(tmpdir(), "cloudnotes-apk-"));
   try {
-    const flags = ["--config", JSON.stringify({ build: { devUrl: null } }), "--apk", "--target", ...targets];
+    const flags = ["--config", JSON.stringify({ build: { devUrl: null }, bundle: { android: { versionCode } } }), "--apk", "--target", ...targets];
     exec(process.execPath, [join(tauri, "mobile-bridges/native.mjs"), "android", "build", ...flags], clean, true);
     const unsigned = fresh();
     if (unsigned.length !== 1) throw new Error("Expected one newly built unsigned universal APK. Clean the generated Android Gradle build and retry.");
@@ -150,9 +184,11 @@ export function build(options, env = process.env, root = sourceRoot, exec = run)
     exec(tools.align, ["-c", "-P", "16", "4", signed], clean);
     const metadata = exec(tools.aapt, ["dump", "badging", signed], clean);
     const files = exec(tools.jar, ["tf", signed], clean);
-    checkApk({ metadata, files, certificates, expectedCertificate }, options, config.identifier);
+    const identifier = config.identifier + (mode === "debug" ? ".testing" : "");
+    checkApk({ metadata, files, certificates, expectedCertificate },
+      { ...options, versionCode, version: config.version, fingerprint }, identifier);
 
-    const name = "CloudNotes-" + config.version + "-android-" + targets.join("-") + "-" + mode + ".apk";
+    const name = "CloudNotes-" + config.version + "-" + versionCode + "-android-" + targets.join("-") + "-" + mode + ".apk";
     const digest = createHash("sha256").update(readFileSync(signed)).digest("hex");
     mkdirSync(out, { recursive: true });
     const staging = mkdtempSync(join(out, ".verified-"));

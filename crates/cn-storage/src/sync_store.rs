@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use cn_core::{
-    new_id, now_ms, AppError, AppResult, BlockRecord, HlcClock, HlcTimestamp, PageMeta,
+    now_ms, AppError, AppResult, BlockRecord, HlcClock, HlcTimestamp, PageMeta,
     SyncConflictInfo,
 };
 use cn_search::{
@@ -12,7 +12,6 @@ use cn_search::{
 
 use crate::blocks::{load_block_by_id, rebuild_block_links};
 use crate::db::{insert_sync_op, map_sql_err, VaultDb};
-use crate::fractional::key_between;
 use crate::snapshots::create_page_snapshot_in_tx;
 
 /// Row representation of `sync_ops` (DESIGN-02 §2.4).
@@ -150,28 +149,30 @@ impl VaultDb {
 
     /// List all known remote device cursors.
     pub fn list_sync_cursors(&self) -> AppResult<Vec<SyncCursorRecord>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT remote_device_id, last_pack_seq, last_pack_hlc, updated_at FROM sync_cursors ORDER BY remote_device_id ASC",
-                )
-                .map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok(SyncCursorRecord {
-                        remote_device_id: r.get(0)?,
-                        last_pack_seq: r.get(1)?,
-                        last_pack_hlc: r.get(2)?,
-                        updated_at: r.get(3)?,
-                    })
+        self.with_conn(Self::sync_cursors_in_conn)
+    }
+
+    pub fn sync_cursors_in_conn(conn: &rusqlite::Connection) -> AppResult<Vec<SyncCursorRecord>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT remote_device_id, last_pack_seq, last_pack_hlc, updated_at FROM sync_cursors ORDER BY remote_device_id ASC",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SyncCursorRecord {
+                    remote_device_id: r.get(0)?,
+                    last_pack_seq: r.get(1)?,
+                    last_pack_hlc: r.get(2)?,
+                    updated_at: r.get(3)?,
                 })
-                .map_err(map_sql_err)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(map_sql_err)?);
-            }
-            Ok(out)
-        })
+            })
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_sql_err)?);
+        }
+        Ok(out)
     }
 
     /// Upsert a remote device's sync cursor.
@@ -196,6 +197,35 @@ impl VaultDb {
         self.with_tx(|tx| apply_remote_op_in_tx(tx, op, hlc_clock))
     }
 
+    /// The live callouts are authoritative, including conflicts pulled by
+    /// background sync and unresolved copies surviving multiple sync cycles.
+    pub fn list_sync_conflicts(&self) -> AppResult<Vec<SyncConflictInfo>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT b.id,b.page_id,b.props_json,b.created_at FROM blocks b
+                 JOIN pages p ON p.id=b.page_id WHERE b.block_type='callout'
+                 AND b.is_deleted=0 AND p.is_deleted=0 AND instr(b.props_json,'conflictOf')>0
+                 ORDER BY b.created_at DESC, b.id"
+            ).map_err(map_sql_err)?;
+            let mut rows = stmt.query([]).map_err(map_sql_err)?;
+            let mut result = Vec::new();
+            while let Some(row) = rows.next().map_err(map_sql_err)? {
+                let json: String = row.get(2).map_err(map_sql_err)?;
+                let Ok(props) = serde_json::from_str::<Value>(&json) else { continue };
+                let Some(id) = props["conflictOf"].as_str() else { continue };
+                result.push(SyncConflictInfo {
+                    page_id: row.get(1).map_err(map_sql_err)?,
+                    block_id: id.to_string(),
+                    conflict_block_id: row.get(0).map_err(map_sql_err)?,
+                    source_device_id: props["sourceDeviceId"].as_str().unwrap_or_default().to_owned(),
+                    detected_at: row.get(3).map_err(map_sql_err)?,
+                    summary: "并发编辑副本".into(),
+                });
+            }
+            Ok(result)
+        })
+    }
+
     /// Atomically apply all ops from a remote delta pack and advance that remote device's cursor.
     pub fn apply_remote_batch(
         &self,
@@ -206,12 +236,47 @@ impl VaultDb {
         hlc_clock: &HlcClock,
     ) -> AppResult<Vec<ApplyRemoteOpOutcome>> {
         self.with_tx(|tx| {
+            let last_seq: i64 = tx.query_row(
+                "SELECT last_pack_seq FROM sync_cursors WHERE remote_device_id=?1",
+                params![remote_device_id], |r| r.get(0),
+            ).optional().map_err(map_sql_err)?.unwrap_or(0);
+            if pack_seq <= last_seq { return Ok(Vec::new()); }
+            if last_seq.checked_add(1) != Some(pack_seq) {
+                return Err(AppError::SyncTransportError("同步包序号不连续".into()));
+            }
             let mut outcomes = Vec::with_capacity(ops.len());
             for op in ops {
                 outcomes.push(apply_remote_op_in_tx(tx, op, hlc_clock)?);
             }
             upsert_sync_cursor_in_tx(tx, remote_device_id, pack_seq, pack_hlc)?;
             Ok(outcomes)
+        })
+    }
+
+    /// A snapshot can contain dependent records from multiple devices. Never
+    /// publish a half-restored table or advance any cursor if one record fails.
+    pub fn apply_remote_snapshot(
+        &self,
+        ops: &[SyncOpRecord],
+        cursors: &[SyncCursorRecord],
+        device_id: &str,
+        clock: &HlcClock,
+    ) -> AppResult<u64> {
+        self.with_tx(|tx| {
+            let mut applied = 0;
+            for op in ops {
+                if apply_remote_op_in_tx(tx, op, clock)?.applied {
+                    applied += 1;
+                }
+            }
+            for cursor in cursors {
+                if cursor.remote_device_id != device_id {
+                    upsert_sync_cursor_in_tx(
+                        tx, &cursor.remote_device_id, cursor.last_pack_seq, &cursor.last_pack_hlc,
+                    )?;
+                }
+            }
+            Ok(applied)
         })
     }
 }
@@ -231,6 +296,7 @@ fn upsert_sync_cursor_in_tx(
             last_pack_seq = excluded.last_pack_seq,
             last_pack_hlc = excluded.last_pack_hlc,
             updated_at = excluded.updated_at
+        WHERE excluded.last_pack_seq >= sync_cursors.last_pack_seq
         "#,
         params![remote_device_id, last_pack_seq, last_pack_hlc, now],
     )
@@ -248,6 +314,7 @@ fn apply_remote_op_in_tx(
 
     match op.entity_type.as_str() {
         "page" => apply_remote_page_op(tx, op),
+        "database" | "database_field" | "database_view" | "database_row" => crate::databases::sync::apply(tx, op),
         "block" => apply_remote_block_op(tx, op, hlc_clock),
         "attachment" => apply_remote_attachment_op(tx, op),
         "tag" => apply_remote_tag_op(tx, op),
@@ -428,19 +495,27 @@ fn apply_remote_block_op(
     let mut conflict_info: Option<SyncConflictInfo> = None;
 
     if let Some(local_block) = local {
+        // A second peer can discover the same conflict after its copy has
+        // already been resolved. Do not resurrect that original warning.
+        if local_block.is_deleted && remote.id.starts_with("conflict-")
+            && op.base_hlc.is_none() && local_block.hlc >= op.hlc {
+            return Ok(ApplyRemoteOpOutcome { applied: false, conflict: None, affected_page_id: None });
+        }
         let local_dev = HlcTimestamp::parse(&local_block.hlc)
             .map(|h| h.device_id)
             .unwrap_or_default();
         let base_matches = op.base_hlc.as_deref() == Some(local_block.hlc.as_str());
         let content_differs = !local_block.is_deleted
             && (local_block.plain_text != remote.plain_text
-                || local_block.content_json != remote.content_json);
+                || local_block.content_json != remote.content_json
+                || local_block.block_type != remote.block_type
+                || local_block.props_json != remote.props_json);
 
         let is_conflict = !base_matches && local_dev != op.device_id && content_differs;
 
         if is_conflict {
             // 1. Preserve a conflict backup snapshot before modifying
-            let _ = create_page_snapshot_in_tx(tx, &remote.page_id, "conflict_backup");
+            create_page_snapshot_in_tx(tx, &remote.page_id, "conflict_backup")?;
 
             // 2. Deterministic winner by HLC lexicographical order
             let remote_wins = op.hlc > local_block.hlc;
@@ -454,33 +529,23 @@ fn apply_remote_block_op(
                 write_block_row(tx, winner, &op.hlc, now)?;
             }
 
-            // 3. Insert a conflict-preserving callout block immediately below the winning block
-            let next_order: Option<String> = match &winner.parent_id {
-                Some(pid) => tx
-                    .query_row(
-                        "SELECT order_key FROM blocks WHERE page_id = ?1 AND parent_id = ?2 AND is_deleted = 0 AND order_key > ?3 ORDER BY order_key ASC LIMIT 1",
-                        params![winner.page_id, pid, winner.order_key],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(map_sql_err)?,
-                None => tx
-                    .query_row(
-                        "SELECT order_key FROM blocks WHERE page_id = ?1 AND parent_id IS NULL AND is_deleted = 0 AND order_key > ?2 ORDER BY order_key ASC LIMIT 1",
-                        params![winner.page_id, winner.order_key],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(map_sql_err)?,
-            };
-
-            let conflict_order = key_between(
-                Some(&winner.order_key),
-                next_order.as_deref(),
-                hlc_clock.device_id(),
-            );
-            let conflict_block_id = new_id();
-            let conflict_hlc = hlc_clock.tick();
+            // Different observers can meet different winners or have different
+            // next siblings. Derive the warning solely from the displaced version.
+            use sha2::{Digest, Sha256};
+            let identity = serde_json::to_vec(&(&loser.id, &loser.hlc))?;
+            let conflict_block_id = format!("conflict-{:x}", Sha256::digest(identity));
+            if load_block_by_id(tx, &conflict_block_id)?.is_some() {
+                return Ok(ApplyRemoteOpOutcome {
+                    applied: remote_wins, conflict: None, affected_page_id: Some(winner.page_id.clone()),
+                });
+            }
+            let conflict_hlc = loser.hlc.clone();
+            let conflict_order = format!("{}V{}V", loser.order_key, &conflict_block_id[9..17]);
+            let mut source = loser.clone();
+            let timestamp = HlcTimestamp::parse(&loser.hlc);
+            let loser_device = timestamp.as_ref().map(|t| t.device_id.as_str()).unwrap_or(loser_device);
+            source.updated_at = timestamp.as_ref().map(|t| t.physical_ms as i64).unwrap_or(0);
+            source.created_at = source.updated_at;
             let summary = format!("Conflict copy from device {loser_device}");
             let conflict_plain = format!("⚠️ {summary}: {}", loser.plain_text);
             let conflict_props = serde_json::json!({
@@ -489,6 +554,7 @@ fn apply_remote_block_op(
                 "conflictOf": winner.id,
                 "sourceDeviceId": loser_device,
                 "sourceHlc": loser.hlc,
+                "sourceBlock": source,
             })
             .to_string();
             let conflict_content = serde_json::json!([
@@ -499,7 +565,7 @@ fn apply_remote_block_op(
             let conflict_block = BlockRecord {
                 id: conflict_block_id.clone(),
                 page_id: winner.page_id.clone(),
-                parent_id: winner.parent_id.clone(),
+                parent_id: loser.parent_id.clone(),
                 order_key: conflict_order,
                 block_type: "callout".to_string(),
                 props_json: conflict_props,
@@ -821,6 +887,11 @@ fn apply_remote_kv_op(
     tx: &Transaction<'_>,
     op: &SyncOpRecord,
 ) -> AppResult<ApplyRemoteOpOutcome> {
+    if op.entity_id.starts_with("local.") || op.entity_id.ends_with(".local") || op.hlc == "local" {
+        return Ok(ApplyRemoteOpOutcome {
+            applied: false, conflict: None, affected_page_id: None,
+        });
+    }
     let existing_hlc: Option<String> = tx
         .query_row(
             "SELECT hlc FROM workspace_kv WHERE key = ?1",
@@ -844,7 +915,8 @@ fn apply_remote_kv_op(
     let now = now_ms();
 
     // Handle synchronized page_tags updates encoded via kv key `page_tags:<page_id>`
-    if let Some(page_id) = op.entity_id.strip_prefix("page_tags:") {
+    let tagged_page = op.entity_id.strip_prefix("page_tags:");
+    if let Some(page_id) = tagged_page {
         if let Some(tag_ids) = payload.get("tag_ids").and_then(|v| v.as_array()) {
             tx.execute("DELETE FROM page_tags WHERE page_id = ?1", params![page_id])
                 .map_err(map_sql_err)?;
@@ -855,11 +927,6 @@ fn apply_remote_kv_op(
                 )
                 .map_err(map_sql_err)?;
             }
-            return Ok(ApplyRemoteOpOutcome {
-                applied: true,
-                conflict: None,
-                affected_page_id: Some(page_id.to_string()),
-            });
         }
     }
 
@@ -889,6 +956,6 @@ fn apply_remote_kv_op(
     Ok(ApplyRemoteOpOutcome {
         applied: true,
         conflict: None,
-        affected_page_id: None,
+        affected_page_id: tagged_page.map(str::to_owned),
     })
 }

@@ -1,13 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 import { rootCertificates } from "node:tls";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { build, options, checkApk } from "./android-apk.mjs";
+import { build, options, checkApk, releaseVersion } from "./android-apk.mjs";
 
-const metadata = "package: name='app.cloudnotes.desktop' versionCode='1'\nuses-permission: name='android.permission.INTERNET'";
+const metadata = "package: name='app.cloudnotes.desktop' versionCode='1000' versionName='0.1.0'\nuses-permission: name='android.permission.INTERNET'";
 const files = "lib/arm64-v8a/libcloudnotes_tauri_lib.so\nlib/x86_64/libcloudnotes_tauri_lib.so\n";
 // Public certificate fixtures only. No private signing keys are needed for unit tests.
 const debugCert = `-----BEGIN CERTIFICATE-----
@@ -55,6 +55,8 @@ function setup(t, mode = "debug") {
       assert.deepEqual(args.slice(1, 3), ["android", "build"]);
       assert.deepEqual(args.slice(-4), ["--apk", "--target", "aarch64", "x86_64"]);
       assert.equal(JSON.parse(args[args.indexOf("--config") + 1]).build.devUrl, null);
+      assert.equal(JSON.parse(args[args.indexOf("--config") + 1]).bundle.android.versionCode, 1000);
+      assert.equal(child.CLOUDNOTES_TEST_APK, mode === "debug" ? "1" : "0");
       assert.ok(!args.includes("--debug"));
       assert.equal(child.CN_STORE_PASS, undefined);
       write(apk, "unsigned");
@@ -83,7 +85,7 @@ function setup(t, mode = "debug") {
       assert.ok(args.includes("--print-certs-pem"));
       return "Signer information\r\n" + (generated ? debugCert : releaseCert).replaceAll("\n", "\r\n");
     }
-    if (cmd === "aapt") return metadata;
+    if (cmd === "aapt") return mode === "debug" ? metadata.replace("desktop", "desktop.testing") : metadata;
     if (cmd === "jar") return files;
   }
   return { root, env, apk, opts, run, store: () => store };
@@ -156,4 +158,27 @@ test("checks identity, permission, signing mode and all requested native librari
     { certificates: "Signer #1 certificate SHA-256 digest: " + "0".repeat(64) },
     { certificates: "" },
   ]) assert.throws(() => checkApk({ ...valid, ...change }, opts, "app.cloudnotes.desktop"));
+});
+
+test("release codes must increase and fit Android's supported range", () => {
+  assert.equal(releaseVersion("1.2.3", undefined, "1002002"), 1002003);
+  assert.equal(releaseVersion("0.1.0", "1400", "1399"), 1400);
+  for (const value of ["", "01", "0", "3.5", "-1", "1e3", "2100000001"]) {
+    assert.throws(() => releaseVersion("0.1.0", value));
+  }
+  assert.throws(() => releaseVersion("0.1.0", undefined, "1000"));
+  assert.throws(() => releaseVersion("0.1.0", "999", "1000"));
+});
+
+test("release fails closed on signer rotation or incorrect packaged version", (t) => {
+  const { opts, env, root, run } = setup(t, "release");
+  env.ANDROID_PREVIOUS_VERSION_CODE = "999";
+  env.ANDROID_SIGNER_SHA256 = new X509Certificate(rootCertificates[1]).fingerprint256;
+  assert.throws(() => build(opts, env, root, run), /pinned/);
+  assert.ok(!existsSync(opts.out));
+  env.ANDROID_SIGNER_SHA256 = new X509Certificate(releaseCert).fingerprint256;
+  assert.throws(() => build(opts, env, root, (tool, args, child) =>
+    args[0] === "dump" ? metadata.replace("1000", "999") : run(tool, args, child)), /version/);
+  assert.ok(!existsSync(opts.out));
+  build(opts, env, root, run);
 });

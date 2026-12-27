@@ -1,5 +1,9 @@
 //! CloudNotes application service shared by the Tauri and Web hosts.
 
+mod join;
+mod local_backup;
+mod privacy;
+mod restore;
 mod starter;
 mod web_credentials;
 
@@ -142,6 +146,7 @@ pub struct AppCoreService {
     sync_states: RwLock<HashMap<String, SyncStateKind>>,
     cached_recovery_words: RwLock<Option<Zeroizing<String>>>,
     background_config: RwLock<BackgroundRunConfig>,
+    backup_gate: Mutex<()>,
 }
 
 impl AppCoreService {
@@ -206,6 +211,7 @@ impl AppCoreService {
             sync_states: RwLock::new(HashMap::new()),
             cached_recovery_words: RwLock::new(None),
             background_config: RwLock::new(bg_cfg),
+            backup_gate: Mutex::new(()),
         })
     }
 
@@ -251,7 +257,10 @@ impl AppCoreService {
     pub fn on_lock_state_changed(&self, state: LockState) {
         match state {
             LockState::DeepLocked => self.close_all_dbs_and_wipe_temps(),
-            LockState::QuickLocked => self.wipe_external_temps(),
+            LockState::QuickLocked => {
+                self.evict_private_workspaces(None);
+                self.wipe_external_temps();
+            }
             LockState::Unlocked => {}
         }
     }
@@ -741,26 +750,11 @@ impl AppCoreService {
 
     pub fn switch_workspace(&self, workspace_id: &str) -> AppResult<WorkspaceSummary> {
         self.security.require_unlocked()?;
-        let prev_active = self.security.get_security_status().active_workspace_id;
 
         // Require target workspace to be unlocked (will return WorkspaceLocked for locked independent vaults).
         let _ = self.get_or_open_db(workspace_id)?;
 
-        // If switching away from an independent-password workspace, immediately evict its keys & DB handle!
-        if let Some(prev_id) = prev_active {
-            if prev_id != workspace_id {
-                let prev_is_ind = self
-                    .registry
-                    .read()
-                    .get(&prev_id)
-                    .map(|e| e.key_mode == KeyMode::IndependentPassword)
-                    .unwrap_or(false);
-                if prev_is_ind {
-                    self.open_dbs.write().remove(&prev_id);
-                    self.security.evict_workspace_keys(&prev_id);
-                }
-            }
-        }
+        self.evict_private_workspaces(Some(workspace_id));
 
         self.security
             .set_active_workspace_id(Some(workspace_id.to_string()))?;
@@ -779,12 +773,19 @@ impl AppCoreService {
         self.security.require_unlocked()?;
         let meta_path = self.registry.read().vault_meta_path(workspace_id)?;
         let meta = VaultMeta::load(&meta_path)?;
+        if meta.key_mode != KeyMode::IndependentPassword || meta.workspace_id != workspace_id {
+            return Err(AppError::InvalidInput("请选择独立密码工作空间".into()));
+        }
         self.security
             .unlock_independent_workspace(&meta, password)
             .map_err(|_| AppError::InvalidCredentials {
                 remaining_attempts: u8::MAX,
             })?;
-        let _ = self.get_or_open_db(workspace_id)?;
+        if let Err(err) = self.append_private_access(workspace_id, None) {
+            self.security.evict_workspace_keys(workspace_id);
+            self.open_dbs.write().remove(workspace_id);
+            return Err(err);
+        }
         self.workspace_summary(workspace_id)
     }
 
@@ -801,150 +802,51 @@ impl AppCoreService {
     ) -> AppResult<PageMeta> {
         let (src_db, src_keys, src_dir) = self.get_or_open_db(&input.source_workspace_id)?;
         let (dst_db, dst_keys, dst_dir) = self.get_or_open_db(&input.target_workspace_id)?;
-        let src_cipher = CnCryptoBlobCipher::new(src_keys);
-        let dst_cipher = CnCryptoBlobCipher::new(dst_keys);
-
-        let all_src_nodes = src_db.get_page_tree()?;
-        let mut children_map: HashMap<Option<String>, Vec<PageNode>> = HashMap::new();
-        for node in &all_src_nodes {
-            children_map
-                .entry(node.parent_id.clone())
-                .or_default()
-                .push(node.clone());
-        }
-
-        // BFS starting from input.page_id to collect the page and its descendants parent-first.
-        let root_meta = src_db.get_page_meta(&input.page_id)?;
-        if root_meta.is_deleted {
-            return Err(AppError::InvalidInput(
-                "cannot move a deleted page across workspaces".to_string(),
-            ));
-        }
-
-        let mut ordered_src_ids = vec![root_meta.id.clone()];
-        let mut idx = 0;
-        while idx < ordered_src_ids.len() {
-            let pid = ordered_src_ids[idx].clone();
-            idx += 1;
-            if let Some(kids) = children_map.get(&Some(pid)) {
-                for k in kids {
-                    ordered_src_ids.push(k.id.clone());
-                }
-            }
-        }
-
-        let mut page_id_map: HashMap<String, String> = HashMap::new();
-        let mut created_root: Option<PageMeta> = None;
-
-        for src_pid in &ordered_src_ids {
-            let src_meta = src_db.get_page_meta(src_pid)?;
-            let dst_parent_id = if src_pid == &input.page_id {
-                input.target_parent_id.clone()
-            } else {
-                src_meta
-                    .parent_id
-                    .as_ref()
-                    .and_then(|p| page_id_map.get(p).cloned())
-            };
-
-            let created = dst_db.create_page(
-                &CreatePageInput {
-                    workspace_id: input.target_workspace_id.clone(),
-                    parent_id: dst_parent_id,
-                    after_page_id: None,
-                    node_type: src_meta.node_type,
-                    title: src_meta.title.clone(),
-                    icon: src_meta.icon.clone(),
-                    template_id: None,
-                    is_template: Some(src_meta.is_template),
-                },
-                &self.hlc_clock,
-            )?;
-
-            let updated = dst_db.update_page_meta(
-                &UpdatePageMetaInput {
-                    workspace_id: input.target_workspace_id.clone(),
-                    page_id: created.id.clone(),
-                    title: None,
-                    icon: None,
-                    cover_json: src_meta.cover_json.clone().map(Some),
-                    page_props: Some(src_meta.page_props.clone()),
-                    is_favorite: Some(src_meta.is_favorite),
-                    is_template: Some(src_meta.is_template),
-                    is_node_locked: Some(false),
-                    node_lock_meta_json: None,
-                },
-                &self.hlc_clock,
-            )?;
-
-            // Re-encrypt attachments with destination workspace's BLOB_MASTER_KEY!
-            let src_attachments = src_db.list_page_attachments(src_pid)?;
-            let mut uri_replacements: Vec<(String, String)> = Vec::new();
-            for att in src_attachments {
-                if let Ok(plain) = src_db.read_blob(&src_dir, &src_cipher, &att.blob_id) {
-                    let new_att = dst_db.ingest_attachment(
-                        &dst_dir,
-                        &dst_cipher,
-                        &updated.id,
-                        None,
-                        &att.original_name,
-                        Some(&att.mime_type),
-                        &plain,
-                        &self.hlc_clock,
+        let stage = tempfile::tempdir_in(&dst_dir)?;
+        fs::create_dir(stage.path().join("blobs"))?;
+        let check = || -> AppResult<()> {
+            self.security.require_workspace_unlocked(&input.source_workspace_id)?;
+            self.security.require_workspace_unlocked(&input.target_workspace_id)?;
+            Ok(())
+        };
+        src_db.transfer_page_to(
+            &dst_db, &input, &self.hlc_clock,
+            |ids| {
+                for id in ids {
+                    check()?;
+                    let src = cn_storage::blob_file_path(&src_dir, id)?;
+                    if !src.is_file() {
+                        return Err(AppError::InvalidInput("原空间缺少附件或缩略图，请先完成下载".into()));
+                    }
+                    let path = cn_storage::blob_file_path(stage.path(), id)?;
+                    fs::create_dir_all(path.parent().unwrap())?;
+                    fs::copy(src, &path)?;
+                    restore::verify_or_reencrypt_blob(
+                        &path, id, &input.source_workspace_id, &src_keys,
+                        &input.target_workspace_id, Some(&dst_keys),
                     )?;
-                    uri_replacements.push((att.blob_uri.clone(), new_att.blob_uri.clone()));
-                    if let (Some(old_t), Some(new_t)) = (att.thumb_uri, new_att.thumb_uri) {
-                        uri_replacements.push((old_t, new_t));
-                    }
-                    uri_replacements.push((att.id.clone(), new_att.id.clone()));
                 }
-            }
-
-            // Copy blocks & rewrite any cn-blob:// workspace URIs
-            let src_blocks_resp = src_db.get_page_blocks(src_pid)?;
-            let mut block_id_map: HashMap<String, String> = HashMap::new();
-            for b in &src_blocks_resp.blocks {
-                block_id_map.insert(b.id.clone(), new_id());
-            }
-            let mutations: Vec<BlockMutation> = src_blocks_resp
-                .blocks
-                .into_iter()
-                .map(|b| {
-                    let new_bid = block_id_map[&b.id].clone();
-                    let new_parent = b.parent_id.as_ref().and_then(|p| block_id_map.get(p).cloned());
-                    let mut props_json = b.props_json;
-                    let mut content_json = b.content_json;
-                    for (old_s, new_s) in &uri_replacements {
-                        props_json = props_json.replace(old_s, new_s);
-                        content_json = content_json.replace(old_s, new_s);
+                Ok(())
+            },
+            || {
+                check()?;
+                restore::for_each_archived_blob(stage.path(), |path, id| {
+                    let dest = cn_storage::blob_file_path(&dst_dir, id)?;
+                    if dest.try_exists()? {
+                        // Deduplicate only after authenticating the destination.
+                        return restore::verify_or_reencrypt_blob(
+                            &dest, id, &input.target_workspace_id, &dst_keys,
+                            &input.target_workspace_id, None,
+                        );
                     }
-                    BlockMutation::UpsertBlock {
-                        id: new_bid,
-                        parent_id: new_parent,
-                        order_key: b.order_key,
-                        block_type: b.block_type,
-                        props_json,
-                        content_json,
-                        plain_text: b.plain_text,
-                    }
-                })
-                .collect();
-
-            if !mutations.is_empty() {
-                dst_db.apply_block_mutations(&updated.id, &mutations, &self.hlc_clock)?;
-            }
-
-            page_id_map.insert(src_pid.clone(), updated.id.clone());
-            if src_pid == &input.page_id {
-                created_root = Some(updated);
-            }
-        }
-
-        if !input.copy_only {
-            src_db.trash_page(&input.page_id, &self.hlc_clock)?;
-        }
-
-        created_root.ok_or_else(|| AppError::StorageError("cross-workspace move failed".into()))
+                    fs::create_dir_all(dest.parent().unwrap())?;
+                    tempfile::TempPath::try_from_path(path)?.persist_noclobber(dest)
+                        .map_err(|e| e.error)?;
+                    Ok(())
+                })?;
+                check()
+            },
+        )
     }
 
     // ========================================================================
@@ -1010,6 +912,30 @@ impl AppCoreService {
     // Block, Backlink & Snapshot Commands
     // ========================================================================
 
+    pub fn workspace_overview(&self, ws: &str) -> AppResult<cn_core::WorkspaceOverview> {
+        self.get_or_open_db(ws)?.0.workspace_overview()
+    }
+
+    pub fn record_page_visit(&self, ws: &str, page: &str) -> AppResult<()> {
+        self.get_or_open_db(ws)?.0.record_page_visit(page, &self.hlc_clock)?;
+        if self.is_private_workspace(ws) {
+            self.append_private_access(ws, Some(page))?;
+        }
+        Ok(())
+    }
+
+    pub fn update_workbench_preferences(
+        &self, ws: &str, prefs: &cn_core::WorkbenchPreferences,
+    ) -> AppResult<()> {
+        self.get_or_open_db(ws)?.0.update_workbench_preferences(prefs, &self.hlc_clock)
+    }
+
+    pub fn create_template_note(
+        &self, ws: &str, template: cn_core::BuiltInTemplate, date: &str, automatic: bool,
+    ) -> AppResult<Option<PageMeta>> {
+        self.get_or_open_db(ws)?.0.create_template_note(template, date, automatic, &self.hlc_clock)
+    }
+
     pub fn get_page_blocks(
         &self,
         workspace_id: &str,
@@ -1023,8 +949,40 @@ impl AppCoreService {
         &self,
         input: ApplyBlockMutationsInput,
     ) -> AppResult<ApplyBlockMutationsResult> {
+        // Legacy service clients, including MCP append, may only insert new IDs.
+        self.apply_checked_block_mutations(input.into())
+    }
+
+    pub fn apply_checked_block_mutations(
+        &self,
+        input: cn_core::CheckedBlockMutationsInput,
+    ) -> AppResult<ApplyBlockMutationsResult> {
         let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
-        db.apply_block_mutations(&input.page_id, &input.mutations, &self.hlc_clock)
+        db.apply_checked_block_mutations(&input, &self.hlc_clock)
+    }
+
+    pub fn draft_cache_key(&self, ws: &str) -> AppResult<(String, [u8; 32])> {
+        self.get_or_open_db(ws)?.0.draft_cache_key()
+    }
+
+    pub fn get_page_draft(&self, ws: &str, page: &str, client: &str) -> AppResult<Option<cn_core::PageDraft>> {
+        self.get_or_open_db(ws)?.0.get_page_draft(page, client)
+    }
+
+    pub fn save_page_draft(&self, ws: &str, page: &str, client: &str, draft: &cn_core::PageDraft) -> AppResult<()> {
+        self.get_or_open_db(ws)?.0.save_page_draft(page, client, draft)
+    }
+
+    pub fn delete_page_draft(&self, ws: &str, page: &str, client: &str, id: &str) -> AppResult<()> {
+        self.get_or_open_db(ws)?.0.delete_page_draft(page, client, id)
+    }
+
+    pub fn get_snapshot_blocks(&self, ws: &str, page: &str, id: &str) -> AppResult<Vec<cn_core::BlockRecord>> {
+        self.get_or_open_db(ws)?.0.get_snapshot_blocks(page, id)
+    }
+
+    pub fn create_snapshot_copy(&self, ws: &str, page: &str, id: &str) -> AppResult<PageMeta> {
+        self.get_or_open_db(ws)?.0.copy_snapshot(page, id, &self.hlc_clock)
     }
 
     pub fn get_backlinks(
@@ -1068,10 +1026,12 @@ impl AppCoreService {
     pub fn restore_page_snapshot(
         &self,
         workspace_id: &str,
+        page_id: &str,
         snapshot_id: &str,
+        expected_hlcs: &std::collections::BTreeMap<String, String>,
     ) -> AppResult<PageBlocksResponse> {
         let (db, _, _) = self.get_or_open_db(workspace_id)?;
-        db.restore_page_snapshot(snapshot_id, &self.hlc_clock)
+        db.restore_checked_page_snapshot(page_id, snapshot_id, expected_hlcs, &self.hlc_clock)
     }
 
     // ========================================================================
@@ -1144,6 +1104,28 @@ impl AppCoreService {
     // Search, Tags & Quick Capture Commands
     // ========================================================================
 
+    pub fn update_canvas_position(&self, ws: &str, page: &str, x: u32, y: u32) -> AppResult<()> {
+        let (db, _, _) = self.get_or_open_db(ws)?;
+        let meta = db.get_page_meta(page)?;
+        if meta.is_deleted || meta.is_node_locked || x > 100_000 || y > 100_000 {
+            return Err(AppError::InvalidInput("白板位置无效".into()));
+        }
+        db.set_kv(&format!("canvas.{page}"), &serde_json::to_string(&(x,y))?, &self.hlc_clock)?;
+        Ok(())
+    }
+
+    pub fn library_index(&self, ws: &str) -> AppResult<cn_core::LibraryIndex> {
+        self.get_or_open_db(ws)?.0.library_index()
+    }
+
+    pub fn search_history(&self, ws: &str, term: Option<&str>) -> AppResult<Vec<String>> {
+        self.get_or_open_db(ws)?.0.search_history(term)
+    }
+
+    pub fn delete_tag(&self, ws: &str, tag: &str) -> AppResult<()> {
+        self.get_or_open_db(ws)?.0.delete_tag(tag, &self.hlc_clock)
+    }
+
     pub fn search_workspace(&self, query: SearchQuery) -> AppResult<Vec<SearchHit>> {
         self.security.require_unlocked()?;
         let unlocked_nodes = self.unlocked_node_ids.read().clone();
@@ -1207,6 +1189,14 @@ impl AppCoreService {
     ) -> AppResult<TagItem> {
         let (db, _, _) = self.get_or_open_db(workspace_id)?;
         db.upsert_tag(id, name, color, &self.hlc_clock)
+    }
+
+    pub fn list_page_tags(&self, workspace_id: &str) -> AppResult<std::collections::BTreeMap<String, Vec<TagItem>>> {
+        self.get_or_open_db(workspace_id)?.0.list_page_tags()
+    }
+
+    pub fn change_page_tag(&self, ws: &str, page: &str, tag: &str, assigned: bool) -> AppResult<Vec<TagItem>> {
+        self.get_or_open_db(ws)?.0.change_page_tag(page, tag, assigned, &self.hlc_clock)
     }
 
     pub fn set_page_tags(
@@ -1405,7 +1395,7 @@ impl AppCoreService {
         input: UpdateDatabaseFieldInput,
     ) -> AppResult<DatabaseFieldDef> {
         let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
-        db.update_database_field(&input)
+        db.update_database_field(&input, &self.hlc_clock)
     }
 
     pub fn delete_database_field(
@@ -1415,7 +1405,7 @@ impl AppCoreService {
         field_id: &str,
     ) -> AppResult<()> {
         let (db, _, _) = self.get_or_open_db(workspace_id)?;
-        db.delete_database_field(database_id, field_id)
+        db.delete_database_field(database_id, field_id, &self.hlc_clock)
     }
 
     pub fn create_database_view(
@@ -1431,7 +1421,7 @@ impl AppCoreService {
         input: UpdateDatabaseViewInput,
     ) -> AppResult<DatabaseViewDef> {
         let (db, _, _) = self.get_or_open_db(&input.workspace_id)?;
-        db.update_database_view(&input)
+        db.update_database_view(&input, &self.hlc_clock)
     }
 
     pub fn delete_database_view(
@@ -1441,7 +1431,7 @@ impl AppCoreService {
         view_id: &str,
     ) -> AppResult<()> {
         let (db, _, _) = self.get_or_open_db(workspace_id)?;
-        db.delete_database_view(database_id, view_id)
+        db.delete_database_view(database_id, view_id, &self.hlc_clock)
     }
 
     pub fn create_database_row(
@@ -1636,7 +1626,9 @@ fn load_or_create_device_id(data_dir: &Path) -> AppResult<String> {
             return Ok(existing);
         }
     }
-    let id = new_id();
+    // HLC keeps the first eight characters. ULID's prefix is a timestamp,
+    // which would give two devices initialized together the same sync ID.
+    let id: String = new_id().chars().rev().take(8).collect();
     write_bytes_atomic(&path, id.as_bytes())?;
     Ok(id)
 }

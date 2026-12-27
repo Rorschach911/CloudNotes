@@ -1457,6 +1457,8 @@
 
 .cn-bubble-row {
   display: flex;
+  flex-wrap: wrap;
+  max-width: calc(100vw - 40px);
   align-items: center;
   gap: 2px;
 }

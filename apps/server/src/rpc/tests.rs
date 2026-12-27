@@ -121,6 +121,14 @@ fn encrypted_web_round_trip() {
     );
     let id = &page["id"];
     let args = json!({"workspaceId":ws, "pageId":id});
+    let workspace = json!({"workspaceId":ws});
+    let cache = rpc("draft_cache_key", workspace.clone());
+    assert_eq!(cache[1].as_array().unwrap().len(), 32);
+    rpc("record_page_visit", args.clone());
+    rpc("update_workbench_preferences", json!({"workspaceId":ws, "prefs":{"daily":true}}));
+    let overview = rpc("workspace_overview", workspace.clone());
+    assert_eq!(overview["recent"][0], *id);
+    assert_eq!(overview["preferences"]["daily"], true);
     let block = json!({
         "kind":"upsert_block", "id":cn_core::new_id(), "order_key":"a0",
         "block_type":"paragraph", "props_json":"{}", "content_json":"[]", "plain_text":"saffron"
@@ -132,6 +140,37 @@ fn encrypted_web_round_trip() {
         }}),
     );
     assert_eq!(updated["applied_count"], 1);
+    let mut stale = block.clone();
+    stale["plain_text"] = json!("stale edit");
+    let mut requested = json!({"input":{
+        "workspace_id":ws, "page_id":id, "mutations":[stale],
+        "expected_hlcs":updated["block_hlcs"], "resolving_conflict":false
+    }});
+    requested["input"]["expected_hlcs"][block["id"].as_str().unwrap()] = json!("v0");
+    assert!(matches!(
+        dispatch(&core, "apply_checked_block_mutations", requested),
+        Err(AppError::BlockConflict)
+    ));
+    let history_args = json!({"workspaceId":ws,"term":"saffron"});
+    assert_eq!(rpc("search_history", history_args)[0], "saffron");
+    assert!(rpc("library_index", workspace.clone())["attachments"].is_array());
+    let history = rpc(
+        "create_page_snapshot",
+        json!({"workspaceId":ws,"pageId":id,"reason":"manual"}),
+    );
+    let mut restore = json!({"workspaceId":ws,"pageId":id,"snapshotId":history["id"]});
+    assert!(matches!(
+        dispatch(&core, "restore_page_snapshot", restore.clone()),
+        Err(AppError::InvalidInput(_))
+    ));
+    restore["expectedHlcs"] = json!({});
+    assert!(matches!(
+        dispatch(&core, "restore_page_snapshot", restore.clone()),
+        Err(AppError::BlockConflict)
+    ));
+    restore["expectedHlcs"] = updated["block_hlcs"].clone();
+    let restored = rpc("restore_page_snapshot", restore);
+    assert_eq!(restored["blocks"][0]["plain_text"], "saffron");
     let search = rpc(
         "search_workspace",
         json!({"query":{"query":"saffron", "scope":"all"}}),
@@ -228,6 +267,10 @@ fn encrypted_web_round_trip() {
     ));
     for (cmd, params) in [
         ("get_page_blocks", args.clone()),
+        ("draft_cache_key", workspace.clone()),
+        ("workspace_overview", workspace.clone()),
+        ("record_page_visit", args.clone()),
+        ("create_template_note", json!({"workspaceId":ws,"template":"daily","date":"2026-12-25","automatic":false})),
         ("list_workspaces", json!({})),
         ("export_vault_backup", json!({"input":{"workspace_id":ws}})),
         (
@@ -273,6 +316,7 @@ fn encrypted_web_round_trip() {
     )
     .unwrap();
     let contents = dispatch(&reopened, "get_page_blocks", args).unwrap();
+    assert!(dispatch(&reopened, "draft_cache_key", workspace).unwrap() == cache);
     assert_eq!(contents["blocks"][0]["plain_text"], "saffron");
     assert_eq!(blob(&reopened, ws, blob_id).unwrap().1, b"sample");
 

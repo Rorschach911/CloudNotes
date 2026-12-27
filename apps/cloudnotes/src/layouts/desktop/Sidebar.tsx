@@ -9,6 +9,7 @@ import {
   Database,
   FilePlus2,
   FolderPlus,
+  House,
   LayoutTemplate,
   Lock,
   MoreHorizontal,
@@ -607,6 +608,14 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
         />
 
         {/* Quick Search & Quick Capture Buttons */}
+        <button
+          type="button"
+          onClick={() => { useTabsStore.getState().openHome(); onSelectPageAfter?.(); }}
+          className={`mt-2 flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium ${!activeTabId
+            ? "bg-[var(--cn-accent-soft)] text-[var(--cn-accent)]" : "hover:bg-[var(--cn-bg-hover)]"}`}
+        >
+          <House size={15} /> 工作台
+        </button>
         <div className="mt-2 grid grid-cols-2 gap-1.5">
           <button
             type="button"

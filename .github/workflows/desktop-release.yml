@@ -1,0 +1,98 @@
+name: CloudNotes signed desktop installers
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    environment: desktop-release
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      CLOUDNOTES_UPDATE_BASE_URL: ${{ vars.CLOUDNOTES_UPDATE_BASE_URL }}
+      CLOUDNOTES_UPDATER_PUBLIC_KEY: ${{ vars.CLOUDNOTES_UPDATER_PUBLIC_KEY }}
+      WINDOWS_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+      APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Check configuration and build the UI before using signing credentials
+        run: |
+          node --test scripts/desktop-release.test.mjs
+          node scripts/desktop-release.mjs config
+          npm install -g pnpm@10.6.5 --registry=https://registry.npmjs.org
+          pnpm install --frozen-lockfile --registry=https://registry.npmjs.org
+          pnpm --filter @cloudnotes/app build
+      - name: Prepare macOS universal targets
+        if: runner.os == 'macOS'
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - name: Import and check Windows signing identity
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP 'cloudnotes.pfx'
+          try {
+            [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
+            $password = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $path -CertStoreLocation Cert:\CurrentUser\My -Password $password
+            if ($cert.Thumbprint -ne $env:WINDOWS_CERTIFICATE_THUMBPRINT) { throw 'Wrong signing certificate' }
+          } finally {
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
+          }
+      - name: Build Windows x64 NSIS installer and updater signature
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Missing updater signing key' }
+          pnpm tauri:build --ci --bundles nsis --config "$PWD/target/desktop.conf.json" -- --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = Get-Item target/release/bundle/nsis/*-setup.exe
+          $sig = Get-AuthenticodeSignature $installer.FullName
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $env:WINDOWS_CERTIFICATE_THUMBPRINT) {
+            throw 'Invalid Authenticode signature'
+          }
+          node scripts/desktop-release.mjs stage target/release/bundle
+      - name: Sign, notarize and verify macOS installer and updater
+        if: runner.os == 'macOS'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          : "${TAURI_SIGNING_PRIVATE_KEY:?}" "${APPLE_CERTIFICATE:?}" "${APPLE_CERTIFICATE_PASSWORD:?}"
+          : "${APPLE_ID:?}" "${APPLE_PASSWORD:?}" "${APPLE_TEAM_ID:?}"
+          pnpm tauri:build --ci --bundles app,dmg --target universal-apple-darwin --config "$PWD/target/desktop.conf.json" -- --locked
+          dir=target/universal-apple-darwin/release/bundle
+          codesign --verify --deep --strict "$dir/macos/CloudNotes.app"
+          xcrun stapler validate "$dir/macos/CloudNotes.app"
+          node scripts/desktop-release.mjs stage "$dir"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CloudNotes-${{ matrix.os }}-${{ github.run_number }}
+          path: target/desktop-release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

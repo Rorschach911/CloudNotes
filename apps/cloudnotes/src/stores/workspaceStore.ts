@@ -19,12 +19,13 @@ import {
   getSyncStatus,
   isTauriRuntime,
   listTags,
+  listPageTags,
+  changePageTag as ipcChangePageTag,
   listTrash,
   listWorkspaces,
   movePage as ipcMovePage,
   purgeTrash as ipcPurgeTrash,
   restorePage as ipcRestorePage,
-  setPageTags as ipcSetPageTags,
   switchWorkspace as ipcSwitchWorkspace,
   trashPage as ipcTrashPage,
   triggerSync as ipcTriggerSync,
@@ -44,6 +45,7 @@ interface WorkspaceStoreState {
   tags: TagItem[];
   pageTagsMap: Record<string, TagItem[]>;
   syncStatus: SyncStatus | null;
+  remoteRevision: number;
   syncProgressMessage: string | null;
   loadingWorkspaces: boolean;
   loadingTree: boolean;
@@ -66,7 +68,7 @@ interface WorkspaceStoreState {
 
   loadTags: (workspaceId?: string) => Promise<TagItem[]>;
   upsertTag: (workspaceId: string, name: string, color: string, id?: string | null) => Promise<TagItem>;
-  setPageTags: (workspaceId: string, pageId: string, tagIds: string[]) => Promise<TagItem[]>;
+  changePageTag: (workspaceId: string, pageId: string, tagId: string, assigned: boolean) => Promise<TagItem[]>;
 
   loadSyncStatus: (workspaceId?: string) => Promise<SyncStatus | null>;
   triggerSync: (workspaceId?: string) => Promise<SyncReport>;
@@ -76,6 +78,12 @@ interface WorkspaceStoreState {
   clearAllDecryptedState: () => void;
 }
 
+let workspaceRequest = 0;
+let tagsRequest = 0;
+let treeRequest = 0;
+let trashRequest = 0;
+let statusRequest = 0;
+
 export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
   workspaces: [],
   activeWorkspaceId: null,
@@ -84,15 +92,18 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
   tags: [],
   pageTagsMap: {},
   syncStatus: null,
+  remoteRevision: 0,
   syncProgressMessage: null,
   loadingWorkspaces: false,
   loadingTree: false,
   syncing: false,
 
   loadWorkspaces: async (preferredWorkspaceId) => {
+    const request = ++workspaceRequest;
     set({ loadingWorkspaces: true });
     try {
       const list = await listWorkspaces();
+      if (request !== workspaceRequest) return list;
       const currentId = preferredWorkspaceId ?? get().activeWorkspaceId;
       const validCurrent = list.find((w) => w.id === currentId && !w.is_locked);
       const fallback = list.find((w) => !w.is_locked) ?? list[0] ?? null;
@@ -101,6 +112,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
       set({
         workspaces: list,
         activeWorkspaceId: nextActiveId,
+        ...(nextActiveId !== get().activeWorkspaceId ? { pageTree: [], trash: [], tags: [], pageTagsMap: {}, syncStatus: null } : {}),
         loadingWorkspaces: false,
       });
 
@@ -123,13 +135,23 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
   },
 
   switchWorkspace: async (workspaceId) => {
+    const request = ++workspaceRequest;
     await flushAllEditors();
+    if (request !== workspaceRequest) {
+      const cached = get().workspaces.find(w => w.id === workspaceId);
+      if (cached) return cached;
+      throw new Error("工作空间切换已取消");
+    }
     const ws = await ipcSwitchWorkspace(workspaceId);
+    if (request !== workspaceRequest) return ws;
     set((state) => ({
       activeWorkspaceId: ws.id,
-      workspaces: state.workspaces.some((w) => w.id === ws.id)
-        ? state.workspaces.map((w) => (w.id === ws.id ? ws : w))
-        : [...state.workspaces, ws],
+      loadingWorkspaces: false,
+      workspaces: (state.workspaces.some((w) => w.id === ws.id) ? state.workspaces : [...state.workspaces, ws])
+        .map((w) => w.id === ws.id ? ws : w.key_mode !== "independent_password" ? w : {
+          ...w, is_locked: true, name: `高密空间 (${w.id.slice(0, 6)})`,
+          icon: "🔒", accent_color: "#64748b",
+        }),
       pageTree: [],
       trash: [],
       tags: [],
@@ -177,26 +199,23 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
   loadPageTree: async (workspaceId) => {
     const targetWsId = workspaceId ?? get().activeWorkspaceId;
     if (!targetWsId) return [];
-    set({ loadingTree: true });
+    const request = targetWsId === get().activeWorkspaceId ? ++treeRequest : -1;
+    if (request > 0) set({ loadingTree: true });
     try {
       const nodes = await getPageTree(targetWsId);
-      if (get().activeWorkspaceId === targetWsId) {
-        set({ pageTree: nodes, loadingTree: false });
-      } else {
-        set({ loadingTree: false });
-      }
+      if (request === treeRequest && get().activeWorkspaceId === targetWsId) set({ pageTree: nodes });
       return nodes;
-    } catch (err) {
-      set({ loadingTree: false });
-      throw err;
+    } finally {
+      if (request === treeRequest) set({ loadingTree: false });
     }
   },
 
   loadTrash: async (workspaceId) => {
     const targetWsId = workspaceId ?? get().activeWorkspaceId;
     if (!targetWsId) return [];
+    const request = targetWsId === get().activeWorkspaceId ? ++trashRequest : -1;
     const items = await listTrash(targetWsId);
-    if (get().activeWorkspaceId === targetWsId) {
+    if (request === trashRequest && get().activeWorkspaceId === targetWsId) {
       set({ trash: items });
     }
     return items;
@@ -255,9 +274,10 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
   loadTags: async (workspaceId) => {
     const targetWsId = workspaceId ?? get().activeWorkspaceId;
     if (!targetWsId) return [];
-    const tags = await listTags(targetWsId);
-    if (get().activeWorkspaceId === targetWsId) {
-      set({ tags });
+    const request = targetWsId === get().activeWorkspaceId ? ++tagsRequest : -1;
+    const [tags, pageTagsMap] = await Promise.all([listTags(targetWsId), listPageTags(targetWsId)]);
+    if (request === tagsRequest && get().activeWorkspaceId === targetWsId) {
+      set({ tags, pageTagsMap });
     }
     return tags;
   },
@@ -268,15 +288,12 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
     return tag;
   },
 
-  setPageTags: async (workspaceId, pageId, tagIds) => {
-    const assigned = await ipcSetPageTags(workspaceId, pageId, tagIds);
-    set((state) => ({
-      pageTagsMap: {
-        ...state.pageTagsMap,
-        [pageId]: assigned,
-      },
-    }));
-    return assigned;
+  changePageTag: async (workspaceId, pageId, tagId, assigned) => {
+    const result = await ipcChangePageTag(workspaceId, pageId, tagId, assigned);
+    if (get().activeWorkspaceId === workspaceId) {
+      await get().loadTags(workspaceId);
+    }
+    return result;
   },
 
   loadSyncStatus: async (workspaceId) => {
@@ -284,8 +301,9 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
     const targetWsId = workspaceId ?? get().activeWorkspaceId;
     if (!targetWsId) return null;
     try {
+      const request = targetWsId === get().activeWorkspaceId ? ++statusRequest : -1;
       const status = await getSyncStatus(targetWsId);
-      if (get().activeWorkspaceId === targetWsId) {
+      if (request === statusRequest && get().activeWorkspaceId === targetWsId) {
         set({ syncStatus: status });
       }
       return status;
@@ -304,6 +322,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
     try {
       const report = await ipcTriggerSync(targetWsId);
       await Promise.allSettled([
+        get().loadTags(targetWsId),
         get().loadSyncStatus(targetWsId),
         get().loadPageTree(targetWsId),
       ]);
@@ -326,6 +345,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
       }
       return {
         workspaces: updatedWorkspaces,
+        remoteRevision: state.remoteRevision + (event.pulled_ops > 0 ? 1 : 0),
         syncing: event.state === "pushing" || event.state === "pulling",
         syncProgressMessage: event.message || null,
         syncStatus: state.syncStatus
@@ -336,6 +356,11 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
   },
 
   clearAllDecryptedState: () => {
+    workspaceRequest++;
+    tagsRequest++;
+    treeRequest++;
+    trashRequest++;
+    statusRequest++;
     set({
       workspaces: [],
       activeWorkspaceId: null,
@@ -344,6 +369,7 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
       tags: [],
       pageTagsMap: {},
       syncStatus: null,
+      remoteRevision: 0,
       syncProgressMessage: null,
       loadingWorkspaces: false,
       loadingTree: false,

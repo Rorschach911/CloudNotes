@@ -184,26 +184,47 @@ impl VaultDb {
                 .map_err(map_sql_err)?;
             }
 
-            let hlc = hlc_clock.tick();
-            let payload = serde_json::json!({
-                "page_id": page_id,
-                "tag_ids": tag_ids,
-                "updated_at": now,
-                "hlc": hlc,
-            });
-            insert_sync_op(
-                tx,
-                &hlc,
-                hlc_clock.device_id(),
-                "kv",
-                &format!("page_tags:{page_id}"),
-                "upsert",
-                None,
-                &payload.to_string(),
-                now,
-            )?;
+            log_page_tags(tx, page_id, hlc_clock)
+        })
+    }
 
-            load_page_tags_in_conn(tx, page_id)
+    /// Apply a single assignment without replacing tags added by another client.
+    pub fn change_page_tag(
+        &self, page_id: &str, tag_id: &str, assigned: bool, clock: &HlcClock,
+    ) -> AppResult<Vec<TagItem>> {
+        self.with_tx(|tx| {
+            load_page_meta_in_conn(tx, page_id)?;
+            let changed = if assigned {
+                if !tx.query_row("SELECT EXISTS(SELECT 1 FROM tags WHERE id=?1)", [tag_id], |r| r.get::<_, bool>(0)).map_err(map_sql_err)? {
+                    return Err(AppError::NotFound("标签不存在".into()));
+                }
+                tx.execute("INSERT OR IGNORE INTO page_tags (page_id, tag_id, created_at) VALUES (?1, ?2, ?3)",
+                    params![page_id, tag_id, now_ms()])
+            } else {
+                tx.execute("DELETE FROM page_tags WHERE page_id=?1 AND tag_id=?2", [page_id, tag_id])
+            }.map_err(map_sql_err)?;
+            if changed == 0 {
+                return load_page_tags_in_conn(tx, page_id);
+            }
+            log_page_tags(tx, page_id, clock)
+        })
+    }
+
+    pub fn list_page_tags(&self) -> AppResult<std::collections::BTreeMap<String, Vec<TagItem>>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT pt.page_id, t.id, t.name, t.color, t.created_at
+                 FROM page_tags pt JOIN tags t ON t.id=pt.tag_id ORDER BY t.name"
+            ).map_err(map_sql_err)?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, TagItem {
+                id: r.get(1)?, name: r.get(2)?, color: r.get(3)?, created_at: r.get(4)?,
+            }))).map_err(map_sql_err)?;
+            let mut result = std::collections::BTreeMap::<String, Vec<TagItem>>::new();
+            for row in rows {
+                let (page, tag) = row.map_err(map_sql_err)?;
+                result.entry(page).or_default().push(tag);
+            }
+            Ok(result)
         })
     }
 
@@ -211,6 +232,27 @@ impl VaultDb {
     pub fn get_page_tags(&self, page_id: &str) -> AppResult<Vec<TagItem>> {
         self.with_conn(|conn| load_page_tags_in_conn(conn, page_id))
     }
+}
+
+pub(crate) fn log_page_tags(tx: &rusqlite::Transaction<'_>, page: &str, clock: &HlcClock) -> AppResult<Vec<TagItem>> {
+    let tags = load_page_tags_in_conn(tx, page)?;
+    let hlc = clock.tick();
+    let now = now_ms();
+    let payload = serde_json::json!({
+        "page_id": page, "tag_ids": tags.iter().map(|t| &t.id).collect::<Vec<_>>(),
+        "updated_at": now, "hlc": hlc,
+    });
+    // Remember even empty assignments so a stale pack cannot restore removed tags.
+    tx.execute(
+        "INSERT INTO workspace_kv (key, value_json, updated_at, hlc)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
+             updated_at = excluded.updated_at, hlc = excluded.hlc",
+        params![format!("page_tags:{page}"), payload.to_string(), now, hlc],
+    ).map_err(map_sql_err)?;
+    insert_sync_op(tx, &hlc, clock.device_id(), "kv", &format!("page_tags:{page}"),
+        "upsert", None, &payload.to_string(), now)?;
+    Ok(tags)
 }
 
 fn load_page_tags_in_conn(

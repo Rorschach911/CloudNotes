@@ -1,9 +1,13 @@
 import type { DatabaseFieldDef, DatabaseRowItem } from "@cloudnotes/shared-types";
 import { EmojiPicker, Popover } from "@cloudnotes/ui";
 import { Check, ExternalLink, FileText, Plus } from "lucide-react";
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
+import { RelationCell } from "./AdvancedFields";
+import type { RelatedTables } from "./computed";
 import {
+  autoIdLabel,
   formatShortTimestamp,
+  parseFieldOptions,
   getSelectColorStyle,
   parseSelectOptions,
   SELECT_COLORS,
@@ -11,19 +15,21 @@ import {
 } from "./databaseUtils";
 
 export interface DatabaseCellProps {
+  tables?: RelatedTables;
   row: DatabaseRowItem;
   field: DatabaseFieldDef;
   value: unknown;
   autoIdPrefix: string;
   compact?: boolean;
-  onChangeValue: (nextVal: unknown) => void;
-  onChangeTitle?: (nextTitle: string) => void;
+  onChangeValue: (nextVal: unknown) => void | Promise<boolean>;
+  onChangeTitle?: (nextTitle: string) => void | Promise<boolean>;
   onChangeIcon?: (nextIcon: string | null) => void;
   onOpenRowPage?: (pageId: string, title: string, icon: string | null) => void;
   onAddSelectOption?: (field: DatabaseFieldDef, newOption: SelectOption) => Promise<void>;
 }
 
 export function DatabaseCell({
+  tables,
   row,
   field,
   value,
@@ -37,15 +43,48 @@ export function DatabaseCell({
 }: DatabaseCellProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  const [failed, setFailed] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const cancelled = useRef(false);
   const [newOptLabel, setNewOptLabel] = useState("");
+
+  const finish = async (commit: () => void | Promise<boolean>) => {
+    if (cancelled.current) {
+      cancelled.current = false;
+      setEditing(false);
+      setFailed(false);
+      return;
+    }
+    if (saving) return;
+    setSaving(true);
+    try {
+      const ok = await commit() !== false;
+      setFailed(!ok);
+      setEditing(!ok);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const endInput = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || !["Enter", "Escape"].includes(event.key)) return;
+    event.preventDefault();
+    cancelled.current = event.key === "Escape";
+    event.currentTarget.blur();
+  };
+
+  if (field.field_type === "relation") {
+    const target = tables?.get(parseFieldOptions(field).targetDatabaseId ?? "");
+    return <RelationCell rows={target?.rows} value={value} onChange={onChangeValue} />;
+  }
+  if (field.field_type === "formula" || field.field_type === "rollup") {
+    const display = typeof value === "number" ? String(Number(value.toFixed(6))) : String(value ?? "—");
+    return <span className="truncate text-xs tabular-nums text-[var(--cn-text-secondary)]" title={display}>{display}</span>;
+  }
 
   if (field.field_type === "title") {
     const commitTitle = () => {
-      setEditing(false);
       const next = draft.trim() || "未命名记录";
-      if (next !== row.title) {
-        onChangeTitle?.(next);
-      }
+      if (next !== row.title) return onChangeTitle?.(next);
     };
 
     return (
@@ -84,18 +123,19 @@ export function DatabaseCell({
         )}
 
         {editing ? (
+          <div className="min-w-0 flex-1">
           <input
             type="text"
             autoFocus
+            readOnly={saving}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            onBlur={commitTitle}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") commitTitle();
-              if (e.key === "Escape") setEditing(false);
-            }}
-            className="h-7 min-w-0 flex-1 rounded border border-[var(--cn-accent)] bg-[var(--cn-bg-surface)] px-1.5 text-xs font-medium text-[var(--cn-text-primary)] outline-none"
+            onBlur={() => void finish(commitTitle)}
+            onKeyDown={endInput}
+            className="h-7 w-full rounded border border-[var(--cn-accent)] bg-[var(--cn-bg-surface)] px-1.5 text-xs font-medium text-[var(--cn-text-primary)] outline-none"
           />
+          {failed && <p className="break-all text-[11px] text-[var(--cn-warning)]">未保存。当前标题为 {row.title}。按 Esc 放弃输入。</p>}
+          </div>
         ) : (
           <button
             type="button"
@@ -129,8 +169,9 @@ export function DatabaseCell({
 
   if (field.field_type === "auto_id") {
     return (
-      <span className="font-mono text-[11px] text-[var(--cn-text-muted)]">
-        {autoIdPrefix || "REC"}-{row.auto_id}
+      <span className="font-mono text-[11px] text-[var(--cn-text-muted)]"
+        title={row.auto_id_suffix ? "离线新增的记录使用了同一编号，后缀用于区分记录。" : undefined}>
+        {autoIdLabel(row, autoIdPrefix)}
       </span>
     );
   }
@@ -308,34 +349,36 @@ export function DatabaseCell({
   const displayStr = value === null || value === undefined ? "" : String(value);
 
   const commit = () => {
-    setEditing(false);
     const trimmed = draft.trim();
+    if (draft === displayStr) return;
     if (field.field_type === "number") {
       if (!trimmed) {
-        onChangeValue(null);
+        return onChangeValue(null);
       } else {
         const num = Number(trimmed);
-        if (!Number.isNaN(num)) onChangeValue(num);
+        if (Number.isFinite(num)) return onChangeValue(num);
+        return Promise.resolve(false);
       }
     } else {
-      onChangeValue(trimmed || null);
+      return onChangeValue(trimmed || null);
     }
   };
 
   if (editing) {
     return (
+      <div className="min-w-0 w-full">
       <input
         type={field.field_type === "number" ? "number" : "text"}
         autoFocus
+        readOnly={saving}
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") commit();
-          if (e.key === "Escape") setEditing(false);
-        }}
+        onBlur={() => void finish(commit)}
+        onKeyDown={endInput}
         className="h-7 w-full rounded border border-[var(--cn-accent)] bg-[var(--cn-bg-surface)] px-1.5 text-xs text-[var(--cn-text-primary)] outline-none"
       />
+      {failed && <p className="break-all text-[11px] text-[var(--cn-warning)]">未保存。当前值为 {displayStr || "（空）"}。按 Esc 放弃输入。</p>}
+      </div>
     );
   }
 

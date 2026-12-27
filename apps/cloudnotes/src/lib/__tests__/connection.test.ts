@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connect, disconnect, preferences, remoteAddress, remoteSessionId, savePreferences } from "../connection";
-import { isTauriRuntime, resolveBlobUrl, getPageTree } from "../ipc";
+import { isTauriRuntime, resolveBlobUrl, getPageTree, joinCloudWorkspace, restoreVaultBackup } from "../ipc";
 import { loginWeb, setWebSession, webGet } from "../web";
 
 const address = "http://192.168.1.50:8080";
@@ -20,6 +20,38 @@ describe("native mode selection", () => {
     await disconnect();
     vi.unstubAllGlobals();
     invoke.mockReset();
+  });
+  it("only restores personal backups locally and defaults to an independent copy", async () => {
+    invoke.mockResolvedValueOnce(["new", 2]);
+    await expect(restoreVaultBackup("test.cnote-vault", "local")).resolves.toEqual({
+      workspaceId: "new", blobsRestored: 2,
+    });
+    expect(invoke).toHaveBeenCalledWith("restore_vault_backup", {
+      backupPath: "test.cnote-vault", password: "local", joinSync: false,
+    }, undefined);
+    invoke.mockResolvedValueOnce(address);
+    await connect(address, true);
+    invoke.mockClear();
+    await expect(restoreVaultBackup("test.cnote-vault", "private", true)).rejects.toThrow("本地模式");
+    expect(invoke).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it("sends cloud join credentials exclusively to the unlocked local client", async () => {
+    const input = {
+      workspace_id: "01ABC", provider: "web_dav" as const, endpoint: "https://example.invalid/",
+      bucket: null, region: null, prefix: "notes", username: "demo", access_key_id: null,
+      password_or_secret: "provider-token", auto_sync_interval_secs: 60,
+      wifi_only_attachments: true, lazy_attachments: true,
+    };
+    invoke.mockResolvedValueOnce({ pulled_ops: 7 });
+    await expect(joinCloudWorkspace(input, "old password")).resolves.toEqual({ pulled_ops: 7 });
+    expect(invoke).toHaveBeenCalledWith("join_cloud_workspace", { input, password: "old password" }, undefined);
+    invoke.mockResolvedValueOnce(address);
+    await connect(address, true);
+    invoke.mockClear();
+    await expect(joinCloudWorkspace(input, "old password")).rejects.toThrow("本地模式");
+    expect(invoke).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
   });
   it("keeps probes separate and forgets addresses containing credentials", async () => {
     expect(isTauriRuntime()).toBe(true);

@@ -4,6 +4,16 @@ on:
   push:
     branches: ['build/android-apk']
   workflow_dispatch:
+    inputs:
+      signing:
+        description: 'Use the protected production identity for in-place upgrades'
+        type: choice
+        options: [debug, release]
+        default: debug
+      version_code:
+        description: 'Production versionCode, greater than the last published code'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -14,6 +24,8 @@ concurrency:
 
 jobs:
   android:
+    if: inputs.signing != 'release' || github.ref == 'refs/heads/main'
+    environment: ${{ inputs.signing == 'release' && 'android-release' || 'android-test' }}
     name: Build and verify ARM64 APK
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -65,6 +77,7 @@ jobs:
             echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang"
           } >> "$GITHUB_ENV"
       - name: Package the bundled app with a temporary test signature
+        if: inputs.signing != 'release'
         run: |
           node scripts/android-apk.mjs --mode debug --targets aarch64
           cd target/mobile/android
@@ -77,10 +90,32 @@ jobs:
             cat ./*.apk.sha256
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Sign the production app and verify the upgrade identity
+        if: inputs.signing == 'release'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_SIGNER_SHA256: ${{ vars.ANDROID_SIGNER_SHA256 }}
+          ANDROID_PREVIOUS_VERSION_CODE: ${{ vars.ANDROID_PREVIOUS_VERSION_CODE }}
+          NEXT_CODE: ${{ inputs.version_code }}
+        run: |
+          : "${ANDROID_SIGNER_SHA256:?missing signing certificate fingerprint}"
+          : "${ANDROID_PREVIOUS_VERSION_CODE:?missing previous version code}"
+          node scripts/android-apk.mjs --mode release --targets aarch64 --version-code "$NEXT_CODE"
+          cd target/mobile/android
+          sha256sum -c ./*.apk.sha256
+          {
+            echo "### Android ARM64 release · versionCode $NEXT_CODE"
+            echo '~~~'
+            cat ./*.apk.sha256
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the verified APK and checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: CloudNotes-Android-arm64-${{ github.run_number }}-${{ github.run_attempt }}
+          name: CloudNotes-Android-arm64-${{ inputs.signing || 'debug' }}-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
             target/mobile/android/*.apk
             target/mobile/android/*.apk.sha256

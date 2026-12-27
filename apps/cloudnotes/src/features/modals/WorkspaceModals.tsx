@@ -57,7 +57,7 @@ export function WorkspaceModals() {
       });
       resetForWorkspace(ws.id);
       pushToast({
-        title: `已创建加密工作空间「${ws.name}」`,
+        title: useIndependentPwd ? "已创建独立密码空间" : `已创建加密工作空间「${ws.name}」`,
         variant: "success",
       });
       setName("");
@@ -86,7 +86,7 @@ export function WorkspaceModals() {
       setUnlockPwd("");
       setUnlockWorkspaceId(null);
       pushToast({
-        title: `已解锁工作空间「${ws.name}」`,
+        title: "已解锁独立密码空间",
         variant: "success",
       });
     } catch (err) {

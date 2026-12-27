@@ -22,9 +22,14 @@ export const VAULT_QUICK_LOCKED = "cloudnotes:vault-quick-locked";
 // Bind this tab's requests to the session opened here. Cookies alone can switch
 // accounts when the same browser logs in on a different tab.
 let sessionId: string | null = null;
+let sessionGeneration = 0;
 let lifecycleChannel: BroadcastChannel | undefined;
 
+/** Lets delayed writes detect a logout or account switch without exposing a session ID. */
+export const webSessionGeneration = () => sessionGeneration;
+
 export function setWebSession(user: WebSessionUser | null) {
+  if (sessionId !== (user?.session_id ?? null)) sessionGeneration++;
   sessionId = user?.session_id ?? null;
   bindRemoteSession(sessionId);
 }
@@ -83,6 +88,16 @@ export function webGet<T>(path: string): Promise<T> {
 
 export function webPost<T>(path: string, body: unknown = {}): Promise<T> {
   return webRequest(path, "POST", body);
+}
+
+export async function uploadTransfer(file: File, code: string, isSameServer: () => boolean) {
+  const expected = sessionId;
+  if (!expected) throw new Error("请重新登录。");
+  const bytes_base64 = await fileBase64(file);
+  if (expected !== sessionId || !isSameServer()) throw new Error("连接或账号已切换。");
+  return webPost<{ workspace_id: string; blobs_restored: number }>("rpc/import_transfer", {
+    input: { code, bytes_base64 },
+  });
 }
 
 async function webRequest<T>(path: string, method: "GET" | "POST", body?: unknown): Promise<T> {

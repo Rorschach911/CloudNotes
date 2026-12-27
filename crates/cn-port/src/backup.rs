@@ -11,9 +11,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use cn_core::{new_id, now_ms, AppError, AppResult, ExportResult, ExportVaultBackupInput};
-use cn_crypto::VaultMeta;
-use cn_storage::{ensure_workspace_layout, validate_blob_id, VaultDb};
-use serde::{Deserialize, Serialize};
+use cn_crypto::{read_blob_header_from_file, VaultMeta};
+use cn_storage::{blob_file_path, ensure_workspace_layout, validate_blob_id, VaultDb};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -45,6 +45,15 @@ pub fn export_vault_backup(
     workspace_dir: &Path,
     input: &ExportVaultBackupInput,
 ) -> AppResult<ExportResult> {
+    export_vault_backup_for_device(db, workspace_dir, input, None)
+}
+
+pub fn export_vault_backup_for_device(
+    db: &VaultDb,
+    workspace_dir: &Path,
+    input: &ExportVaultBackupInput,
+    device_id: Option<&str>,
+) -> AppResult<ExportResult> {
     let vault_meta_path = workspace_dir.join("vault.meta");
     if !vault_meta_path.exists() {
         return Err(AppError::NotFound(format!(
@@ -57,6 +66,20 @@ pub fn export_vault_backup(
         AppError::CryptoIntegrityFailed(format!("invalid vault.meta during backup: {e}"))
     })?;
     meta.validate()?;
+    if db.workspace_id() != meta.workspace_id || meta.workspace_id != input.workspace_id {
+        return Err(AppError::InvalidInput(
+            "备份的工作空间与数据库不匹配".into(),
+        ));
+    }
+    let output_path = PathBuf::from(&input.output_file_path);
+    if !output_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cnote-vault"))
+    {
+        return Err(AppError::InvalidInput(
+            "请选择 .cnote-vault 备份文件名".into(),
+        ));
+    }
 
     // Perform consistent SQLCipher online backup to an isolated temporary file
     let tmp_dir = workspace_dir
@@ -66,28 +89,41 @@ pub fn export_vault_backup(
     let tmp_db_path = tmp_dir.join("vault.db");
 
     let backup_res = (|| -> AppResult<ExportResult> {
-        db.online_backup_to(&tmp_db_path)?;
+        let required = db.backup_inventory(&tmp_db_path, device_id)?;
         let db_size_bytes = fs::metadata(&tmp_db_path)?.len();
 
-        let output_path = PathBuf::from(&input.output_file_path);
-        if let Some(parent) = output_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let tmp_zip_path = output_path.with_extension("cnote-vault.tmp");
+        let parent = output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let tmp_zip = tempfile::NamedTempFile::new_in(parent)?;
 
         // Gather all `.cnblob` files under `<workspace_dir>/blobs/`
         let blobs_root = workspace_dir.join("blobs");
         let mut blob_files: Vec<(String, PathBuf)> = Vec::new();
         if blobs_root.exists() {
-            for entry in WalkDir::new(&blobs_root).into_iter().filter_map(Result::ok) {
+            for entry in WalkDir::new(&blobs_root) {
+                let entry = entry.map_err(|e| AppError::IoError(e.to_string()))?;
                 if !entry.file_type().is_file() {
                     continue;
                 }
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("cnblob") {
                     continue;
+                }
+                let id = path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                let header = read_blob_header_from_file(path)?;
+                header.verify_context(db.workspace_id(), id)?;
+                if blob_file_path(workspace_dir, id)? != path
+                    || header.expected_encrypted_size()? != fs::metadata(path)?.len()
+                {
+                    return Err(AppError::CryptoIntegrityFailed(
+                        "附件路径错误或密文不完整".into(),
+                    ));
                 }
                 let rel = path.strip_prefix(workspace_dir).map_err(|e| {
                     AppError::IoError(format!("failed to compute relative blob path: {e}"))
@@ -99,6 +135,18 @@ pub fn export_vault_backup(
                     .join("/");
                 blob_files.push((zip_name, path.to_path_buf()));
             }
+        }
+        let found: std::collections::HashSet<_> = blob_files.iter().map(|(_, path)| path).collect();
+        let mut missing = 0;
+        for id in required {
+            if !found.contains(&blob_file_path(workspace_dir, &id)?) {
+                missing += 1;
+            }
+        }
+        if missing > 0 {
+            return Err(AppError::InvalidInput(format!(
+                "本地缺少 {missing} 个附件或缩略图文件，未生成备份。请先下载或同步完整附件。"
+            )));
         }
         blob_files.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -112,14 +160,13 @@ pub fn export_vault_backup(
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
 
         {
-            let zip_file = File::create(&tmp_zip_path)?;
-            let mut zip = ZipWriter::new(zip_file);
+            let mut zip = ZipWriter::new(tmp_zip.as_file());
 
             let stored_opts = SimpleFileOptions::default()
                 .compression_method(CompressionMethod::Stored)
                 .large_file(true);
-            let deflated_opts = SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Deflated);
+            let deflated_opts =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
             // 1. manifest.json
             zip.start_file("manifest.json", deflated_opts)
@@ -150,13 +197,9 @@ pub fn export_vault_backup(
             file.sync_all()?;
         }
 
-        if output_path.exists() {
-            let _ = fs::remove_file(&output_path);
-        }
-        fs::rename(&tmp_zip_path, &output_path)?;
-
-        let bytes_written = fs::metadata(&output_path)?.len();
+        let bytes_written = tmp_zip.as_file().metadata()?.len();
         let pages_exported = db.get_page_tree()?.len() as u32;
+        tmp_zip.persist(&output_path).map_err(|e| e.error)?;
 
         Ok(ExportResult {
             output_path: output_path.to_string_lossy().into_owned(),
@@ -177,6 +220,14 @@ pub fn restore_vault_backup(
     backup_file_path: &Path,
     target_workspace_dir: &Path,
 ) -> AppResult<RestoreBackupResult> {
+    restore_limited(backup_file_path, target_workspace_dir, u64::MAX)
+}
+
+pub fn restore_limited(
+    backup_file_path: &Path,
+    target_workspace_dir: &Path,
+    max_bytes: u64,
+) -> AppResult<RestoreBackupResult> {
     if !backup_file_path.exists() {
         return Err(AppError::NotFound(format!(
             "backup archive '{}' not found",
@@ -185,29 +236,54 @@ pub fn restore_vault_backup(
     }
 
     let file = File::open(backup_file_path)?;
+    if file.metadata()?.len() > max_bytes {
+        return Err(AppError::InvalidInput("归档文件过大".into()));
+    }
     let mut archive = ZipArchive::new(file).map_err(map_zip_err)?;
 
-    // First validate vault.meta exists and passes structural validation
-    let meta: VaultMeta = {
-        let mut entry = archive.by_name("vault.meta").map_err(|_| {
-            AppError::CryptoIntegrityFailed("backup archive missing vault.meta".into())
-        })?;
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
-        let m: VaultMeta = serde_json::from_slice(&buf).map_err(|e| {
-            AppError::CryptoIntegrityFailed(format!("corrupted vault.meta in backup: {e}"))
-        })?;
-        m.validate()?;
-        m
-    };
-
-    // Ensure vault.db is present
-    if archive.by_name("vault.db").is_err() {
+    let manifest: BackupManifest = read_metadata(&mut archive, "manifest.json")?;
+    let meta: VaultMeta = read_metadata(&mut archive, "vault.meta")?;
+    meta.validate()?;
+    validate_blob_id(&meta.workspace_id)?;
+    if manifest.format_version != BACKUP_FORMAT_VERSION
+        || manifest.workspace_id != meta.workspace_id
+        || manifest.db_size_bytes == 0
+        || archive.by_name("vault.db").map_err(map_zip_err)?.size() != manifest.db_size_bytes
+        || archive.len().checked_sub(3) != Some(manifest.blob_count as usize)
+        || (max_bytes != u64::MAX && manifest.blob_count > 4096)
+    {
         return Err(AppError::CryptoIntegrityFailed(
-            "backup archive missing vault.db".into(),
+            "备份清单与归档内容不一致，或版本不受支持".into(),
         ));
     }
 
+    // Never extract into a user-supplied existing directory, even if it
+    // appears empty. On error we only own the directory created here.
+    fs::create_dir(target_workspace_dir)?;
+    let result = extract_backup(archive, &meta, target_workspace_dir, max_bytes);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(target_workspace_dir);
+    }
+    result
+}
+
+fn read_metadata<T: DeserializeOwned>(archive: &mut ZipArchive<File>, name: &str) -> AppResult<T> {
+    const LIMIT: u64 = 64 * 1024;
+    let entry = archive.by_name(name).map_err(map_zip_err)?;
+    let mut buf = Vec::new();
+    if entry.take(LIMIT + 1).read_to_end(&mut buf)? as u64 > LIMIT {
+        return Err(AppError::InvalidInput(format!("备份中的 {name} 过大")));
+    }
+    serde_json::from_slice(&buf)
+        .map_err(|e| AppError::CryptoIntegrityFailed(format!("备份中的 {name} 无效: {e}")))
+}
+
+fn extract_backup(
+    mut archive: ZipArchive<File>,
+    meta: &VaultMeta,
+    target_workspace_dir: &Path,
+    max_bytes: u64,
+) -> AppResult<RestoreBackupResult> {
     ensure_workspace_layout(target_workspace_dir)?;
 
     let mut blobs_restored: u32 = 0;
@@ -215,10 +291,20 @@ pub fn restore_vault_backup(
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(map_zip_err)?;
-        if entry.is_dir() {
+        let raw_name = entry.name().to_owned();
+        if raw_name == "manifest.json" {
             continue;
         }
-        let raw_name = entry.name().replace('\\', "/");
+        if entry.size() > max_bytes.saturating_sub(bytes_restored) {
+            return Err(AppError::InvalidInput("归档解压后超过容量限制".into()));
+        }
+        if entry.is_dir()
+            || (raw_name != "vault.meta"
+                && (entry.compression() != CompressionMethod::Stored
+                    || entry.size() != entry.compressed_size()))
+        {
+            return Err(AppError::InvalidInput("归档条目不是有效的密文文件".into()));
+        }
         if raw_name.contains("..") || raw_name.starts_with('/') {
             return Err(AppError::InvalidInput(format!(
                 "unsafe path in backup archive: '{raw_name}'"
@@ -226,7 +312,6 @@ pub fn restore_vault_backup(
         }
 
         let dest_path = match raw_name.as_str() {
-            "manifest.json" => continue,
             "vault.meta" => target_workspace_dir.join("vault.meta"),
             "vault.db" => target_workspace_dir.join("vault.db"),
             other => {
@@ -242,38 +327,37 @@ pub fn restore_vault_backup(
                         "invalid blob entry path in backup archive: '{other}'"
                     )));
                 }
-                let prefix = parts[0];
                 let filename = parts[1];
                 let Some(blob_id) = filename.strip_suffix(".cnblob") else {
                     return Err(AppError::InvalidInput(format!(
                         "non-cnblob file in backup blobs/: '{other}'"
                     )));
                 };
-                if prefix.len() != 2 || !prefix.chars().all(|c| c.is_ascii_alphanumeric()) {
+                let path = blob_file_path(target_workspace_dir, blob_id)?;
+                if path != target_workspace_dir.join(other) {
                     return Err(AppError::InvalidInput(format!(
                         "invalid blob prefix in backup archive: '{other}'"
                     )));
                 }
-                validate_blob_id(blob_id)?;
                 blobs_restored += 1;
-                target_workspace_dir
-                    .join("blobs")
-                    .join(prefix)
-                    .join(filename)
+                path
             }
         };
 
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut out_file = File::create(&dest_path)?;
+        let mut out_file = File::create_new(&dest_path)?;
         let copied = std::io::copy(&mut entry, &mut out_file)?;
+        if copied != entry.size() {
+            return Err(AppError::CryptoIntegrityFailed("备份文件不完整".into()));
+        }
         out_file.sync_all()?;
         bytes_restored += copied;
     }
 
     Ok(RestoreBackupResult {
-        workspace_id: meta.workspace_id,
+        workspace_id: meta.workspace_id.clone(),
         target_dir: target_workspace_dir.to_string_lossy().into_owned(),
         blobs_restored,
         bytes_restored,

@@ -145,6 +145,7 @@ pub(super) fn call(
                     workspace_ids: Some(vec![db.workspace_id().into()]),
                     scope: SearchScope::All,
                     limit: Some(20),
+                    updated_since: None,
                     tag_ids: None,
                 },
                 &HashSet::new(),

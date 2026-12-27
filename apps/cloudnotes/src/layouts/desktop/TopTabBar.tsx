@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Cloud,
   Columns2,
+  House,
   Lock,
   PanelLeft,
   PanelRight,
@@ -156,6 +157,9 @@ export function TopTabBar() {
         </IconButton>
 
         {/* Scrollable Tabs Strip */}
+        <IconButton label="工作台" size="sm" active={!activeTabId} onClick={() => useTabsStore.getState().openHome()}>
+          <House size={16} />
+        </IconButton>
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1">
           {tabs.map((tab) => {
             const active = tab.id === activeTabId;

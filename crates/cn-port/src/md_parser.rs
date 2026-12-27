@@ -164,7 +164,11 @@ pub fn parse_markdown_to_blocks(
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_STRIKETHROUGH);
 
-    let events: Vec<Event<'_>> = Parser::new_ext(markdown, options).collect();
+    // CommonMark can emit each bracket as a separate Text event. Merge text
+    // only within the same formatting context, never across code or links.
+    let events: Vec<Event<'_>> = pulldown_cmark::utils::TextMergeStream::new(
+        Parser::new_ext(markdown, options)
+    ).collect();
     let mut i = 0;
 
     while i < events.len() {
@@ -917,6 +921,22 @@ fn collect_paragraph_inlines_and_embeds(
     let mut i = 0;
     while i < slice.len() {
         match &slice[i] {
+            Event::Text(text) if text.contains("![[") => {
+                let mut remaining = text.as_ref();
+                while let Some((prefix, rest)) = remaining.split_once("![[") {
+                    let Some((inner, tail)) = rest.split_once("]]") else { break };
+                    push_text_with_wikilinks(prefix, &marks, &mut runs, ctx);
+                    let (path, label) = inner.split_once('|').unwrap_or((inner, ""));
+                    if ctx.resolve_wikilink(path).is_some() || !path.contains('.') {
+                        push_text_with_wikilinks(&format!("[[{inner}]]"), &marks, &mut runs, ctx);
+                    } else {
+                        images.push((label.to_owned(), path.trim().to_owned()));
+                    }
+                    remaining = tail;
+                }
+                push_text_with_wikilinks(remaining, &marks, &mut runs, ctx);
+                i += 1;
+            }
             Event::Start(Tag::Image { dest_url, .. }) => {
                 let dest = dest_url.to_string();
                 let mut alt = String::new();

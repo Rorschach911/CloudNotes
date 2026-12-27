@@ -1,0 +1,76 @@
+// Create a signed-update configuration and per-platform static feeds. No publication.
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+function baseUrl(value) {
+  const url = new URL(value);
+  if (url.protocol !== "https:" || url.username || url.password || url.hash || url.search
+      || !url.pathname.endsWith("/")) throw new Error("Expected an HTTPS update directory ending in /");
+  return url.href;
+}
+
+export function releaseConfig(platform, env) {
+  const endpoints = [baseUrl(env.CLOUDNOTES_UPDATE_BASE_URL) + "{{target}}-{{arch}}.json"];
+  const pubkey = env.CLOUDNOTES_UPDATER_PUBLIC_KEY?.trim();
+  if (!pubkey || !Buffer.from(pubkey, "base64").toString().startsWith("untrusted comment:")) {
+    throw new Error("Set CLOUDNOTES_UPDATER_PUBLIC_KEY to the encoded Tauri public key.");
+  }
+  const bundle = { createUpdaterArtifacts: true };
+  if (platform === "win32") {
+    if (!/^[a-f0-9]{40}$/i.test(env.WINDOWS_CERTIFICATE_THUMBPRINT)) throw new Error("Missing Authenticode thumbprint");
+    bundle.windows = {
+      certificateThumbprint: env.WINDOWS_CERTIFICATE_THUMBPRINT,
+      digestAlgorithm: "sha256", timestampUrl: "http://timestamp.digicert.com",
+    };
+  } else if (platform === "darwin") {
+    if (!env.APPLE_SIGNING_IDENTITY?.startsWith("Developer ID Application:")) {
+      throw new Error("Missing Apple Developer ID Application signing identity");
+    }
+    bundle.macOS = { signingIdentity: env.APPLE_SIGNING_IDENTITY };
+  } else throw new Error("Unsupported desktop release platform");
+  return { build: { beforeBuildCommand: null }, bundle, plugins: { updater: { endpoints, pubkey, requireSignedVersion: true } } };
+}
+
+export function stageDesktop(platform, dir, output, version, base) {
+  const mac = platform === "darwin";
+  if (!["win32", "darwin"].includes(platform) || !/^\d+\.\d+\.\d+$/.test(version)) {
+    throw new Error("Expected a supported platform and a stable version");
+  }
+  function single(folder, suffix) {
+    const files = readdirSync(join(dir, folder)).filter((name) => name.endsWith(suffix));
+    if (files.length !== 1) throw new Error("Expected one " + suffix + " in " + folder);
+    return join(dir, folder, files[0]);
+  }
+  const installer = mac ? single("macos", ".app.tar.gz") : single("nsis", "-setup.exe");
+  const signature = readFileSync(installer + ".sig", "utf8").trim();
+  const trusted = Buffer.from(signature, "base64").toString().split(/\r?\n/)
+    .find((line) => line.startsWith("trusted comment:"));
+  if (!trusted?.split("\t").includes("version:" + version)) {
+    throw new Error("No matching signed version in the updater signature");
+  }
+  const asset = "v" + version + "/" + basename(installer);
+  const url = new URL(asset, baseUrl(base)).href;
+  const targetDir = join(output, "v" + version);
+  if (existsSync(output)) throw new Error("Use an empty staging location for this build");
+  mkdirSync(targetDir, { recursive: true });
+  const assets = [installer, installer + ".sig"];
+  if (mac) assets.push(single("dmg", ".dmg"));
+  for (const path of assets) copyFileSync(path, join(targetDir, basename(path)));
+  for (const platformKey of mac ? ["darwin-aarch64", "darwin-x86_64"] : ["windows-x86_64"]) {
+    const manifest = { version, platforms: { [platformKey]: { signature, url } } };
+    writeFileSync(join(output, platformKey + ".json"), JSON.stringify(manifest, null, 2) + "\n");
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const root = resolve("target");
+  const config = JSON.parse(readFileSync("apps/cloudnotes/src-tauri/tauri.conf.json", "utf8"));
+  if (process.argv[2] === "config") {
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, "desktop.conf.json"), JSON.stringify(releaseConfig(process.platform, process.env)));
+  } else if (process.argv[2] === "stage") {
+    stageDesktop(process.platform, resolve(process.argv[3]), join(root, "desktop-release"),
+      config.version, process.env.CLOUDNOTES_UPDATE_BASE_URL);
+  } else throw new Error("Use config or stage <bundle-directory>");
+}

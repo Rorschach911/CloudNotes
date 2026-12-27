@@ -22,6 +22,7 @@ import {
   FileCode2,
   FileText,
   Filter,
+  GanttChart,
   LayoutGrid,
   List as ListIcon,
   Loader2,
@@ -32,7 +33,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useMemo, useRef, useState } from "react";
 import {
   createDatabaseField,
   createDatabaseRow,
@@ -51,7 +52,12 @@ import {
   updateDatabaseView,
 } from "@/lib/ipc";
 import { useTabsStore } from "@/stores/tabsStore";
+import { useDatabaseRefresh } from "./refresh";
 import { DatabaseCell } from "./DatabaseCell";
+import { CellConflicts } from "./CellConflicts";
+import { AdvancedFields, Automation, buildFieldOptions, useRelatedTables } from "./AdvancedFields";
+import { cellPatch, projectRows } from "./computed";
+import { Timeline } from "./Timeline";
 import {
   applyFiltersAndSorts,
   computeColumnAggregation,
@@ -64,6 +70,7 @@ import {
   VIEW_TYPE_META,
   type AggregationType,
   type FilterOperator,
+  type FieldOptions,
   type SelectOption,
   type ViewConfig,
 } from "./databaseUtils";
@@ -103,10 +110,15 @@ const ADDABLE_FIELD_TYPES: DatabaseFieldType[] = [
   "created_time",
   "updated_time",
   "auto_id",
+  "relation",
+  "rollup",
+  "formula",
 ];
 
 function ViewIcon({ type }: { type: DatabaseViewType }) {
   switch (type) {
+    case "timeline":
+      return <GanttChart size={13} />;
     case "board":
       return <Columns3 size={13} />;
     case "calendar":
@@ -120,7 +132,11 @@ function ViewIcon({ type }: { type: DatabaseViewType }) {
   }
 }
 
-export function DatabaseView({
+export function DatabaseView(props: DatabaseViewProps) {
+  return <DatabaseViewContent key={JSON.stringify([props.workspaceId, props.databaseId, props.pageId])} {...props} />;
+}
+
+function DatabaseViewContent({
   workspaceId,
   pageId,
   databaseId,
@@ -141,6 +157,10 @@ export function DatabaseView({
   const [titleDraft, setTitleDraft] = useState("");
   const [descDraft, setDescDraft] = useState("");
   const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const titleDirty = useRef<string | null>(null);
+  const descriptionDirty = useRef<string | null>(null);
+  const [unsavedTitle, setUnsavedTitle] = useState(false);
+  const [unsavedDescription, setUnsavedDescription] = useState(false);
 
   // Toolbar search
   const [searchQuery, setSearchQuery] = useState("");
@@ -148,6 +168,9 @@ export function DatabaseView({
   // Add Field form
   const [newFieldName, setNewFieldName] = useState("");
   const [newFieldType, setNewFieldType] = useState<DatabaseFieldType>("text");
+  const [newOptions, setNewOptions] = useState<FieldOptions>({});
+  const tables = useRelatedTables(workspaceId, data?.fields, data);
+  const projectedRows = useMemo(() => data ? projectRows(data.rows, data.fields, tables) : [], [data, tables]);
 
   // Calendar state (YYYY-MM)
   const [calendarMonth, setCalendarMonth] = useState(() => {
@@ -208,7 +231,7 @@ export function DatabaseView({
   };
 
   const loadData = useCallback(
-    async (silent = false) => {
+    async (silent: boolean, current: () => boolean) => {
       if (!silent) {
         setLoading(true);
         setError(null);
@@ -220,13 +243,14 @@ export function DatabaseView({
         } else if (pageId) {
           fetched = await getDatabaseByPageId(workspaceId, pageId);
         }
+        if (!current()) return;
         if (!fetched) {
           setError("未找到对应的多维表数据");
           return;
         }
         setData(fetched);
-        setTitleDraft(fetched.database.title);
-        setDescDraft(fetched.database.description);
+        if (titleDirty.current === null) setTitleDraft(fetched.database.title);
+        if (descriptionDirty.current === null) setDescDraft(fetched.database.description);
         if (fetched.database.page_id) {
           syncTabMeta(fetched.database.page_id, {
             title: fetched.database.title,
@@ -238,17 +262,15 @@ export function DatabaseView({
           return fetched?.views[0]?.id ?? null;
         });
       } catch (err) {
-        if (!silent) setError(formatAppError(err));
+        if (!silent && current()) setError(formatAppError(err));
       } finally {
-        if (!silent) setLoading(false);
+        if (current()) setLoading(false);
       }
     },
     [workspaceId, pageId, databaseId, syncTabMeta],
   );
 
-  useEffect(() => {
-    void loadData(false);
-  }, [loadData]);
+  const refresh = useDatabaseRefresh(workspaceId, loadData);
 
   const activeView: DatabaseViewDef | null = useMemo(() => {
     if (!data || data.views.length === 0) return null;
@@ -266,13 +288,13 @@ export function DatabaseView({
   const filteredRows = useMemo(() => {
     if (!data) return [];
     return applyFiltersAndSorts(
-      data.rows,
+      projectedRows,
       data.fields,
       viewConfig,
       searchQuery,
       data.database.auto_id_prefix,
     );
-  }, [data, viewConfig, searchQuery]);
+  }, [data, viewConfig, searchQuery, projectedRows]);
 
   const saveViewConfig = async (patch: Partial<ViewConfig>) => {
     if (!data || !activeView) return;
@@ -302,21 +324,58 @@ export function DatabaseView({
 
   const commitTitle = async (overrideTitle?: string) => {
     if (!data) return;
-    const next = (overrideTitle ?? titleDraft).trim() || "未命名多维表";
-    if (next === data.database.title) return;
+    const submitted = overrideTitle ?? titleDraft;
+    const next = submitted.trim() || "未命名多维表";
+    if (next === data.database.title) {
+      titleDirty.current = null;
+      setUnsavedTitle(false);
+      return;
+    }
+    titleDirty.current = submitted;
     try {
-      const updated = await updateDatabase({
+      const updated = await refresh.write(updateDatabase({
         workspace_id: workspaceId,
         database_id: data.database.id,
+        expected_title: data.database.title,
         title: next,
-      });
-      setData((prev) => (prev ? { ...prev, database: updated } : prev));
-      setTitleDraft(updated.title);
+      }));
+      setData((prev) => (prev && prev.database.hlc <= updated.hlc ? { ...prev, database: updated } : prev));
+      if (titleDirty.current === submitted) {
+        titleDirty.current = null;
+        setUnsavedTitle(false);
+        setTitleDraft(updated.title);
+      }
       if (updated.page_id) {
         syncTabMeta(updated.page_id, { title: updated.title });
       }
     } catch (err) {
       pushToast({ title: "重命名多维表失败", description: formatAppError(err), variant: "error" });
+      setUnsavedTitle(true);
+      refresh.refresh();
+    }
+  };
+
+  const commitDescription = async () => {
+    if (!data) return;
+    if (descDraft === data.database.description) {
+      descriptionDirty.current = null;
+      setUnsavedDescription(false);
+      return;
+    }
+    try {
+      const updated = await refresh.write(updateDatabase({
+        workspace_id: workspaceId, database_id: data.database.id,
+        description: descDraft, expected_description: data.database.description,
+      }));
+      if (descriptionDirty.current === descDraft) {
+        descriptionDirty.current = null;
+        setUnsavedDescription(false);
+      }
+      setData((prev) => (prev && prev.database.hlc <= updated.hlc ? { ...prev, database: updated } : prev));
+    } catch (err) {
+      pushToast({ title: "保存描述失败", description: formatAppError(err), variant: "error" });
+      setUnsavedDescription(true);
+      refresh.refresh();
     }
   };
 
@@ -369,31 +428,28 @@ export function DatabaseView({
     }
   };
 
-  const handleUpdateRowCell = async (row: DatabaseRowItem, fieldId: string, nextVal: unknown) => {
-    if (!data) return;
-    const currentVals = parseRowValues(row);
-    const nextVals = { ...currentVals, [fieldId]: nextVal };
-    const nextJson = JSON.stringify(nextVals);
-    setData((prev) =>
-      prev
-        ? {
-            ...prev,
-            rows: prev.rows.map((r) => (r.id === row.id ? { ...r, values_json: nextJson } : r)),
-          }
-        : prev,
-    );
+  const handleUpdateRowCell = async (
+    row: DatabaseRowItem, fieldId: string, nextVal: unknown, resolveVersions?: string[],
+  ) => {
+    if (!data) return false;
+    const raw = data.rows.find((r) => r.id === row.id);
+    if (!raw) return false;
     try {
-      const updated = await updateDatabaseRow({
+      const updated = await refresh.write(updateDatabaseRow({
         workspace_id: workspaceId,
         database_id: data.database.id,
         row_id: row.id,
-        values_json: nextJson,
-      });
+        ...cellPatch(raw, fieldId, nextVal),
+        resolve_cell_hlcs: resolveVersions,
+      }));
       setData((prev) =>
-        prev ? { ...prev, rows: prev.rows.map((r) => (r.id === updated.id ? updated : r)) } : prev,
+        prev ? { ...prev, rows: prev.rows.map((r) => (r.id === updated.id && r.hlc < updated.hlc ? updated : r)) } : prev,
       );
+      return true;
     } catch (err) {
       pushToast({ title: "保存单元格失败", description: formatAppError(err), variant: "error" });
+      refresh.refresh();
+      return false;
     }
   };
 
@@ -401,20 +457,24 @@ export function DatabaseView({
     row: DatabaseRowItem,
     patch: { title?: string; icon?: string | null },
   ) => {
-    if (!data) return;
+    if (!data) return false;
     try {
-      const updated = await updateDatabaseRow({
+      const updated = await refresh.write(updateDatabaseRow({
         workspace_id: workspaceId,
         database_id: data.database.id,
         row_id: row.id,
         title: patch.title,
+        expected_title: patch.title === undefined ? undefined : row.title,
         icon: patch.icon === undefined ? undefined : (patch.icon ?? ""),
-      });
+      }));
       setData((prev) =>
-        prev ? { ...prev, rows: prev.rows.map((r) => (r.id === updated.id ? updated : r)) } : prev,
+        prev ? { ...prev, rows: prev.rows.map((r) => (r.id === updated.id && r.hlc < updated.hlc ? updated : r)) } : prev,
       );
+      return true;
     } catch (err) {
       pushToast({ title: "更新记录失败", description: formatAppError(err), variant: "error" });
+      refresh.refresh();
+      return false;
     }
   };
 
@@ -439,9 +499,12 @@ export function DatabaseView({
         database_id: data.database.id,
         name,
         field_type: newFieldType,
+        options_json: buildFieldOptions(newFieldType, newOptions, data.fields),
       });
       setData((prev) => (prev ? { ...prev, fields: [...prev.fields, created] } : prev));
       setNewFieldName("");
+      setNewOptions({});
+      setNewFieldType("text");
       close?.();
     } catch (err) {
       pushToast({ title: "新增字段失败", description: formatAppError(err), variant: "error" });
@@ -557,7 +620,7 @@ export function DatabaseView({
           : "flex h-full flex-col overflow-hidden bg-[var(--cn-bg-app)]"
       }
     >
-      <div ref={printRef} className={inline ? "space-y-3" : "flex-1 overflow-y-auto px-6 py-6 sm:px-10"}>
+      <div ref={printRef} {...refresh.events} className={inline ? "space-y-3" : "flex-1 overflow-y-auto px-6 py-6 sm:px-10"}>
         <div className={inline ? "" : "mx-auto max-w-6xl space-y-4"}>
           {/* Database Header */}
           <div className="flex flex-wrap items-center gap-2">
@@ -587,12 +650,12 @@ export function DatabaseView({
               ref={titleInputRef}
               type="text"
               value={titleDraft}
-              onChange={(e) => setTitleDraft(e.target.value)}
+              onChange={(e) => { titleDirty.current = e.target.value; setTitleDraft(e.target.value); }}
               onBlur={() => void commitTitle()}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                   e.preventDefault();
-                  void commitTitle();
+                  e.currentTarget.blur();
                 }
               }}
               placeholder="输入多维表标题..."
@@ -673,20 +736,33 @@ export function DatabaseView({
             <input
               type="text"
               value={descDraft}
-              onChange={(e) => setDescDraft(e.target.value)}
-              onBlur={() => {
-                if (descDraft !== data.database.description) {
-                  void updateDatabase({
-                    workspace_id: workspaceId,
-                    database_id: data.database.id,
-                    description: descDraft,
-                  }).then((u) => setData((p) => (p ? { ...p, database: u } : p)));
-                }
-              }}
+              onChange={(e) => { descriptionDirty.current = e.target.value; setDescDraft(e.target.value); }}
+              onBlur={() => void commitDescription()}
               placeholder={isTauriRuntime() ? "添加多维表描述（支持全库 SQLCipher 端到端加密）..." : "添加多维表描述…"}
               className="w-full border-0 bg-transparent text-xs text-[var(--cn-text-muted)] outline-none"
             />
           )}
+
+          {(unsavedTitle || unsavedDescription) && (
+            <div role="alert" className="space-y-2 break-all rounded-lg bg-[var(--cn-warning-soft)] p-3 text-xs print:hidden">
+              <p>输入未保存，已保留在上方输入框中。请核对后重新编辑并保存。</p>
+              {unsavedTitle && <p>当前表名为 {data.database.title}</p>}
+              {unsavedDescription && <p>当前描述为 {data.database.description || "（空）"}</p>}
+              <Button size="sm" variant="secondary" onClick={() => {
+                if (unsavedTitle) {
+                  titleDirty.current = null;
+                  setTitleDraft(data.database.title);
+                  setUnsavedTitle(false);
+                }
+                if (unsavedDescription) {
+                  descriptionDirty.current = null;
+                  setDescDraft(data.database.description);
+                  setUnsavedDescription(false);
+                }
+              }}>放弃未保存的输入</Button>
+            </div>
+          )}
+          <CellConflicts data={data} tables={tables} resolve={handleUpdateRowCell} />
 
           {/* View Tabs + Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--cn-border)] pb-2">
@@ -736,7 +812,7 @@ export function DatabaseView({
                 }
                 content={(close) => (
                   <div className="w-40 space-y-1 p-1.5">
-                    {(["table", "board", "calendar", "gallery", "list"] as DatabaseViewType[]).map(
+                    {(["table", "board", "calendar", "gallery", "list", "timeline"] as DatabaseViewType[]).map(
                       (vt) => (
                         <button
                           key={vt}
@@ -995,6 +1071,20 @@ export function DatabaseView({
               />
 
               {/* Fields Management Popover */}
+              <Automation fields={data.fields} save={async (field, rule) => {
+                try {
+                  const updated = await updateDatabaseField({
+                    workspace_id: workspaceId, database_id: data.database.id, field_id: field.id,
+                    options_json: JSON.stringify({ ...parseFieldOptions(field), automation: rule }),
+                  });
+                  setData((prev) => prev ? {
+                    ...prev, fields: prev.fields.map((f) => f.id === updated.id ? updated : f),
+                  } : prev);
+                  pushToast({ title: rule ? "自动化规则已保存" : "自动化规则已删除", variant: "success" });
+                } catch (cause) {
+                  pushToast({ title: "自动化规则保存失败", description: formatAppError(cause), variant: "error" });
+                }
+              }} />
               <Popover
                 placement="bottom-end"
                 trigger={
@@ -1005,7 +1095,7 @@ export function DatabaseView({
                 content={(close) => {
                   const hiddenSet = new Set(viewConfig.hiddenFieldIds ?? []);
                   return (
-                    <div className="w-72 space-y-2.5 p-2.5 text-xs">
+                    <div className="max-h-[70vh] w-72 space-y-2.5 overflow-y-auto p-2.5 text-xs">
                       <div className="font-semibold text-[var(--cn-text-primary)]">字段显示与管理</div>
                       <div className="max-h-48 space-y-1 overflow-y-auto">
                         {data.fields.map((f) => {
@@ -1071,7 +1161,7 @@ export function DatabaseView({
                           />
                           <select
                             value={newFieldType}
-                            onChange={(e) => setNewFieldType(e.target.value as DatabaseFieldType)}
+                            onChange={(e) => { setNewFieldType(e.target.value as DatabaseFieldType); setNewOptions({}); }}
                             className="h-7 rounded border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] px-1.5 text-xs"
                           >
                             {ADDABLE_FIELD_TYPES.map((ft) => (
@@ -1081,6 +1171,8 @@ export function DatabaseView({
                             ))}
                           </select>
                         </div>
+                        <AdvancedFields workspaceId={workspaceId} fields={data.fields} type={newFieldType}
+                          options={newOptions} setOptions={setNewOptions} tables={tables} />
                         <Button
                           variant="primary"
                           size="sm"
@@ -1109,6 +1201,9 @@ export function DatabaseView({
           {/* =============================================================== */}
           {/* VIEW 1: TABLE VIEW                                              */}
           {/* =============================================================== */}
+          {currentViewType === "timeline" && (
+            <Timeline fields={data.fields} rows={filteredRows} config={viewConfig} update={saveViewConfig} open={handleOpenRowPage} />
+          )}
           {currentViewType === "table" && (
             <div className="overflow-x-auto rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)]">
               <table className="w-full border-collapse text-left text-xs">
@@ -1155,13 +1250,14 @@ export function DatabaseView({
                               className="border-r border-[var(--cn-border)] px-2 py-1.5 align-middle last:border-r-0"
                             >
                               <DatabaseCell
+                                tables={tables}
                                 row={row}
                                 field={field}
                                 value={vals[field.id]}
                                 autoIdPrefix={data.database.auto_id_prefix}
                                 compact={inline}
-                                onChangeValue={(v) => void handleUpdateRowCell(row, field.id, v)}
-                                onChangeTitle={(t) => void handleUpdateRowMeta(row, { title: t })}
+                                onChangeValue={(v) => handleUpdateRowCell(row, field.id, v)}
+                                onChangeTitle={(t) => handleUpdateRowMeta(row, { title: t })}
                                 onChangeIcon={(ic) => void handleUpdateRowMeta(row, { icon: ic })}
                                 onOpenRowPage={handleOpenRowPage}
                                 onAddSelectOption={handleAddSelectOption}
@@ -1335,13 +1431,14 @@ export function DatabaseView({
                                         className="max-w-full"
                                       >
                                         <DatabaseCell
+                                          tables={tables}
                                           row={row}
                                           field={pf}
                                           value={vals[pf.id]}
                                           autoIdPrefix={data.database.auto_id_prefix}
                                           compact
                                           onChangeValue={(v) =>
-                                            void handleUpdateRowCell(row, pf.id, v)
+                                            handleUpdateRowCell(row, pf.id, v)
                                           }
                                         />
                                       </div>
@@ -1571,12 +1668,13 @@ export function DatabaseView({
                             </span>
                             <div className="min-w-0 flex-1">
                               <DatabaseCell
+                                tables={tables}
                                 row={row}
                                 field={mf}
                                 value={vals[mf.id]}
                                 autoIdPrefix={data.database.auto_id_prefix}
                                 compact
-                                onChangeValue={(v) => void handleUpdateRowCell(row, mf.id, v)}
+                                onChangeValue={(v) => handleUpdateRowCell(row, mf.id, v)}
                               />
                             </div>
                           </div>
@@ -1626,12 +1724,13 @@ export function DatabaseView({
                       {inlineFields.map((f) => (
                         <div key={f.id} className="max-w-[140px]">
                           <DatabaseCell
+                            tables={tables}
                             row={row}
                             field={f}
                             value={vals[f.id]}
                             autoIdPrefix={data.database.auto_id_prefix}
                             compact
-                            onChangeValue={(v) => void handleUpdateRowCell(row, f.id, v)}
+                            onChangeValue={(v) => handleUpdateRowCell(row, f.id, v)}
                           />
                         </div>
                       ))}

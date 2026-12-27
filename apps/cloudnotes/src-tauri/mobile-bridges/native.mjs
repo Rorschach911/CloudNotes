@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { installIosCapture } from "./ios/project.mjs";
 
 const script = fileURLToPath(import.meta.url);
 const tauriRoot = resolve(dirname(script), "..");
@@ -48,6 +49,88 @@ function installLocalNetwork(root, main, xml) {
     ? xml : xml.replace(/<application\b/, '<uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK"/>\n    <application');
 }
 
+function installCapture(root, main, xml) {
+  const gradle = join(root, "app/build.gradle.kts");
+  if (!existsSync(gradle)) return xml;
+  const source = readFileSync(gradle, "utf8");
+  if (!source.includes("CLOUDNOTES_TEST_APK")) {
+    writeFileSync(gradle, source + `
+// The standalone test APK is release-optimized but never shares production app data.
+if (System.getenv("CLOUDNOTES_TEST_APK") == "1") {
+    android.buildTypes.getByName("release").applicationIdSuffix = ".testing"
+}
+`);
+  }
+  if (!/<activity\b/.test(xml)) return xml;
+  const paths = readdirSync(main, { recursive: true }).filter((name) => /(^|[\\/])MainActivity\.kt$/.test(name));
+  if (paths.length !== 1) throw new Error("Expected one generated MainActivity.kt");
+  const path = join(main, paths[0]);
+  const activity = readFileSync(path, "utf8");
+  if (!activity.includes("cloudNotesShare.bind(webView)")) {
+    const declaration = /class\s+MainActivity\s*:\s*TauriActivity\(\)\s*\{/;
+    if (!declaration.test(activity) || /fun\s+onNewIntent\s*\(/.test(activity)) {
+      throw new Error("Unexpected MainActivity.kt. Integrate the incoming share hook before building.");
+    }
+    let next = activity.replace(declaration, `$&
+  private val cloudNotesShare = app.cloudnotes.mobile.capture.IncomingShare(this)
+  override fun onNewIntent(intent: android.content.Intent) {
+    super.onNewIntent(intent)
+    cloudNotesShare.offer(intent)
+  }
+`);
+    if (!/fun\s+onWebViewCreate\s*\(/.test(next)) {
+      next = next.replace(declaration, `$&
+  override fun onWebViewCreate(webView: android.webkit.WebView) {
+    super.onWebViewCreate(webView)
+  }
+`);
+    }
+    if (!next.includes("super.onWebViewCreate(webView)")) throw new Error("Missing WebView hook");
+    writeFileSync(path, next.replace("super.onWebViewCreate(webView)", "$&\n    cloudNotesShare.bind(webView)"));
+  }
+  if (!xml.includes('android:name="android.app.shortcuts"')) {
+    const launcher = /<activity\b[^>]*android:name="(?:app\.cloudnotes\.desktop)?\.MainActivity"[^>]*>/;
+    if (!launcher.test(xml)) throw new Error("Missing launcher activity for capture shortcut");
+    xml = xml.replace(launcher, `$&
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/capture_shortcuts"/>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="*/*"/>
+            </intent-filter>`).replace("</application>", `
+        <receiver android:name="app.cloudnotes.mobile.capture.CaptureWidget" android:exported="false"
+                  android:label="@string/capture_note">
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/capture_widget"/>
+        </receiver>
+    </application>`);
+  }
+  const capture = join(main, "java/app/cloudnotes/mobile/capture");
+  mkdirSync(capture, { recursive: true });
+  cpSync(join(dirname(script), "android/IncomingShare.kt"), join(capture, "IncomingShare.kt"));
+  const resource = (file, contents) => {
+    const path = join(main, "res", file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, contents);
+  };
+  const appId = "app.cloudnotes.desktop" + (process.env.CLOUDNOTES_TEST_APK === "1" ? ".testing" : "");
+  resource("values/capture.xml", '<resources><string name="capture_note">快速记录</string></resources>');
+  resource("xml/capture_shortcuts.xml", `<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+  <shortcut android:shortcutId="quick_capture" android:shortcutShortLabel="@string/capture_note">
+    <intent android:action="app.cloudnotes.QUICK_CAPTURE"
+        android:targetPackage="${appId}" android:targetClass="app.cloudnotes.desktop.MainActivity"/>
+  </shortcut>
+</shortcuts>`);
+  resource("xml/capture_widget.xml", `<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:initialLayout="@layout/capture_widget" android:minWidth="100dp" android:minHeight="44dp"
+    android:updatePeriodMillis="0" android:widgetCategory="home_screen"/>`);
+  resource("layout/capture_widget.xml", `<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/capture_note" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:gravity="center" android:text="@string/capture_note" android:textSize="16sp"
+    android:textColor="#ffffff" android:background="#3156be"/>`);
+  return xml;
+}
+
 export function prepareAndroid(root, icons) {
   const main = join(root, "app/src/main");
   const manifest = join(main, "AndroidManifest.xml");
@@ -59,7 +142,7 @@ export function prepareAndroid(root, icons) {
   xml = /android:allowBackup=/.test(xml)
     ? xml.replace(/android:allowBackup="[^"]*"/, 'android:allowBackup="false"')
     : xml.replace(/<application\b/, '<application android:allowBackup="false"');
-  writeFileSync(manifest, installLocalNetwork(root, main, xml));
+  writeFileSync(manifest, installCapture(root, main, installLocalNetwork(root, main, xml)));
   const security = join(main, "java/app/cloudnotes/mobile/security");
   mkdirSync(security, { recursive: true });
   cpSync(join(dirname(script), "android/CloudNotesCredentials.java"), join(security, "CloudNotesCredentials.java"));
@@ -83,6 +166,10 @@ if (resolve(process.argv[1]) === script) {
   try {
     run("icon", join(tauriRoot, "icons/icon.png"), "--output", icons, "--ios-color", "#0b1230");
     (platform === "ios" ? prepareIos : prepareAndroid)(project, icons);
+    if (platform === "ios") {
+      const config = JSON.parse(readFileSync(join(tauriRoot, "tauri.conf.json"), "utf8"));
+      installIosCapture(project, config, args);
+    }
   } finally {
     rmSync(icons, { recursive: true, force: true });
   }

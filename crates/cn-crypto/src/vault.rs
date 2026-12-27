@@ -60,6 +60,23 @@ impl VaultMeta {
         recovery_words: &[String],
         kdf_override: Option<KdfParams>,
     ) -> AppResult<(Self, VaultKeys)> {
+        let keys = VaultKeys::from_dek(&generate_random_key_32())?;
+        let meta = Self::wrap_existing_keys(
+            workspace_id, key_mode, master_password, recovery_words, kdf_override, &keys,
+        )?;
+        Ok((meta, keys))
+    }
+
+    /// Bind an unlocked workspace to this installation's credentials while
+    /// preserving the existing keys for its encrypted database and remote.
+    pub fn wrap_existing_keys(
+        workspace_id: impl Into<String>,
+        key_mode: KeyMode,
+        master_password: &str,
+        recovery_words: &[String],
+        kdf_override: Option<KdfParams>,
+        keys: &VaultKeys,
+    ) -> AppResult<Self> {
         let workspace_id = workspace_id.into();
         if workspace_id.trim().is_empty() {
             return Err(AppError::InvalidInput(
@@ -76,15 +93,14 @@ impl VaultMeta {
         kdf.validate()?;
         let salt = kdf.salt_bytes()?;
 
-        let dek = generate_random_key_32();
         let kek_pw = derive_kek_password(master_password.as_bytes(), &kdf)?;
         let kek_rk = derive_recovery_kek(recovery_words, &salt)?;
 
         let pw_aad = dek_password_aad(&workspace_id);
         let rk_aad = dek_recovery_aad(&workspace_id);
 
-        let wrapped_dek_password = wrap_key_32(&kek_pw, &dek, pw_aad.as_bytes())?;
-        let wrapped_dek_recovery = wrap_key_32(&kek_rk, &dek, rk_aad.as_bytes())?;
+        let wrapped_dek_password = wrap_key_32(&kek_pw, &keys.dek, pw_aad.as_bytes())?;
+        let wrapped_dek_recovery = wrap_key_32(&kek_rk, &keys.dek, rk_aad.as_bytes())?;
 
         let now = now_ms();
         let meta = Self {
@@ -99,8 +115,7 @@ impl VaultMeta {
             password_rotated_at: now,
             recovery_salt_b64: None,
         };
-        let keys = VaultKeys::from_dek(&dek)?;
-        Ok((meta, keys))
+        Ok(meta)
     }
 
     /// Validate metadata version, cipher suite, and KDF parameters.

@@ -6,7 +6,7 @@ mod files;
 #[cfg(test)]
 mod tests;
 
-pub use files::blob;
+pub use files::{blob, import_transfer};
 
 use cn_core::{
     AppError, AppResult, CreateWorkspaceInput, InitMasterSecurityInput, KeyMode, LockMode,
@@ -155,6 +155,10 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
             ))
         }
         "move_page_cross_workspace" => encode(core.move_page_cross_workspace(input(args)?)?),
+        "private_access_history" => {
+            params!(args; workspace_id: String, clear: bool);
+            encode(core.private_access_history(&workspace_id, clear)?)
+        }
 
         "create_page" => encode(core.create_page(input(args)?)?),
         "move_page" => encode(core.move_page(input(args)?)?),
@@ -183,11 +187,55 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
             params!(args; workspace_id: String, folder_id: String);
             encode(core.get_folder_items(&workspace_id, &folder_id)?)
         }
+        "workspace_overview" => {
+            params!(args; workspace_id: String);
+            encode(core.workspace_overview(&workspace_id)?)
+        }
+        "record_page_visit" => {
+            params!(args; workspace_id: String, page_id: String);
+            encode(core.record_page_visit(&workspace_id, &page_id)?)
+        }
+        "update_workbench_preferences" => {
+            params!(args; workspace_id: String, prefs: cn_core::WorkbenchPreferences);
+            encode(core.update_workbench_preferences(&workspace_id, &prefs)?)
+        }
+        "create_template_note" => {
+            params!(args; workspace_id: String, template: cn_core::BuiltInTemplate, date: String, automatic: bool);
+            encode(core.create_template_note(&workspace_id, template, &date, automatic)?)
+        }
         "get_page_blocks" => {
             params!(args; workspace_id: String, page_id: String);
             encode(core.get_page_blocks(&workspace_id, &page_id)?)
         }
-        "apply_block_mutations" => encode(core.apply_block_mutations(input(args)?)?),
+        "apply_block_mutations" => {
+            let request: cn_core::ApplyBlockMutationsInput = input(args)?;
+            encode(core.apply_checked_block_mutations(request.into())?)
+        }
+        "apply_checked_block_mutations" => encode(core.apply_checked_block_mutations(input(args)?)?),
+        "draft_cache_key" => {
+            params!(args; workspace_id: String);
+            encode(core.draft_cache_key(&workspace_id)?)
+        }
+        "get_page_draft" => {
+            params!(args; workspace_id: String, page_id: String, client_id: String);
+            encode(core.get_page_draft(&workspace_id, &page_id, &client_id)?)
+        }
+        "save_page_draft" => {
+            params!(args; workspace_id: String, page_id: String, client_id: String, draft: cn_core::PageDraft);
+            encode(core.save_page_draft(&workspace_id, &page_id, &client_id, &draft)?)
+        }
+        "delete_page_draft" => {
+            params!(args; workspace_id: String, page_id: String, client_id: String, id: String);
+            encode(core.delete_page_draft(&workspace_id, &page_id, &client_id, &id)?)
+        }
+        "create_snapshot_copy" => {
+            params!(args; workspace_id: String, page_id: String, snapshot_id: String);
+            encode(core.create_snapshot_copy(&workspace_id, &page_id, &snapshot_id)?)
+        }
+        "get_snapshot_blocks" => {
+            params!(args; workspace_id: String, page_id: String, snapshot_id: String);
+            encode(core.get_snapshot_blocks(&workspace_id, &page_id, &snapshot_id)?)
+        }
         "get_backlinks" => {
             params!(args; workspace_id: String, target_page_id: String, target_block_id: Option<String>);
             encode(core.get_backlinks(
@@ -209,10 +257,27 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
             encode(core.create_page_snapshot(&workspace_id, &page_id, reason.as_deref())?)
         }
         "restore_page_snapshot" => {
-            params!(args; workspace_id: String, snapshot_id: String);
-            encode(core.restore_page_snapshot(&workspace_id, &snapshot_id)?)
+            params!(args; workspace_id: String, page_id: String, snapshot_id: String,
+                expected_hlcs: std::collections::BTreeMap<String, String>);
+            encode(core.restore_page_snapshot(&workspace_id, &page_id, &snapshot_id, &expected_hlcs)?)
         }
         "ingest_attachment_bytes" => files::upload(core, input(args)?),
+        "update_canvas_position" => {
+            params!(args; workspace_id: String, page_id: String, x: u32, y: u32);
+            encode(core.update_canvas_position(&workspace_id, &page_id, x, y)?)
+        }
+        "library_index" => {
+            params!(args; workspace_id: String);
+            encode(core.library_index(&workspace_id)?)
+        }
+        "search_history" => {
+            params!(args; workspace_id: String, term: Option<String>);
+            encode(core.search_history(&workspace_id, term.as_deref())?)
+        }
+        "delete_tag" => {
+            params!(args; workspace_id: String, tag_id: String);
+            encode(core.delete_tag(&workspace_id, &tag_id)?)
+        }
         "search_workspace" => {
             params!(args; query: SearchQuery);
             encode(core.search_workspace(query)?)
@@ -224,6 +289,14 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
         "upsert_tag" => {
             params!(args; workspace_id: String, id: Option<String>, name: String, color: String);
             encode(core.upsert_tag(&workspace_id, id.as_deref(), &name, &color)?)
+        }
+        "list_page_tags" => {
+            params!(args; workspace_id: String);
+            encode(core.list_page_tags(&workspace_id)?)
+        }
+        "change_page_tag" => {
+            params!(args; workspace_id: String, page_id: String, tag_id: String, assigned: bool);
+            encode(core.change_page_tag(&workspace_id, &page_id, &tag_id, assigned)?)
         }
         "set_page_tags" => {
             params!(args; workspace_id: String, page_id: String, tag_ids: Vec<String>);

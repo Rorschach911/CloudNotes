@@ -11,13 +11,17 @@ desktop = ["cn-security/os-keyring"]
 cn-core.workspace = true
 cn-crypto.workspace = true
 cn-mcp.workspace = true
+cn-port.workspace = true
 cn-security = { path = "../cn-security", default-features = false }
 cn-storage.workspace = true
+cn-sync.workspace = true
 chrono.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+tokio.workspace = true
+zip.workspace = true

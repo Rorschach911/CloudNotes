@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { exportVaultBackup, getPageTree, resolveBlobUrl, uploadAttachment } from "../ipc";
+import { exportVaultBackup, getPageTree, importTransfer, resolveBlobUrl, uploadAttachment } from "../ipc";
 import {
   hasWebSession, loginWeb, logoutWeb, SESSION_ENDED, setWebSession, VAULT_LOCKED, watchWebSession, webGet, webPost,
 } from "../web";
@@ -23,6 +23,33 @@ describe("Web client", () => {
     useSecurityStore.setState(useSecurityStore.getInitialState());
   });
 
+  it("rejects plain HTTP, personal passwords and cross-account transfer uploads", async () => {
+    const file = { name: "vault.cnote-transfer", size: 10 } as File;
+    const code = "CN-MOVE-" + "a".repeat(32);
+    Object.assign(window, { location: { origin: "http://server.example" } });
+    await expect(importTransfer(file, code)).rejects.toThrow("HTTPS");
+    Object.assign(window, { location: { origin: "https://server.example" } });
+    await expect(importTransfer(file, "private-password")).rejects.toThrow("迁移码");
+    let finish!: () => void;
+    vi.stubGlobal("FileReader", class {
+      result = "data:application/octet-stream;base64,TEST";
+      onload!: () => void;
+      readAsDataURL() { finish = this.onload; }
+    });
+    const pending = importTransfer(file, code);
+    setWebSession({ ...user, session_id: "another" });
+    finish();
+    await expect(pending).rejects.toThrow("切换");
+    expect(http).not.toHaveBeenCalled();
+    http.mockResolvedValueOnce(Response.json({ workspace_id: "new" }));
+    const next = importTransfer(file, code);
+    finish();
+    await expect(next).resolves.toEqual({ workspace_id: "new" });
+    expect(http).toHaveBeenCalledWith("/api/rpc/import_transfer", expect.objectContaining({
+      body: JSON.stringify({ input: { code, bytes_base64: "TEST" } }),
+      headers: expect.objectContaining({ "X-CloudNotes-Session": "another" }),
+    }));
+  });
   it("checks the cookie without accepting a standalone Vite preview as a session", async () => {
     http.mockResolvedValueOnce(new Response(null, { status: 401 }))
       .mockResolvedValueOnce(Response.json(user))

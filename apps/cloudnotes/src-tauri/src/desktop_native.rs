@@ -41,9 +41,7 @@ pub fn mark_user_active_unlock() {
 }
 
 use cn_core::{
-    LockState, PageTreeChangedEvent, SecurityLockChangedEvent, SyncProgressEvent,
-    SyncProviderKind, SyncStateKind, EVENT_PAGE_TREE_CHANGED, EVENT_SECURITY_LOCK_CHANGED,
-    EVENT_SYNC_PROGRESS,
+    LockState, SecurityLockChangedEvent, SyncProviderKind, EVENT_SECURITY_LOCK_CHANGED,
 };
 use cn_security::{get_system_idle_secs, SystemLockEvent};
 use tauri::{AppHandle, Emitter, Manager};
@@ -175,7 +173,7 @@ pub fn start_background_auto_sync(app: AppHandle, core: Arc<AppCoreService>) {
                 if ws.is_locked || ws.sync_provider == SyncProviderKind::None {
                     continue;
                 }
-                let (db, keys, ws_dir) = match core.get_or_open_db(&ws.id) {
+                let (db, keys, _) = match core.get_or_open_db(&ws.id) {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
@@ -189,45 +187,8 @@ pub fn start_background_auto_sync(app: AppHandle, core: Arc<AppCoreService>) {
                 }
                 last_attempt.insert(ws.id.clone(), now);
 
-                let engine = match cn_sync::SyncEngine::from_config(
-                    &cfg,
-                    &ws_dir,
-                    core.hlc_clock().device_id(),
-                    keys,
-                ) {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-
-                if let Ok(report) = engine.push_and_pull(&db, core.hlc_clock()).await {
-                    let final_state = if report.conflicts.is_empty() {
-                        SyncStateKind::Idle
-                    } else {
-                        SyncStateKind::ConflictDetected
-                    };
-                    core.sync_states().write().insert(ws.id.clone(), final_state);
-                    let _ = app.emit(
-                        EVENT_SYNC_PROGRESS,
-                        SyncProgressEvent {
-                            workspace_id: ws.id.clone(),
-                            state: final_state,
-                            pushed_ops: report.pushed_ops,
-                            pulled_ops: report.pulled_ops,
-                            uploaded_blobs: report.uploaded_blobs,
-                            conflicts_count: report.conflicts.len() as u32,
-                            message: "后台自动同步完成".to_string(),
-                        },
-                    );
-                    if report.pulled_ops > 0 {
-                        let _ = app.emit(
-                            EVENT_PAGE_TREE_CHANGED,
-                            PageTreeChangedEvent {
-                                workspace_id: ws.id.clone(),
-                                affected_page_ids: Vec::new(),
-                            },
-                        );
-                    }
-                }
+                // Share error reporting and refresh events with manual sync.
+                let _ = crate::commands::sync_port::run_configured_sync(&app, &core, ws.id).await;
             }
         }
     });

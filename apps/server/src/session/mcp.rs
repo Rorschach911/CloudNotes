@@ -299,11 +299,20 @@ impl Server {
         }
         let result = match method {
             "initialize" => json!({
-                "protocolVersion":"2025-06-18", "capabilities":{"tools":{}},
+                "protocolVersion":"2025-06-18", "capabilities": if grant.permissions.contains(&Permission::Read) {
+                    json!({"tools":{}, "prompts":{"listChanged":false}})
+                } else { json!({"tools":{}}) },
                 "serverInfo":{"name":"CloudNotes", "version":env!("CARGO_PKG_VERSION")}
             }),
             "ping" => json!({}),
             "tools/list" => tools::list(&grant.permissions),
+            "prompts/list" if grant.permissions.contains(&Permission::Read) => cn_core::note_prompts(),
+            "prompts/get" if grant.permissions.contains(&Permission::Read) => {
+                let Some(prompt) = cn_core::note_prompt(&request["params"]) else {
+                    return error(-32602, "Invalid prompt or topic");
+                };
+                prompt
+            }
             "tools/call" => {
                 let params = &request["params"];
                 let write = params["name"].as_str().is_some_and(tools::is_write);

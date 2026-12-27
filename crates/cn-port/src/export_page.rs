@@ -330,7 +330,11 @@ fn database_to_matrix(dbf: &DatabaseFullData) -> Vec<Vec<String>> {
                     }
                 }
                 cn_core::DatabaseFieldType::AutoId => {
-                    format!("{}-{}", dbf.database.auto_id_prefix, row.auto_id)
+                    let number = format!("{}-{}", dbf.database.auto_id_prefix, row.auto_id);
+                    match &row.auto_id_suffix {
+                        Some(suffix) => format!("{number}·{suffix}"),
+                        None => number,
+                    }
                 }
                 cn_core::DatabaseFieldType::CreatedTime => row.created_at.to_string(),
                 cn_core::DatabaseFieldType::UpdatedTime => row.updated_at.to_string(),

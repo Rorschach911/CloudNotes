@@ -54,6 +54,7 @@ fn each_account_gets_searchable_guides_once_in_its_first_workspace() {
             query: "阅读清单".into(),
             workspace_ids: Some(vec![ws.clone()]),
             scope: SearchScope::ContentOnly,
+            updated_since: None,
             tag_ids: None,
             limit: None,
         })

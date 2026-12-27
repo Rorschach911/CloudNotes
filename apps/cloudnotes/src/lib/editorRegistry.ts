@@ -34,6 +34,14 @@ export async function flushAllEditors(strict = false): Promise<void> {
   else await Promise.allSettled(saving);
 }
 
+export function refreshSyncedEditors(workspaceId: string) {
+  const pages = new Set([...editorMap.values()]
+    .filter(editor => editor.workspaceId === workspaceId).map(editor => editor.pageId));
+  for (const page_id of pages) {
+    emitPageBlocksSynced({ workspace_id: workspaceId, page_id, hlc: "", updated_block_ids: [], source: "cloud" });
+  }
+}
+
 export function focusBlockInPane(
   pageId: string,
   blockId: string,

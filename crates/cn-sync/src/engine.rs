@@ -22,7 +22,7 @@ use cn_core::{
     SyncConfigInput, SyncConflictInfo, SyncProviderKind, SyncReport, SyncStateKind, SyncStatus,
     SyncTransport,
 };
-use cn_crypto::{VaultKeys, CNBLOB_MAGIC};
+use cn_crypto::VaultKeys;
 use cn_storage::{blob_file_path, SyncCursorRecord, SyncOpRecord, VaultDb};
 use serde_json::Value;
 
@@ -36,6 +36,26 @@ use crate::pack::{
     SNAPSHOT_FORMAT_VERSION,
 };
 use crate::transport::build_transport;
+
+fn duplicate_device() -> AppError {
+    AppError::InvalidInput("云端已有相同设备 ID 的同步记录，请使用独立安装的新设备加入".into())
+}
+
+// Manual and scheduled sync may create separate engines for the same vault.
+// Serialize only that vault, without holding a blocking lock during network I/O.
+fn vault_sync_lock(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    use std::sync::{LazyLock, Mutex, Weak};
+    type Locks = BTreeMap<PathBuf, Weak<tokio::sync::Mutex<()>>>;
+    static LOCKS: LazyLock<Mutex<Locks>> = LazyLock::new(Mutex::default);
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(dir).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(dir.to_owned(), Arc::downgrade(&lock));
+    lock
+}
 
 /// Options controlling `SyncEngine` behavior.
 #[derive(Debug, Clone, Default)]
@@ -126,29 +146,40 @@ impl SyncEngine {
         db: &VaultDb,
         hlc_clock: &HlcClock,
     ) -> AppResult<SyncReport> {
+        let lock = vault_sync_lock(&self.workspace_dir);
+        let _guard = lock.lock().await;
+        let result = self.sync_cycle(db, hlc_clock).await;
+        if let Err(error) = &result {
+            // Persist the error before releasing the lock. Never reset cursors
+            // or the last uploaded sequence on a failed state read.
+            if let Ok(mut state) = load_local_sync_state(db) {
+                state.last_error = Some(error.to_string());
+                let _ = save_local_sync_state(db, &state);
+            }
+        }
+        result
+    }
+
+    async fn sync_cycle(&self, db: &VaultDb, hlc_clock: &HlcClock) -> AppResult<SyncReport> {
         // 0. Ensure vault.meta exists remotely if present locally
         self.ensure_remote_vault_meta().await?;
 
         let mut local_state = load_local_sync_state(db)?;
         let mut uploaded_blobs: u64 = 0;
-        let mut downloaded_blobs: u64 = 0;
         let mut pushed_ops: u64 = 0;
-        let mut pulled_ops: u64 = 0;
-        let mut conflicts: Vec<SyncConflictInfo> = Vec::new();
 
         // 1. PUSH PHASE
         let unpushed = db.get_unpushed_ops(None)?;
         if !unpushed.is_empty() {
-            // 1a. Upload any referenced local encrypted `.cnblob` files first (with HEAD dedup)
-            let blob_ids = collect_referenced_blobs(&unpushed);
+            // Only require files referenced by the final operation, never superseded uploads.
+            let (coalesced, source_op_ids) = coalesce_sync_ops(unpushed);
+            let blob_ids = collect_referenced_blobs(&coalesced);
             for blob_id in &blob_ids {
                 if self.upload_blob_if_missing(blob_id).await? {
                     uploaded_blobs += 1;
                 }
             }
 
-            // 1b. Coalesce same-entity ops, preserving earliest base_hlc and latest payload/hlc
-            let (coalesced, source_op_ids) = coalesce_sync_ops(unpushed);
             if !coalesced.is_empty() {
                 let next_seq = self.next_push_seq(local_state.last_pushed_seq).await?;
                 let max_hlc = coalesced
@@ -185,6 +216,78 @@ impl SyncEngine {
         }
 
         // 2. PULL PHASE
+        let mut report = self.pull_deltas(db, hlc_clock).await?;
+        report.pushed_ops = pushed_ops;
+        report.uploaded_blobs = uploaded_blobs;
+        report.conflicts = db.list_sync_conflicts()?;
+
+        // 4. Optional periodic snapshot generation
+        if let Some(threshold) = self.options.auto_snapshot_every_packs {
+            if threshold > 0 && local_state.packs_since_snapshot >= threshold {
+                let _ = self.create_remote_snapshot(db, hlc_clock).await?;
+                local_state.packs_since_snapshot = 0;
+            }
+        }
+        report.completed_at = now_ms();
+        local_state.last_synced_at = Some(report.completed_at);
+        local_state.last_error = None;
+        save_local_sync_state(db, &local_state)?;
+        Ok(report)
+    }
+
+    /// Bootstrap only a fresh, staged database. No push, metadata creation
+    /// or snapshot upload is reachable from this path, even after conflicts.
+    pub async fn join_remote(&self, db: &VaultDb, clock: &HlcClock) -> AppResult<SyncReport> {
+        if db.workspace_id() != self.workspace_id
+            || db.get_kv(cn_storage::KV_WORKSPACE_PROFILE)?.is_some()
+            || db.count_unpushed_ops()? != 0
+            || !db.list_sync_cursors()?.is_empty()
+        {
+            return Err(AppError::InvalidInput("请在新的本地目录加入工作空间".into()));
+        }
+        let existing = self
+            .transport
+            .list_prefix(&self.layout.device_deltas_prefix(&self.device_id))
+            .await?;
+        if existing.iter().any(|entry| !entry.is_dir) {
+            return Err(duplicate_device());
+        }
+        let initial = self.restore_snapshot(db, clock, true).await?.unwrap_or(0);
+        let mut report = self.pull_deltas(db, clock).await?;
+        report.pulled_ops += initial;
+        if report.pulled_ops == 0 || db.get_kv(cn_storage::KV_WORKSPACE_PROFILE)?.is_none() {
+            return Err(AppError::InvalidInput(
+                "云端数据不完整，请在原设备完成一次同步后重试".into(),
+            ));
+        }
+        // Even when originals are fetched lazily, check each live attachment
+        // still exists remotely. Eager downloads have already been verified.
+        if self.options.lazy_attachments {
+            for blob_id in db.referenced_blob_ids()? {
+                if blob_file_path(&self.workspace_dir, &blob_id)?.is_file() {
+                    continue;
+                }
+                let path = self.layout.blob_path(&blob_id)?;
+                if self.transport.head_object(&path).await?.is_none() {
+                    return Err(AppError::NotFound("云端缺少附件，请在原设备重新同步".into()));
+                }
+            }
+        }
+        report.completed_at = now_ms();
+        save_local_sync_state(
+            db,
+            &crate::LocalSyncState {
+                last_synced_at: Some(report.completed_at),
+                ..Default::default()
+            },
+        )?;
+        Ok(report)
+    }
+
+    async fn pull_deltas(&self, db: &VaultDb, hlc_clock: &HlcClock) -> AppResult<SyncReport> {
+        let mut downloaded_blobs: u64 = 0;
+        let mut pulled_ops: u64 = 0;
+        let mut conflicts: Vec<SyncConflictInfo> = Vec::new();
         let peer_packs = self.discover_peer_delta_packs().await?;
         let mut pending_packs: Vec<DeltaPackRef> = Vec::new();
         for (peer_id, mut packs) in peer_packs {
@@ -193,10 +296,22 @@ impl SyncEngine {
                 .get_sync_cursor(&peer_id)?
                 .map(|c| c.last_pack_seq)
                 .unwrap_or(0);
-            for pack in packs {
-                if pack.seq as i64 > last_seq {
-                    pending_packs.push(pack);
+            let mut cursor = last_seq as u64;
+            let mut causal_hlc = String::new();
+            for mut pack in packs {
+                if pack.seq <= last_seq as u64 { continue; }
+                if pack.seq != cursor + 1 || pack.seq > i64::MAX as u64 {
+                    return Err(AppError::SyncTransportError(format!(
+                        "设备 {peer_id} 的同步包缺失或重复，预计序号 {}，收到 {}。请重试或从完整快照恢复。",
+                        cursor + 1, pack.seq
+                    )));
                 }
+                // A backfill can have an older HLC than the preceding pack.
+                // Sort on the running maximum without ever reordering one peer.
+                cursor = pack.seq;
+                causal_hlc = causal_hlc.max(pack.hlc);
+                pack.hlc = causal_hlc.clone();
+                pending_packs.push(pack);
             }
         }
 
@@ -208,13 +323,12 @@ impl SyncEngine {
                 .then_with(|| a.seq.cmp(&b.seq))
         });
 
-        let mut thumbs_to_fetch: BTreeSet<String> = BTreeSet::new();
-        let mut blobs_to_fetch: BTreeSet<String> = BTreeSet::new();
-
         for pack_ref in pending_packs {
-            let Some(raw_bytes) = self.transport.get_object(&pack_ref.path).await? else {
-                continue;
-            };
+            let raw_bytes = self.transport.get_object(&pack_ref.path).await?.ok_or_else(|| {
+                AppError::SyncTransportError(format!(
+                    "设备 {} 的同步包 {} 暂不可用，请重试", pack_ref.device_id, pack_ref.seq
+                ))
+            })?;
             let pack = decode_delta_pack(
                 &self.workspace_id,
                 &pack_ref.device_id,
@@ -239,46 +353,24 @@ impl SyncEngine {
                 }
             }
 
-            collect_attachment_blobs_split(&pack.ops, &mut thumbs_to_fetch, &mut blobs_to_fetch);
         }
 
-        // 3. ATTACHMENT DOWNLOAD PHASE (respecting `lazy_attachments`)
-        // Always fetch lightweight encrypted thumbnails if missing locally
-        for thumb_id in thumbs_to_fetch {
-            if self.download_blob_if_missing(&thumb_id).await? {
+        // Cursors commit with the rows. A failed download must be retried even
+        // on a later cycle with no new packs. Ignore already deleted attachments.
+        for id in db.required_attachment_files(!self.options.lazy_attachments)? {
+            if self.download_blob_if_missing(&id).await? {
                 downloaded_blobs += 1;
             }
         }
-        // Full attachments are eagerly downloaded unless `lazy_attachments` is enabled
-        if !self.options.lazy_attachments {
-            for blob_id in blobs_to_fetch {
-                if self.download_blob_if_missing(&blob_id).await? {
-                    downloaded_blobs += 1;
-                }
-            }
-        }
-
-        // 4. Optional periodic snapshot generation
-        if let Some(threshold) = self.options.auto_snapshot_every_packs {
-            if threshold > 0 && local_state.packs_since_snapshot >= threshold {
-                let _ = self.create_remote_snapshot(db, hlc_clock).await?;
-                local_state.packs_since_snapshot = 0;
-            }
-        }
-
-        let completed_at = now_ms();
-        local_state.last_synced_at = Some(completed_at);
-        local_state.last_error = None;
-        save_local_sync_state(db, &local_state)?;
 
         Ok(SyncReport {
             workspace_id: self.workspace_id.clone(),
-            pushed_ops,
+            pushed_ops: 0,
             pulled_ops,
-            uploaded_blobs,
+            uploaded_blobs: 0,
             downloaded_blobs,
             conflicts,
-            completed_at,
+            completed_at: now_ms(),
         })
     }
 
@@ -295,7 +387,7 @@ impl SyncEngine {
                 "remote encrypted blob '{blob_id}' not found"
             )));
         };
-        write_raw_cnblob_atomic(&local_path, &data)?;
+        self.cache_download(&local_path, blob_id, &data)?;
         Ok(local_path)
     }
 
@@ -323,6 +415,11 @@ impl SyncEngine {
         let hlc = hlc_clock.tick();
 
         let (ops, mut cursors) = collect_full_workspace_snapshot(db, &self.device_id)?;
+        // A live edit may have inserted a file between the push and snapshot phases.
+        // Never publish a snapshot with an attachment that is absent remotely.
+        for id in collect_referenced_blobs(&ops) {
+            self.upload_blob_if_missing(&id).await?;
+        }
 
         // Include self cursor so new devices restoring from this snapshot skip our already-merged packs
         if local_state.last_pushed_seq > 0 {
@@ -358,6 +455,15 @@ impl SyncEngine {
         db: &VaultDb,
         hlc_clock: &HlcClock,
     ) -> AppResult<Option<u64>> {
+        self.restore_snapshot(db, hlc_clock, false).await
+    }
+
+    async fn restore_snapshot(
+        &self,
+        db: &VaultDb,
+        hlc_clock: &HlcClock,
+        joining: bool,
+    ) -> AppResult<Option<u64>> {
         let entries = self
             .transport
             .list_prefix(&self.layout.snapshots_prefix())
@@ -370,10 +476,16 @@ impl SyncEngine {
         if snaps.is_empty() {
             return Ok(None);
         }
+        if joining && snaps.iter().any(|snap| snap.device_id == self.device_id) {
+            return Err(duplicate_device());
+        }
         snaps.sort_by(|a, b| a.hlc.cmp(&b.hlc).then_with(|| a.device_id.cmp(&b.device_id)));
         let latest = snaps.pop().expect("non-empty snapshots");
 
         let Some(raw) = self.transport.get_object(&latest.path).await? else {
+            if joining {
+                return Err(AppError::NotFound("最新云端快照暂时不可用，请重试".into()));
+            }
             return Ok(None);
         };
         let snap = decode_remote_snapshot(
@@ -384,29 +496,26 @@ impl SyncEngine {
             &self.keys.sync_key,
         )?;
 
+        if joining
+            && (snap.device_id == self.device_id
+                || snap.cursors.iter().any(|cursor| cursor.remote_device_id == self.device_id))
+        {
+            return Err(duplicate_device());
+        }
         hlc_clock.observe(&snap.hlc);
 
-        let mut applied: u64 = 0;
+        let applied = db.apply_remote_snapshot(
+            &snap.ops, &snap.cursors, &self.device_id, hlc_clock,
+        )?;
+        if joining {
+            // Pull the tail first. The final set of live attachments may be
+            // smaller than the one referenced by this historical snapshot.
+            return Ok(Some(applied));
+        }
         let mut thumbs: BTreeSet<String> = BTreeSet::new();
         let mut blobs: BTreeSet<String> = BTreeSet::new();
 
-        for op in &snap.ops {
-            let outcome = db.apply_remote_op(op, hlc_clock)?;
-            if outcome.applied {
-                applied += 1;
-            }
-        }
         collect_attachment_blobs_split(&snap.ops, &mut thumbs, &mut blobs);
-
-        for cursor in &snap.cursors {
-            if cursor.remote_device_id != self.device_id {
-                db.upsert_sync_cursor(
-                    &cursor.remote_device_id,
-                    cursor.last_pack_seq,
-                    &cursor.last_pack_hlc,
-                )?;
-            }
-        }
 
         for thumb_id in thumbs {
             let _ = self.download_blob_if_missing(&thumb_id).await?;
@@ -436,7 +545,7 @@ impl SyncEngine {
             pending_ops_count,
             last_synced_at: local_state.last_synced_at,
             last_error: local_state.last_error,
-            conflicts: Vec::new(),
+            conflicts: db.list_sync_conflicts()?,
         })
     }
 
@@ -464,10 +573,8 @@ impl SyncEngine {
     }
 
     async fn next_push_seq(&self, local_last_seq: u64) -> AppResult<u64> {
-        if local_last_seq > 0 {
-            return Ok(local_last_seq + 1);
-        }
-        // Check remote own deltas directory in case local state was reset
+        // A PUT can succeed remotely while its acknowledgement is lost.
+        // Never reuse that sequence number with another payload.
         let entries = self
             .transport
             .list_prefix(&self.layout.device_deltas_prefix(&self.device_id))
@@ -478,6 +585,9 @@ impl SyncEngine {
             .map(|p| p.seq)
             .max()
             .unwrap_or(0);
+        if remote_max < local_last_seq || remote_max >= i64::MAX as u64 {
+            return Err(AppError::SyncTransportError("同步目标缺少本机已上传的历史，请核对云端目录并重试".into()));
+        }
         Ok(remote_max + 1)
     }
 
@@ -538,9 +648,6 @@ impl SyncEngine {
     /// Content-deduplicated fast-upload: `HEAD` remote first; if absent, upload raw local `.cnblob`.
     async fn upload_blob_if_missing(&self, blob_id: &str) -> AppResult<bool> {
         let local_path = blob_file_path(&self.workspace_dir, blob_id)?;
-        if !local_path.exists() {
-            return Ok(false);
-        }
         let remote_path = self.layout.blob_path(blob_id)?;
         if self.transport.head_object(&remote_path).await?.is_some() {
             return Ok(false);
@@ -569,32 +676,45 @@ impl SyncEngine {
             return Ok(false);
         }
         let remote_path = self.layout.blob_path(blob_id)?;
-        let Some(data) = self.transport.get_object(&remote_path).await? else {
-            return Ok(false);
-        };
-        write_raw_cnblob_atomic(&local_path, &data)?;
+        let data = self.transport.get_object(&remote_path).await?.ok_or_else(|| {
+            AppError::SyncTransportError("云端缺少附件，后续同步将重试".into())
+        })?;
+        self.cache_download(&local_path, blob_id, &data)?;
         Ok(true)
     }
-}
 
-fn write_raw_cnblob_atomic(dest: &Path, data: &[u8]) -> AppResult<()> {
-    if data.len() >= CNBLOB_MAGIC.len() && &data[..CNBLOB_MAGIC.len()] != CNBLOB_MAGIC {
-        tracing::warn!(
-            path = %dest.display(),
-            "downloaded blob does not start with standard CNBLOB magic header"
-        );
+    // Never publish an incomplete or unauthenticated download to the blob pool.
+    fn cache_download(&self, dest: &Path, blob_id: &str, data: &[u8]) -> AppResult<()> {
+        let mut reader = std::io::Cursor::new(data);
+        let size = cn_crypto::read_blob_header(&mut reader)?.plain_size;
+        let mut start = 0;
+        loop {
+            let end = size.min(start + 1024 * 1024);
+            cn_crypto::decrypt_blob_range_reader(
+                &mut reader, data.len() as u64, &self.workspace_id, blob_id,
+                &self.keys.blob_master_key, start, end,
+            )?;
+            if end == size { break; }
+            start = end;
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // Multiple media range requests may complete together.
+        let tmp = dest.with_extension(format!("{}.dl.tmp", new_id()));
+        let result = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create_new(&tmp)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, dest)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+            if !dest.is_file() { result?; }
+        }
+        Ok(())
     }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = dest.with_extension("cnblob.dl.tmp");
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, dest)?;
-    Ok(())
 }
 
 fn collect_referenced_blobs(ops: &[SyncOpRecord]) -> BTreeSet<String> {
@@ -642,14 +762,18 @@ fn collect_attachment_blobs_split(
 }
 
 /// Export full workspace state as canonical `SyncOpRecord`s + `SyncCursorRecord`s for `.cnsnap`.
-fn collect_full_workspace_snapshot(
+pub fn collect_full_workspace_snapshot(
     db: &VaultDb,
     device_id: &str,
 ) -> AppResult<(Vec<SyncOpRecord>, Vec<SyncCursorRecord>)> {
-    let cursors = db.list_sync_cursors()?;
-    let ops = db.with_conn(|conn| {
+    db.with_conn(|connection| {
         let mut ops = Vec::new();
         let map_err = |e: rusqlite::Error| AppError::StorageError(e.to_string());
+        // Keep cursors and all entity sets on the same SQLite read snapshot,
+        // even when another open service writes through a separate connection.
+        let tx = connection.unchecked_transaction().map_err(map_err)?;
+        let conn = &*tx;
+        let cursors = VaultDb::sync_cursors_in_conn(conn)?;
 
         // 1. Pages (all rows including deleted tombstones so deletes propagate)
         {
@@ -709,6 +833,8 @@ fn collect_full_workspace_snapshot(
             }
         }
 
+        cn_storage::databases::collect_database_snapshot(conn, device_id, &mut ops)?;
+
         // 2. Tags
         {
             let mut stmt = conn
@@ -746,6 +872,39 @@ fn collect_full_workspace_snapshot(
                     is_pushed: true,
                     created_at,
                 });
+            }
+        }
+
+        // Include actual assignments (also from pre-versioned vaults) and
+        // empty sets. Tag deletion may have changed them since the last kv op.
+        {
+            let mut stmt = conn.prepare(
+                "SELECT p.id, coalesce(k.hlc,p.hlc), coalesce(k.updated_at,p.updated_at),
+                        json_object('page_id', p.id, 'tag_ids',
+                            json_group_array(t.id) FILTER (WHERE t.id IS NOT NULL))
+                 FROM pages p
+                 LEFT JOIN workspace_kv k ON k.key = 'page_tags:' || p.id
+                 LEFT JOIN page_tags pt ON pt.page_id = p.id
+                 LEFT JOIN tags t ON t.id = pt.tag_id
+                 WHERE k.key IS NOT NULL OR t.id IS NOT NULL
+                 GROUP BY p.id"
+            ).map_err(map_err)?;
+            let rows = stmt.query_map([], |r| {
+                Ok(SyncOpRecord {
+                    op_id: new_id(),
+                    hlc: r.get(1)?,
+                    device_id: device_id.to_owned(),
+                    entity_type: "kv".into(),
+                    entity_id: format!("page_tags:{}", r.get::<_, String>(0)?),
+                    op_type: "upsert".into(),
+                    base_hlc: None,
+                    payload_json: r.get(3)?,
+                    is_pushed: true,
+                    created_at: r.get(2)?,
+                })
+            }).map_err(map_err)?;
+            for row in rows {
+                ops.push(row.map_err(map_err)?);
             }
         }
 
@@ -855,7 +1014,7 @@ fn collect_full_workspace_snapshot(
         // 5. Workspace KV (excluding device-local sync keys)
         {
             let mut stmt = conn
-                .prepare("SELECT key, value_json, updated_at, hlc FROM workspace_kv")
+                .prepare("SELECT key, value_json, updated_at, hlc FROM workspace_kv WHERE hlc <> 'local' AND key NOT LIKE '%.local'")
                 .map_err(map_err)?;
             let rows = stmt
                 .query_map([], |r| {
@@ -869,7 +1028,8 @@ fn collect_full_workspace_snapshot(
                 .map_err(map_err)?;
             for row in rows {
                 let (key, value_json, updated_at, hlc) = row.map_err(map_err)?;
-                if key == KV_SYNC_CONFIG_LOCAL || key == KV_SYNC_STATE_LOCAL {
+                if key == KV_SYNC_CONFIG_LOCAL || key == KV_SYNC_STATE_LOCAL || key.starts_with("page_tags:")
+                    || key.starts_with("local.") || key.ends_with(".local") {
                     continue;
                 }
                 let payload = serde_json::json!({
@@ -893,8 +1053,7 @@ fn collect_full_workspace_snapshot(
             }
         }
 
-        Ok(ops)
-    })?;
-
-    Ok((ops, cursors))
+        tx.commit().map_err(map_err)?;
+        Ok((ops, cursors))
+    })
 }

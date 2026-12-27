@@ -24,6 +24,19 @@ pnpm tauri:build --ci --bundles nsis,msi -- --locked
 
 安装包分别位于 `target/release/bundle/dmg`、`nsis` 和 `msi`。
 
+### 签名发行与桌面更新
+
+在 GitHub 创建仅允许 `main`、需审批的 `desktop-release` 环境。手动运行[桌面打包工作流](../.github/workflows/desktop-release.yml)即可生成 Windows x64 NSIS、macOS 通用 DMG 和更新清单。工作流只上传构建产物，发布由维护者控制。
+
+| 配置 | 内容 |
+| --- | --- |
+| 通用变量 | `CLOUDNOTES_UPDATE_BASE_URL` 为以斜杠结尾的 HTTPS 静态更新目录，`CLOUDNOTES_UPDATER_PUBLIC_KEY` 为 [Tauri 更新公钥](https://v2.tauri.app/plugin/updater/)内容 |
+| 通用 Secrets | `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，单独离线备份 |
+| Windows | 变量 `WINDOWS_CERTIFICATE_THUMBPRINT`，Secrets `WINDOWS_CERTIFICATE_BASE64`（PFX）、`WINDOWS_CERTIFICATE_PASSWORD` |
+| macOS | 变量 `APPLE_SIGNING_IDENTITY`、`APPLE_TEAM_ID`，Secrets `APPLE_CERTIFICATE`（Base64 P12）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_PASSWORD`（应用专用密码） |
+
+发布前提升 `tauri.conf.json` 的版本号。保留两个产物目录的相对结构，先部署版本目录，再上线各平台 JSON。已配置更新的客户端在「外观与存储」中可以检查新版、选择启动时自动检查。确认安装后，客户端会校验下载包签名和签名中绑定的版本，保存编辑器内容，再启动安装和重启。未签名构建不请求更新服务。
+
 ## Android
 
 在 [Android 安装包指南](Android.md) 查看 Actions 下载、ARM64 构建、长期签名及覆盖升级的注意事项。已安装 SDK、NDK、JDK 并设置环境变量后，在项目根目录执行以下命令。
@@ -38,7 +51,7 @@ pnpm android:apk --mode debug --targets aarch64
 
 ## iOS
 
-需要完整 Xcode、iOS SDK 和 Tauri 所需的原生构建工具。在 Apple Silicon Mac 上先验证模拟器。
+需要完整 Xcode、iOS 17 或更高版本的 SDK、XcodeGen 和 Tauri 所需的原生构建工具。构建脚本会基于 Tauri 生成的 `gen/apple/project.yml` 重新生成 Xcode 项目，请先把手改的工程配置转入持久的配置文件。在 Apple Silicon Mac 上先验证模拟器。
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
@@ -46,11 +59,29 @@ node apps/cloudnotes/src-tauri/mobile-bridges/native.mjs ios init
 pnpm --filter @cloudnotes/app tauri ios dev --open
 ```
 
-在 Xcode 中选择模拟器运行。真机需选择自己的开发团队和可用的 Bundle ID，再按本地签名配置构建。标识变更应在首次初始化前完成。以下命令生成开发测试包。
+在 Xcode 中选择模拟器运行。热更新模式下，WebView 加载开发服务器。分享收件箱只允许应用内置页面读取，需要用构建后的应用验证。
+
+### iOS 签名、分发和覆盖升级
+
+1. 在首次初始化前确定应用标识。当前主应用是 `app.cloudnotes.desktop`，两个扩展为 `app.cloudnotes.desktop.share` 和 `app.cloudnotes.desktop.widget`。若需使用自己的标识，请修改 `tauri.conf.json` 的 `identifier`，以下扩展后缀和共享组将自动派生。已分发应用需保留原有主应用标识。
+2. 在 Apple Developer 同一开发团队下注册三个 App ID，创建 `group.app.cloudnotes.desktop` 并为三者启用同一个 [App Group](https://developer.apple.com/documentation/xcode/configuring-app-groups)。该组应仅授予本应用和这两个扩展。登录 Xcode 开发者账号，确认证书、设备和三个目标各自的描述文件有效。使用自动签名时，Xcode 需要对应团队的权限。
+3. 把下列示例团队号改为实际值。在仓库根目录执行脚本。每次发包递增构建号。开发包和限定设备测试包可通过 Xcode 的 Devices and Simulators 在已注册设备上安装。
 
 ```sh
-node apps/cloudnotes/src-tauri/mobile-bridges/native.mjs ios build --target aarch64 --export-method debugging
+export APPLE_DEVELOPMENT_TEAM=ABCDE12345
+node scripts/ios-release.mjs debugging 1
+node scripts/ios-release.mjs release-testing 2
+node scripts/ios-release.mjs app-store-connect 3
 ```
+
+4. 脚本使用 [Tauri iOS 导出方式](https://v2.tauri.app/reference/cli/#ios-build)，只接受本轮新生成且主程序、两个扩展均通过签名、团队、共享组、包名、版本核验的 IPA。输出位于 `target/mobile/ios/`。先在测试机安装旧包，保存一条笔记，退出后直接安装同标识的新包并检查笔记、解锁与分享功能。
+5. 脚本不会上传应用。完成真机验收后，用 Transporter 上传 `app-store-connect` 包至对应 App Store Connect 应用，等处理完成后在 TestFlight 选择构建和测试组，用测试账户验证覆盖更新，再按需要提交审核。
+
+### iOS 分享与主屏速记
+
+在 iOS 14 及以上的系统分享菜单中选 CloudNotes，可暂存一段文字、一个 HTTP(S) 网页链接、单张图片或单个文件。文件上限 8 MiB，文字上限 65,536 个 UTF-16 单元，队列最多 8 项。系统暂存区使用 iOS 完整数据保护、排除系统备份，尚未写入加密笔记库。分享扩展不访问网络。请在 24 小时内打开 CloudNotes 并解锁，核对本机或服务器、工作区和内容后确认保存。取消会丢弃该项，已过期项目会在下次读取收件箱或暂存时清理。
+
+iOS 17 及以上可在主屏幕添加「CloudNotes 快速记录」[交互小组件](https://developer.apple.com/documentation/widgetkit/adding-interactivity-to-widgets-and-live-activities)，点击按钮后解锁并输入内容。小组件只传递打开指令，不显示笔记。真机测试应覆盖冷启动和后台返回、锁屏后解锁、从 Safari 与照片和文件应用分享、取消、超限拒绝以及离线重试。
 
 iOS 和 macOS 的 Info.plist 含[局域网访问用途说明](https://developer.apple.com/documentation/bundleresources/information-property-list/nslocalnetworkusagedescription)。如果系统询问是否允许访问本地网络，请根据要连接的服务器选择授权。移动工程保存在本机 gen 目录中，勿将签名材料提交到仓库。
 

@@ -37,6 +37,9 @@ pub enum AppError {
     #[error("resource not found: {0}")]
     NotFound(String),
 
+    #[error("one or more blocks have changed since this document was loaded")]
+    BlockConflict,
+
     #[error("sync transport error: {0}")]
     SyncTransportError(String),
 

@@ -16,6 +16,13 @@ const MAX_BODY: usize = 24 * 1024 * 1024;
 #[derive(Default)]
 pub struct RemoteState(Mutex<Option<Arc<Endpoint>>>);
 
+#[cfg(target_os = "ios")]
+impl RemoteState {
+    pub(super) fn share_session_active(&self) -> Option<bool> {
+        self.0.lock().as_ref().map(|endpoint| endpoint.session.lock().is_some())
+    }
+}
+
 struct Endpoint {
     origin: String,
     client: Client,

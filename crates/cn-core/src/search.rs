@@ -1,6 +1,13 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct LibraryIndex {
+    pub attachments: Vec<crate::AttachmentMeta>,
+    pub links: Vec<(String, String)>,
+    pub positions: std::collections::BTreeMap<String, (u32, u32)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchScope {
@@ -21,6 +28,7 @@ pub struct SearchQuery {
     pub query: String,
     pub workspace_ids: Option<Vec<String>>,
     pub scope: SearchScope,
+    pub updated_since: Option<i64>,
     pub tag_ids: Option<Vec<String>>,
     pub limit: Option<u32>,
 }

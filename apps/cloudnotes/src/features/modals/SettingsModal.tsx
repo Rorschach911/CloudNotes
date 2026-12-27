@@ -3,6 +3,8 @@ import { NativeAuthenticator } from "@/features/lock/NativeAuthenticator";
 import { passwordRule, validPassword, validPin } from "@/lib/password";
 import type {
   BackgroundRunConfig,
+  BlockMutation,
+  BlockRecord,
   ExportResult,
   ImportResult,
   RotateMasterPasswordResult,
@@ -38,6 +40,7 @@ import {
 } from "lucide-react";
 import React, { useEffect, useState } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
+import { flushAllEditors } from "@/lib/editorRegistry";
 import { formatBytes, formatDateTime, WORKSPACE_ACCENT_PRESETS } from "@/lib/format";
 import {
   configureSync,
@@ -45,9 +48,11 @@ import {
   exportVaultBackup,
   formatAppError,
   getBackgroundConfig,
+  getPageBlocks,
   importMarkdownFolder,
   importNotionZip,
   isTauriRuntime,
+  joinCloudWorkspace,
   testSyncConnection,
   updateBackgroundConfig,
 } from "@/lib/ipc";
@@ -59,6 +64,14 @@ import { WebLogoutButton } from "../lock/WebSession";
 import { AccountPanel } from "../account/AccountPanel";
 import { ServerBackups } from "../account/Backups";
 import { McpSettingsPanel } from "./McpSettingsPanel";
+import { DesktopUpdates } from "./DesktopUpdates";
+import { RestoreVaultPanel } from "./RestoreVaultPanel";
+import { TransferPanel } from "./TransferPanel";
+import { PrivateSpacePanel } from "./PrivateSpacePanel";
+
+import { DataCenter } from "./DataCenter";
+import { BlockConflictDialog } from "../document/BlockConflictDialog";
+import { conflictSource } from "../document/blockComparison";
 
 export function SettingsModal() {
   const { pushToast } = useToast();
@@ -86,6 +99,23 @@ export function SettingsModal() {
   const updateWorkspace = useWorkspaceStore((s) => s.updateWorkspace);
 
   const openPage = useTabsStore((s) => s.openPage);
+  const [review, setReview] = useState<{ ws: string; warning: BlockRecord; edit: BlockMutation } | null>(null);
+  useEffect(() => { setReview(null); }, [activeWorkspaceId, open]);
+  const compareConflict = async (page: string, originalId: string, warningId: string) => {
+    const ws = activeWorkspaceId;
+    if (!ws) return;
+    try {
+      await flushAllEditors(true);
+      const { blocks } = await getPageBlocks(ws, page);
+      const warning = blocks.find(b => b.id === warningId);
+      if (!warning) { await loadSyncStatus(ws); return; }
+      if (useWorkspaceStore.getState().activeWorkspaceId === ws && useUiStore.getState().settingsOpen) {
+        setReview({ ws, warning, edit: conflictSource(warning, originalId) });
+      }
+    } catch (err) {
+      pushToast({ title: "暂时无法比较", description: formatAppError(err), variant: "error" });
+    }
+  };
 
   // -------- Security Tab State --------
   const [policyDraft, setPolicyDraft] = useState<SecurityPolicy | null>(null);
@@ -113,6 +143,10 @@ export function SettingsModal() {
   const [lazyAttachments, setLazyAttachments] = useState(true);
   const [testingConn, setTestingConn] = useState(false);
   const [savingSync, setSavingSync] = useState(false);
+  const [joinMode, setJoinMode] = useState(false);
+  const [joinId, setJoinId] = useState("");
+  const [vaultPassword, setVaultPassword] = useState("");
+  const [joining, setJoining] = useState(false);
 
   // -------- Import/Export Tab State --------
   const [exportMdDir, setExportMdDir] = useState("");
@@ -178,11 +212,38 @@ export function SettingsModal() {
     }
   }, [open, securityStatus, isTauri]);
 
+  const selectSyncMode = (join: boolean) => {
+    setJoinMode(join);
+    setProvider(join ? "web_dav" : syncStatus?.provider ?? "none");
+    setJoinId("");
+    setVaultPassword("");
+    setSecret("");
+    setUsername("");
+    setEndpoint("");
+    setBucket("");
+    setRegion("us-east-1");
+    setPrefix("cloudnotes/");
+  };
+
   useEffect(() => {
-    if (open && syncStatus) {
+    if (!open || tab !== "sync" || !isTauri) {
+      setJoinMode(false);
+      setVaultPassword("");
+      setSecret("");
+      setJoinId("");
+      setEndpoint("");
+      setUsername("");
+      setBucket("");
+      setRegion("us-east-1");
+      setPrefix("cloudnotes/");
+    }
+  }, [open, tab, isTauri]);
+
+  useEffect(() => {
+    if (open && !joinMode && syncStatus?.workspace_id === activeWorkspaceId) {
       setProvider(syncStatus.provider);
     }
-  }, [open, syncStatus]);
+  }, [open, activeWorkspaceId, joinMode, syncStatus?.provider, syncStatus?.workspace_id]);
 
   const handleSavePolicy = async () => {
     if (!policyDraft) return;
@@ -279,7 +340,7 @@ export function SettingsModal() {
   };
 
   const handleSaveSync = async () => {
-    if (!activeWorkspaceId) return;
+    if (!activeWorkspaceId || joinMode) return;
     setSavingSync(true);
     try {
       await configureSync(buildSyncInput());
@@ -289,6 +350,33 @@ export function SettingsModal() {
       pushToast({ title: "保存同步配置失败", description: formatAppError(err), variant: "error" });
     } finally {
       setSavingSync(false);
+    }
+  };
+
+  const handleJoinCloud = async () => {
+    if (!joinMode || joining || !isTauri || !vaultPassword || !joinId.trim()) return;
+    const input = { ...buildSyncInput(), workspace_id: joinId.trim().toUpperCase() };
+    setJoining(true);
+    setVaultPassword("");
+    try {
+      const result = await joinCloudWorkspace(input, vaultPassword);
+      selectSyncMode(false);
+      if (!isTauriRuntime()) return;
+      try {
+        await useWorkspaceStore.getState().loadWorkspaces();
+      } catch {
+        pushToast({ title: "已加入云端工作空间，请重新解锁后查看", variant: "warning" });
+        return;
+      }
+      pushToast({
+        title: "已加入云端工作空间",
+        description: `已拉取 ${result.pulled_ops} 条数据。请从工作空间列表打开，独立空间仍需输入原独立密码。`,
+        variant: "success",
+      });
+    } catch (err) {
+      pushToast({ title: "无法加入云端工作空间", description: formatAppError(err), variant: "error" });
+    } finally {
+      setJoining(false);
     }
   };
 
@@ -379,6 +467,7 @@ export function SettingsModal() {
     if (!activeWorkspaceId || (isTauri && !exportVaultFile.trim())) return;
     setPortBusy("export_vault");
     try {
+      await flushAllEditors(true);
       const res = await exportVaultBackup({
         workspace_id: activeWorkspaceId,
         output_file_path: exportVaultFile.trim(),
@@ -467,6 +556,12 @@ export function SettingsModal() {
       }
     >
       <div className="space-y-4">
+        {review && activeWorkspaceId === review.ws && <BlockConflictDialog
+          workspaceId={review.ws} pageId={review.warning.page_id} warning={review.warning}
+          mutations={[review.edit]} expectedHlcs={{ [review.edit.id]: "conflict-copy" }}
+          onClose={() => setReview(null)}
+          onResolved={() => { setReview(null); void loadSyncStatus(review.ws); }}
+        />}
         <SwitchConnection />
         <Tabs
           activeKey={tab}
@@ -477,7 +572,7 @@ export function SettingsModal() {
             ...(!isTauri ? [{ key: "account", label: "账号管理", icon: <UserRound size={14} /> }] : []),
             { key: "sync", label: "云端同步", icon: <Cloud size={14} /> },
             { key: "mcp", label: "MCP 服务", icon: <Plug size={14} /> },
-            { key: "port", label: isTauri ? "导入与导出" : "导出与备份", icon: <Download size={14} /> },
+            { key: "port", label: "数据管理", icon: <HardDrive size={14} /> },
             { key: "appearance", label: "外观与存储", icon: <Palette size={14} /> },
           ].filter(({ key }) => isTauri || (key !== "sync" && key !== "mcp"))}
         />
@@ -487,6 +582,7 @@ export function SettingsModal() {
         {/* TAB 1: SECURITY POLICY & MASTER PASSWORD ROTATION */}
         {tab === "security" && policyDraft && (
           <div className="space-y-5">
+            {open && activeWorkspaceId && <PrivateSpacePanel key={activeWorkspaceId} workspaceId={activeWorkspaceId} />}
             {!isTauri ? (
               <section className="space-y-3 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
                 <div className="flex items-center justify-between">
@@ -764,12 +860,15 @@ export function SettingsModal() {
                   上次同步：{formatDateTime(syncStatus?.last_synced_at)}
                   {syncStatus?.last_error ? ` · 错误：${syncStatus.last_error}` : ""}
                 </div>
+                <div className="break-all text-[11px] text-[var(--cn-text-muted)]">
+                  当前工作空间 ID <code className="select-all">{activeWorkspaceId}</code>
+                </div>
               </div>
               <Button
                 variant="primary"
                 size="sm"
                 loading={syncing}
-                disabled={provider === "none"}
+                disabled={!syncStatus || syncStatus.provider === "none" || joining || joinMode}
                 leftIcon={<RefreshCw size={13} />}
                 onClick={() => void handleSyncNow()}
               >
@@ -778,19 +877,42 @@ export function SettingsModal() {
             </div>
 
             {/* Config Form */}
-            <div className="space-y-3 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
-              <div className="flex items-center gap-2">
+            <fieldset disabled={joining || savingSync || testingConn}
+              className="min-w-0 space-y-3 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="m-0 text-sm font-semibold">
+                  {joinMode ? "在本机加入已有工作空间" : "配置当前工作空间"}
+                </h4>
+                <Button size="sm" variant="secondary" onClick={() => selectSyncMode(!joinMode)}>
+                  {joinMode ? "返回当前配置" : "从云端加入工作空间"}
+                </Button>
+              </div>
+              {joinMode && (
+                <div className="space-y-2 text-xs leading-5 text-[var(--cn-text-secondary)]">
+                  <p>请先在原设备完成同步，复制上方位置显示的工作空间 ID，并填写相同的服务地址和目录前缀。加入时只读取云端数据，验证成功后将连接配置加密保存到新工作空间。</p>
+                  <Input label="原设备上的工作空间 ID" value={joinId} autoComplete="off"
+                    onChange={(e) => setJoinId(e.target.value)} placeholder="26 位工作空间 ID" />
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
                 {(
                   [
                     { id: "none", label: "仅本地加密（关闭同步）" },
                     { id: "web_dav", label: "WebDAV（坚果云 / Nextcloud / Alist）" },
                     { id: "s3", label: "S3 兼容对象存储（R2 / MinIO / OSS）" },
                   ] as { id: SyncProviderKind; label: string }[]
-                ).map((p) => (
+                ).filter((p) => !joinMode || p.id !== "none").map((p) => (
                   <button
                     key={p.id}
                     type="button"
-                    onClick={() => setProvider(p.id)}
+                    onClick={() => {
+                      if (p.id !== provider) {
+                        setProvider(p.id);
+                        setSecret("");
+                        setUsername("");
+                        setEndpoint("");
+                      }
+                    }}
                     className={`rounded-md border px-3 py-1.5 text-xs font-medium ${
                       provider === p.id
                         ? "border-[var(--cn-accent)] bg-[var(--cn-accent-soft)] text-[var(--cn-accent)]"
@@ -880,7 +1002,20 @@ export function SettingsModal() {
                 </div>
               )}
 
-              <div className="flex items-center justify-end gap-2 pt-1">
+              {joinMode && (
+                <div className="space-y-2 border-t border-[var(--cn-border)] pt-3 text-xs leading-5 text-[var(--cn-text-secondary)]">
+                  <Input label="原工作空间的主密码或独立密码" type="password" autoComplete="off"
+                    value={vaultPassword} onChange={(e) => setVaultPassword(e.target.value)} />
+                  <p>此密码仅在本机解锁云端 vault.meta。更换过密码时，可能需要首次同步时的密码。请使用可信的 HTTPS 服务地址保护云端账号。</p>
+                  <Button variant="primary" size="sm" loading={joining}
+                    disabled={!joinId.trim() || !vaultPassword || !endpoint.trim() || provider === "none"
+                      || (provider === "s3" && (!bucket.trim() || !username.trim() || !secret))}
+                    onClick={() => void handleJoinCloud()}>
+                    {joining ? "正在拉取并校验…" : "验证并加入工作空间"}
+                  </Button>
+                </div>
+              )}
+              {!joinMode && <div className="flex items-center justify-end gap-2 pt-1">
                 {provider !== "none" && (
                   <Button
                     variant="secondary"
@@ -899,8 +1034,8 @@ export function SettingsModal() {
                 >
                   保存同步配置
                 </Button>
-              </div>
-            </div>
+              </div>}
+            </fieldset>
 
             {/* Conflicts List */}
             {syncStatus && syncStatus.conflicts.length > 0 && (
@@ -925,6 +1060,9 @@ export function SettingsModal() {
                             {c.summary} · 来源设备 {c.source_device_id}
                           </div>
                         </div>
+                        <Button size="sm" variant="primary" onClick={() => void compareConflict(c.page_id, c.block_id, c.conflict_block_id)}>
+                          对比合并
+                        </Button>
                         <Button
                           variant="secondary"
                           size="sm"
@@ -954,6 +1092,7 @@ export function SettingsModal() {
         {/* TAB 3: IMPORT & EXPORT */}
         {tab === "port" && (
           <div className="space-y-4">
+            {open && activeWorkspaceId && <DataCenter key={activeWorkspaceId} workspaceId={activeWorkspaceId} />}
             {!isTauri && <ServerBackups />}
             {/* Export Markdown */}
             <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
@@ -1000,6 +1139,7 @@ export function SettingsModal() {
               </div>
             </div>
 
+            <div id="vault-backup" />
             {/* Export Encrypted Vault Backup */}
             <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
               <div className="flex items-center gap-2 text-sm font-semibold text-[var(--cn-text-primary)]">
@@ -1036,12 +1176,26 @@ export function SettingsModal() {
               </div>
             </div>
 
+            {open && isTauri && activeWorkspaceId && (
+              <div id="vault-restore"><RestoreVaultPanel
+                key={activeWorkspaceId}
+                workspaceId={activeWorkspaceId}
+                busy={portBusy !== null}
+                setBusy={(busy) => setPortBusy(busy ? "restore_vault" : null)}
+                pickFile={(setter) => pickFile(setter, ["cnote-vault"])}
+              /></div>
+            )}
+
+            {open && activeWorkspaceId && (
+              <div id="vault-migration"><TransferPanel key={activeWorkspaceId} workspaceId={activeWorkspaceId} /></div>
+            )}
+
             {/* Import Markdown Folder & Notion ZIP */}
             {isTauri && (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-2.5 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
                 <div className="flex items-center gap-2 text-sm font-semibold text-[var(--cn-text-primary)]">
-                  <Upload size={15} /> 导入 Markdown 目录
+                  <Upload size={15} /> 导入 Markdown 或 Obsidian 笔记库
                 </div>
                 <div className="flex items-end gap-1.5">
                   <Input
@@ -1117,14 +1271,17 @@ export function SettingsModal() {
             {lastImportResult && (
               <div className="space-y-1 rounded-lg border border-[var(--cn-accent)] bg-[var(--cn-accent-soft)] px-3 py-2 text-xs text-[var(--cn-text-primary)]">
                 <div>
-                  上次导入：{lastImportResult.pages_imported} 篇文档，
+                  导入报告 · {lastImportResult.pages_imported} 个页面与文件夹，
                   {lastImportResult.blocks_imported} 个内容块，
                   {lastImportResult.attachments_imported} 个加密附件。
                 </div>
                 {lastImportResult.warnings.length > 0 && (
-                  <div className="text-[11px] text-[var(--cn-warning)]">
-                    提示：{lastImportResult.warnings.slice(0, 3).join("；")}
-                  </div>
+                  <details className="text-xs text-[var(--cn-warning)]">
+                    <summary>需要检查的项目（{lastImportResult.warnings.length}）</summary>
+                    <ol className="max-h-60 list-decimal overflow-auto pl-5">
+                      {lastImportResult.warnings.map((message,i) => <li key={i} className="break-words">{message}</li>)}
+                    </ol>
+                  </details>
                 )}
               </div>
             )}
@@ -1134,6 +1291,7 @@ export function SettingsModal() {
         {/* TAB 4: APPEARANCE & STORAGE */}
         {tab === "appearance" && (
           <div className="space-y-4">
+            <DesktopUpdates />
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-4">
               <div>
                 <div className="text-sm font-semibold text-[var(--cn-text-primary)]">

@@ -40,7 +40,18 @@ struct FsImportContext<'a> {
 
 impl<'a> ImportContext for FsImportContext<'a> {
     fn resolve_asset(&mut self, raw_target: &str) -> Option<ResolvedAsset> {
-        let path = resolve_local_asset_path(self.root_dir, self.page_dir, raw_target)?;
+        let path = resolve_local_asset_path(self.root_dir, self.page_dir, raw_target)
+            .or_else(|| resolve_local_asset_path(self.root_dir, self.root_dir, raw_target))
+            .or_else(|| {
+                // Only infer a bare filename in conventional media directories
+                // when it has a single, unambiguous in-vault match.
+                let decoded = decode_md_link_target(raw_target);
+                if decoded.contains(['/', '\\', ':']) { return None; }
+                let mut candidates = ["attachments", "images", "assets", "_assets"].into_iter()
+                    .filter_map(|dir| resolve_local_asset_path(self.root_dir, &self.root_dir.join(dir), raw_target));
+                let first = candidates.next()?;
+                candidates.next().is_none().then_some(first)
+            })?;
         let bytes = fs::read(&path).ok()?;
         let original_name = path
             .file_name()
@@ -74,9 +85,11 @@ impl<'a> ImportContext for FsImportContext<'a> {
     }
 
     fn resolve_wikilink(&self, title: &str) -> Option<(String, String)> {
-        self.title_to_page
-            .get(&title.trim().to_ascii_lowercase())
-            .cloned()
+        let key = strip_md_ext(&decode_md_link_target(title)).to_ascii_lowercase();
+        let file = format!("{key}.md");
+        self.resolve_page_link(&file)
+            .or_else(|| self.rel_md_to_page.get(&file).cloned())
+            .or_else(|| self.title_to_page.get(&key).cloned())
     }
 }
 
@@ -99,6 +112,7 @@ pub fn import_markdown_folder(
     // Discover all `.md` files (skipping ignored dirs like `assets/`, `.git/`)
     let mut md_files: Vec<(String, PathBuf)> = Vec::new();
     let mut dirs_with_md: HashSet<String> = HashSet::new();
+    let mut warnings = Vec::new();
 
     for entry in WalkDir::new(&root_dir)
         .sort_by_file_name()
@@ -113,8 +127,14 @@ pub fn import_markdown_folder(
             }
             true
         })
-        .filter_map(Result::ok)
     {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                warnings.push(format!("目录扫描失败：{err}"));
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -131,6 +151,10 @@ pub fn import_markdown_folder(
             AppError::IoError(format!("failed to compute relative md path: {e}"))
         })?;
         let rel_posix = path_to_posix(rel);
+        if let Err(err) = fs::read_to_string(path) {
+            warnings.push(format!("{rel_posix} · 跳过无法读取的文件（{err}）"));
+            continue;
+        }
         // Record every ancestor directory containing at least one markdown file
         let mut cur = rel.parent();
         while let Some(dir) = cur {
@@ -280,7 +304,20 @@ pub fn import_markdown_folder(
     // Pass 2: Parse Markdown content, ingest encrypted assets, resolve cross-page links, persist blocks
     let mut blocks_imported: u32 = 0;
     let mut attachments_imported: u32 = 0;
-    let mut warnings: Vec<String> = Vec::new();
+    // Obsidian resolves links by filename even when the leading H1 differs.
+    let mut stems = HashMap::new();
+    for (rel, page) in &rel_md_to_page {
+        let key = strip_md_ext(rel.rsplit('/').next().unwrap_or(rel));
+        stems.entry(key).and_modify(|entry| *entry = None).or_insert(Some(page));
+    }
+    for (key, item) in stems {
+        if let Some(page) = item {
+            title_to_page.insert(key, page.clone());
+        } else {
+            title_to_page.remove(&key);
+            warnings.push(format!("存在同名笔记「{key}」，请检查未指定路径的双链。"));
+        }
+    }
 
     for (page_id, abs_path, rel_posix) in created_pages {
         let (_, body) = extract_md_title_and_body(&abs_path)?;
@@ -305,7 +342,14 @@ pub fn import_markdown_folder(
             &mut ctx,
         )?;
         attachments_imported += parsed.attachments_imported;
-        warnings.extend(parsed.warnings);
+        warnings.extend(parsed.warnings.into_iter().map(|msg| format!("{rel_posix} · {msg}")));
+        for m in &parsed.mutations {
+            if let cn_core::BlockMutation::UpsertBlock { block_type, plain_text, .. } = m {
+                if block_type != "code" && block_type != "code_block" && plain_text.contains("[[") && plain_text.contains("]]") {
+                    warnings.push(format!("{rel_posix} · 未解析的双链：{}", plain_text.chars().take(140).collect::<String>()));
+                }
+            }
+        }
 
         if !parsed.mutations.is_empty() {
             let res = db.apply_block_mutations(&page_id, &parsed.mutations, hlc_clock)?;

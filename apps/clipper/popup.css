@@ -1,0 +1,14 @@
+:root { color-scheme: light dark; font: 13px/1.5 system-ui, sans-serif; }
+body { width: 335px; margin: 16px; }
+header, footer { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+header { font-size: 15px; }
+label, input, textarea { display: block; }
+label { margin-top: 10px; }
+select, button, input, textarea { padding: 7px; border: 1px solid #8886; border-radius: 6px; background: Canvas; color: CanvasText; font: inherit; }
+input, textarea { box-sizing: border-box; width: 100%; margin-top: 4px; }
+textarea { resize: vertical; }
+button { flex: 1; cursor: pointer; font-weight: 600; }
+button:disabled { opacity: 0.5; }
+#download { color: white; background: #2459c5; }
+p, #status { margin: 10px 0 0; font-size: 12px; opacity: .8; }
+#status { margin-bottom: 10px; }

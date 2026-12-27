@@ -113,3 +113,12 @@ pub trait SyncTransport: Send + Sync {
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectEntry>, AppError>;
     async fn delete_object(&self, path: &str) -> Result<(), AppError>;
 }
+
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+pub struct SyncDevice {
+    pub id: String,
+    pub name: String,
+    pub local: bool,
+    pub sequence: u64,
+    pub last_seen: Option<i64>,
+}

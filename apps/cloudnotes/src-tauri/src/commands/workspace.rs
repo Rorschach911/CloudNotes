@@ -61,7 +61,16 @@ pub fn unlock_independent_workspace(
 }
 
 #[tauri::command]
-pub fn move_page_cross_workspace(
+pub fn private_access_history(
+    core: State<'_, Arc<AppCoreService>>,
+    workspace_id: String,
+    clear: bool,
+) -> AppResult<Vec<(i64, Option<String>)>> {
+    core.private_access_history(&workspace_id, clear)
+}
+
+#[tauri::command]
+pub async fn move_page_cross_workspace(
     app: AppHandle,
     core: State<'_, Arc<AppCoreService>>,
     input: MovePageCrossWorkspaceInput,
@@ -69,14 +78,19 @@ pub fn move_page_cross_workspace(
     let src_ws = input.source_workspace_id.clone();
     let dst_ws = input.target_workspace_id.clone();
     let src_pid = input.page_id.clone();
-    let created = core.move_page_cross_workspace(input)?;
-    let _ = app.emit(
-        EVENT_PAGE_TREE_CHANGED,
-        PageTreeChangedEvent {
-            workspace_id: src_ws,
-            affected_page_ids: vec![src_pid],
-        },
-    );
+    let moved = !input.copy_only;
+    let core = Arc::clone(&core);
+    let created = tauri::async_runtime::spawn_blocking(move || core.move_page_cross_workspace(input))
+        .await.map_err(|_| cn_core::AppError::IoError("跨空间复制中断，请核对目标空间".into()))??;
+    if moved {
+        let _ = app.emit(
+            EVENT_PAGE_TREE_CHANGED,
+            PageTreeChangedEvent {
+                workspace_id: src_ws,
+                affected_page_ids: vec![src_pid],
+            },
+        );
+    }
     let _ = app.emit(
         EVENT_PAGE_TREE_CHANGED,
         PageTreeChangedEvent {

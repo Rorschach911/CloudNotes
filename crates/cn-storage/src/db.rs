@@ -33,7 +33,7 @@ impl Default for WorkspaceProfile {
 pub const KV_WORKSPACE_PROFILE: &str = "workspace.profile";
 
 /// Full schema DDL from DESIGN-02 §2.1–§2.4.
-const SCHEMA_DDL: &str = r#"
+pub(crate) const SCHEMA_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS workspace_kv (
     key         TEXT PRIMARY KEY,
     value_json  TEXT NOT NULL,
@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS blocks (
 
 CREATE INDEX IF NOT EXISTS idx_blocks_page_tree ON blocks(page_id, parent_id, order_key) WHERE is_deleted = 0;
 CREATE INDEX IF NOT EXISTS idx_blocks_updated   ON blocks(page_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_blocks_revision  ON blocks(page_id, hlc);
 
 CREATE TABLE IF NOT EXISTS block_links (
     id               TEXT PRIMARY KEY,
@@ -142,6 +143,21 @@ CREATE TABLE IF NOT EXISTS page_snapshots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_snapshots_page_time ON page_snapshots(page_id, created_at DESC);
+
+-- Local recovery data only. Never enter workspace_kv, sync packs or FTS.
+CREATE TABLE IF NOT EXISTS page_drafts (
+    page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    base_hlc TEXT NOT NULL,
+    doc_json TEXT NOT NULL,
+    PRIMARY KEY (page_id, client_id)
+);
+
+CREATE TABLE IF NOT EXISTS search_history (
+    query TEXT PRIMARY KEY,
+    used_at INTEGER NOT NULL
+);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_index USING fts5(
     entity_id UNINDEXED,
@@ -341,12 +357,12 @@ impl VaultDb {
             fs::create_dir_all(parent)?;
         }
 
-        let conn = Connection::open(&db_path)
+        let mut conn = Connection::open(&db_path)
             .map_err(|e| AppError::StorageError(format!("failed to open vault.db: {e}")))?;
         let _ = conn.busy_timeout(Duration::from_secs(5));
 
         configure_sqlcipher_connection(&conn, &normalized_key)?;
-        run_migrations(&conn)?;
+        run_migrations(&mut conn)?;
         let ws_id = workspace_id.into();
         tracing::debug!(workspace_id = %ws_id, "opened SQLCipher vault.db");
 
@@ -394,12 +410,44 @@ impl VaultDb {
     /// The destination database is opened with the exact same SQLCipher key and parameters so zero
     /// plaintext ever touches disk.
     pub fn online_backup_to(&self, dest_path: &Path) -> AppResult<()> {
+        self.backup_with_key(dest_path, &self.db_key_hex)
+    }
+
+    /// Restore an independent copy with a fresh workspace key. The destination
+    /// is always encrypted, including while the backup is in progress.
+    pub fn copy_to_new_vault(&self, dest_path: &Path, key: &[u8; 32]) -> AppResult<()> {
+        let hex_key = Zeroizing::new(hex::encode(key));
+        self.backup_with_key(dest_path, &hex_key)
+    }
+
+    /// Read inventory from the exact encrypted snapshot being archived. When
+    /// a second device joins, it must skip packs already pushed by this one.
+    pub fn backup_inventory(&self, path: &Path, device_id: Option<&str>) -> AppResult<Vec<String>> {
+        self.online_backup_to(path)?;
+        let snapshot = Self::open_with_hex_key(path, &self.workspace_id, &self.db_key_hex)?;
+        if let Some(device) = device_id {
+            if let Some(raw) = snapshot.get_kv("sync.state.local")? {
+                let state: serde_json::Value = serde_json::from_str(&raw)?;
+                if let Some(seq) = state["last_pushed_seq"].as_i64().filter(|n| *n > 0) {
+                    snapshot.upsert_sync_cursor(device, seq, "")?;
+                }
+            }
+        }
+        // Never transfer cached credentials, offline draft keys or device
+        // counters. The encrypted content and local page drafts are retained.
+        snapshot.prepare_restored_vault(&self.workspace_id, u64::MAX)?;
+        let ids = snapshot.referenced_blob_ids()?;
+        snapshot.with_conn(|conn| {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(map_sql_err)
+        })?;
+        Ok(ids)
+    }
+
+    fn backup_with_key(&self, dest_path: &Path, key_hex: &str) -> AppResult<()> {
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        if dest_path.exists() {
-            fs::remove_file(dest_path)?;
-        }
+        fs::File::create_new(dest_path)?;
 
         let src_guard = self.conn.lock();
         let mut dst_conn = Connection::open(dest_path)
@@ -413,7 +461,7 @@ impl VaultDb {
             PRAGMA cipher_memory_security = ON;
             PRAGMA secure_delete = ON;
             "#,
-            *self.db_key_hex
+            key_hex
         ));
         dst_conn
             .execute_batch(&dst_pragma)
@@ -522,17 +570,23 @@ impl VaultDb {
     }
 }
 
-fn run_migrations(conn: &Connection) -> AppResult<()> {
-    conn.execute_batch(SCHEMA_DDL)
+pub(crate) fn run_migrations(conn: &mut Connection) -> AppResult<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+    tx.execute_batch(SCHEMA_DDL)
         .map_err(|e| AppError::StorageError(format!("schema migration failed: {e}")))?;
-    let version: i64 = conn
+    let version: i64 = tx
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(map_sql_err)?;
-    if version < 1 {
-        conn.execute_batch("PRAGMA user_version = 1;")
+    if version > 2 {
+        return Err(AppError::InvalidInput("此工作空间由更新版本创建，请升级 CloudNotes 后打开".into()));
+    }
+    if version < 2 {
+        crate::databases::sync::migrate(&tx)?;
+        tx.execute_batch("PRAGMA user_version = 2;")
             .map_err(map_sql_err)?;
     }
-    Ok(())
+    tx.commit().map_err(map_sql_err)
 }
 
 pub(crate) fn map_sql_err(err: rusqlite::Error) -> AppError {

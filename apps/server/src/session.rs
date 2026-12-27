@@ -333,6 +333,9 @@ impl Server {
                 || matches!(
                     cmd,
                     "apply_block_mutations"
+                        | "apply_checked_block_mutations"
+                        | "save_page_draft"
+                        | "change_page_tag"
                         | "set_page_tags"
                         | "upsert_tag"
                         | "quick_capture_append"
@@ -354,12 +357,19 @@ impl Server {
                 return Err(invalid("存储配额不足，请清空回收站或联系管理员。"));
             }
         }
-        let core = self.core(token, cmd != "get_security_status")?;
-        let result = rpc::dispatch(core, cmd, args);
+        let result = if cmd == "import_transfer" {
+            let remaining = if user.quota_mb == 0 { u64::MAX } else {
+                (user.quota_mb * MIB).saturating_sub(self.accounts.used(&id)?)
+            };
+            rpc::import_transfer(self.core(token, true)?, args, remaining)
+        } else {
+            rpc::dispatch(self.core(token, cmd != "get_security_status")?, cmd, args)
+        };
         if matches!(
             cmd,
             "init_master_security"
                 | "create_workspace"
+                | "import_transfer"
                 | "update_workspace"
                 | "rotate_master_password"
                 | "update_security_policy"

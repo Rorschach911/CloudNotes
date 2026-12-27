@@ -25,12 +25,13 @@ pub fn ingest_attachment_bytes(
 }
 
 #[tauri::command]
-pub fn open_attachment_external(
+pub async fn open_attachment_external(
     app: AppHandle,
     core: State<'_, Arc<AppCoreService>>,
     workspace_id: String,
     attachment_id: String,
 ) -> AppResult<String> {
+    crate::protocol::ensure_attachment_cached(&core, &workspace_id, &attachment_id).await?;
     let temp_path = core.prepare_attachment_external(&workspace_id, &attachment_id)?;
     let path_str = temp_path.to_string_lossy().to_string();
     app.opener()

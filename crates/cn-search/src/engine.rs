@@ -115,6 +115,11 @@ pub fn search_connection(
         }
     }
 
+    if let Some(since) = query.updated_since {
+        sql.push_str(" AND coalesce(b.updated_at, a.created_at, p.updated_at) >= ?2");
+        bind_values.push(Value::Integer(since));
+    }
+
     if let Some(ref tag_ids) = query.tag_ids {
         let non_empty: Vec<&String> = tag_ids.iter().filter(|t| !t.is_empty()).collect();
         if !non_empty.is_empty() {

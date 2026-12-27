@@ -99,6 +99,251 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+#[tokio::test]
+async fn multiview_database_delta_snapshot_and_concurrent_cell_edits() {
+    use cn_core::{
+        CreateDatabaseInput, CreateDatabaseRowInput, DatabaseFullData, UpdateDatabaseFieldInput,
+        UpdateDatabaseInput, UpdateDatabaseRowInput, UpdateDatabaseViewInput,
+    };
+    use serde_json::{json, Value};
+    let ws = "ws_tables";
+    let (meta, keys) = create_test_vault(ws);
+    let remote = Arc::new(MockTransport::new());
+    let device = |id| TestDevice::new(ws, id, &meta, keys.clone(), remote.clone(), false);
+    let a = device("desktop");
+    let b = device("mobile");
+    let create = |is_inline| {
+        a.db.create_database(
+            &CreateDatabaseInput {
+                workspace_id: ws.into(), parent_id: None, page_id: None,
+                title: "项目看板".into(), icon: None, description: None, is_inline,
+                auto_id_prefix: Some("TASK-".into()),
+            },
+            &a.clock,
+        ).unwrap()
+    };
+    let initial = create(false);
+    assert_eq!((initial.fields.len(), initial.views.len(), initial.rows.len()), (7, 4, 2));
+    let id = &initial.database.id;
+    let page = initial.database.page_id.as_deref().unwrap();
+    let check = |dev: &TestDevice, expected: &DatabaseFullData| {
+        let actual = dev.db.get_database(&expected.database.id).unwrap();
+        assert_eq!(json!(actual), json!(expected));
+        for row in &actual.rows {
+            let context = dev.db.get_row_database_context(&row.page_id).unwrap().unwrap();
+            assert_eq!(context.row.id, row.id);
+            assert_eq!(context.database.id, expected.database.id);
+        }
+    };
+    assert!(a.db.count_unpushed_ops().unwrap() > 0);
+    let inline = create(true);
+    let tag = a.db.upsert_tag(None, "标签", "blue", &a.clock).unwrap();
+    a.db.set_page_tags(page, &[tag.id.clone()], &a.clock).unwrap();
+    a.sync().await;
+    b.sync().await;
+    check(&b, &initial);
+    check(&b, &inline);
+    assert_eq!(b.db.count_unpushed_ops().unwrap(), 0);
+
+    let row = &initial.rows[0];
+    let edit = |dev: &TestDevice, index: usize, value: Value| {
+        let mut values: Value = serde_json::from_str(&row.values_json).unwrap();
+        values[&initial.fields[index].id] = value;
+        dev.db.update_database_row(&UpdateDatabaseRowInput {
+            expected_title: None,
+            changed_field_id: None, expected_value_json: None, resolve_cell_hlcs: None,
+            workspace_id: ws.into(), database_id: id.clone(), row_id: row.id.clone(),
+            title: None, icon: None, order_key: None, values_json: Some(values.to_string()),
+        }, &dev.clock).unwrap();
+    };
+    edit(&a, 1, json!("done"));
+    edit(&b, 6, json!(42));
+    b.db.update_database_field(&UpdateDatabaseFieldInput {
+        workspace_id: ws.into(), database_id: id.clone(), field_id: initial.fields[1].id.clone(),
+        name: Some("阶段".into()), field_type: None, order_key: None,
+        options_json: None, width: Some(240), is_visible: None,
+    }, &b.clock).unwrap();
+    b.db.update_database_view(&UpdateDatabaseViewInput {
+        workspace_id: ws.into(), database_id: id.clone(), view_id: initial.views[0].id.clone(),
+        name: Some("总览".into()), view_type: None, order_key: None, config_json: None,
+    }, &b.clock).unwrap();
+    b.db.update_database(&UpdateDatabaseInput {
+        expected_title: None, expected_description: None,
+        workspace_id: ws.into(), database_id: id.clone(), title: Some("路线图".into()),
+        description: None, auto_id_prefix: None, icon: None,
+    }, &b.clock).unwrap();
+    let add = |dev: &TestDevice| {
+        dev.db.create_database_row(&CreateDatabaseRowInput {
+            workspace_id: ws.into(), database_id: id.clone(), title: Some("新任务".into()),
+            icon: None, values_json: None,
+        }, &dev.clock).unwrap()
+    };
+    assert_eq!(add(&a).auto_id, 3);
+    b.db.delete_database_field(id, &initial.fields[2].id, &b.clock).unwrap();
+    b.db.delete_database_view(id, &initial.views[1].id, &b.clock).unwrap();
+    b.db.delete_database_row(id, &initial.rows[1].id, &b.clock).unwrap();
+    b.sync().await;
+    a.sync().await;
+    b.sync().await;
+    let merged = a.db.get_database(id).unwrap();
+    check(&b, &merged);
+    assert_eq!(merged.database.title, "路线图");
+    assert_eq!(merged.fields[1].name, "阶段");
+    assert_eq!(merged.views[0].name, "总览");
+    assert_eq!((merged.fields.len(), merged.views.len(), merged.rows.len()), (6, 3, 2));
+    let values: Value = serde_json::from_str(&merged.rows[0].values_json).unwrap();
+    assert_eq!(values[&initial.fields[1].id], "done");
+    assert_eq!(values[&initial.fields[6].id], 42);
+    assert_eq!(a.db.get_page_meta(page).unwrap().title, "路线图");
+
+    // The relation, formula, aggregation and trigger definitions must survive
+    // both the incremental journal and joining via a remote snapshot.
+    let field = |field_type, options: Value| {
+        a.db.create_database_field(&cn_core::CreateDatabaseFieldInput {
+            workspace_id: ws.into(), database_id: id.clone(), name: "新属性".into(),
+            field_type, options_json: Some(options.to_string()), width: None,
+        }, &a.clock).unwrap()
+    };
+    let relation = field(cn_core::DatabaseFieldType::Relation, json!({ "targetDatabaseId": inline.database.id }));
+    field(cn_core::DatabaseFieldType::Rollup, json!({ "relationFieldId": relation.id, "rollup": "count" }));
+    field(cn_core::DatabaseFieldType::Formula, json!({ "formula": "[amount]*2" }));
+    a.db.create_database_view(&cn_core::CreateDatabaseViewInput {
+        workspace_id: ws.into(), database_id: id.clone(), name: "时间轴".into(),
+        view_type: cn_core::DatabaseViewType::Timeline, config_json: Some(json!({
+            "dateFieldId": initial.fields[4].id,
+        }).to_string()),
+    }, &a.clock).unwrap();
+    let checkbox = &initial.fields[5].id;
+    a.db.update_database_field(&UpdateDatabaseFieldInput {
+        workspace_id: ws.into(), database_id: id.clone(), field_id: checkbox.clone(),
+        name: None, field_type: None, order_key: None, width: None, is_visible: None,
+        options_json: Some(json!({ "automation": {
+            "checked": true, "targetFieldId": initial.fields[1].id, "value": "doing"
+        }}).to_string()),
+    }, &a.clock).unwrap();
+    let patch = UpdateDatabaseRowInput {
+        expected_title: None,
+        workspace_id: ws.into(), database_id: id.clone(), row_id: row.id.clone(),
+        title: None, icon: None, order_key: None,
+        changed_field_id: Some(checkbox.clone()), expected_value_json: Some("false".into()),
+        resolve_cell_hlcs: None,
+        values_json: Some(json!({ checkbox: true }).to_string()),
+    };
+    let updated = a.db.update_database_row(&patch, &a.clock).unwrap();
+    let values: Value = serde_json::from_str(&updated.values_json).unwrap();
+    assert_eq!(values[&initial.fields[1].id], "doing");
+    assert_eq!(values[&initial.fields[6].id], 42);
+    assert!(a.db.update_database_row(&patch, &a.clock).is_err(), "stale cell edits must fail");
+    a.sync().await;
+    b.sync().await;
+    let merged = a.db.get_database(id).unwrap();
+    check(&b, &merged);
+
+    a.engine.create_remote_snapshot(&a.db, &a.clock).await.unwrap();
+    let c = device("laptop");
+    c.engine.restore_from_remote_snapshot(&c.db, &c.clock).await.unwrap().unwrap();
+    check(&c, &merged);
+    check(&c, &inline);
+    assert_eq!(c.db.get_page_tags(page).unwrap()[0].id, tag.id);
+    assert_eq!(c.sync().await.pulled_ops, 0);
+    let first = add(&c);
+    let second = add(&a);
+    assert_eq!((first.auto_id, second.auto_id), (4, 4));
+    c.sync().await;
+    a.sync().await;
+    b.sync().await;
+    c.sync().await;
+    let after = a.db.get_database(id).unwrap();
+    check(&b, &after);
+    check(&c, &after);
+    let labels: std::collections::HashSet<_> = after.rows.iter()
+        .filter(|row| row.auto_id == 4)
+        .map(|row| row.auto_id_suffix.as_ref().unwrap())
+        .collect();
+    assert_eq!(labels.len(), 2);
+    assert!(after.rows.iter().filter(|row| row.auto_id < 4).all(|row| row.auto_id_suffix.is_none()));
+    assert_eq!(add(&b).auto_id, 5);
+}
+
+#[tokio::test]
+async fn three_offline_cell_values_survive_snapshot_and_checked_resolution() {
+    use cn_core::{CreateDatabaseInput, UpdateDatabaseRowInput};
+    use serde_json::{json, Value};
+    let ws = "ws_cells";
+    let (meta, keys) = create_test_vault(ws);
+    let remote = Arc::new(MockTransport::new());
+    let device = |id| TestDevice::new(ws, id, &meta, keys.clone(), remote.clone(), false);
+    let a = device("desktop");
+    let b = device("mobile");
+    let c = device("laptop");
+    let table = a.db.create_database(
+        &CreateDatabaseInput {
+            workspace_id: ws.into(), parent_id: None, page_id: None,
+            title: "离线编辑".into(), icon: None, description: None,
+            is_inline: false, auto_id_prefix: None,
+        },
+        &a.clock,
+    ).unwrap();
+    let id = &table.database.id;
+    let field = &table.fields[6].id;
+    let read = |dev: &TestDevice| dev.db.get_database(id).unwrap().rows.remove(0);
+    let edit = |dev: &TestDevice, next: Value, versions: Option<Vec<String>>| {
+        let row = read(dev);
+        let values: Value = serde_json::from_str(&row.values_json).unwrap();
+        dev.db.update_database_row(&UpdateDatabaseRowInput {
+            expected_title: None,
+            workspace_id: ws.into(), database_id: id.clone(), row_id: row.id,
+            title: None, icon: None, order_key: None,
+            changed_field_id: Some(field.clone()),
+            expected_value_json: Some(values[field].to_string()),
+            resolve_cell_hlcs: versions,
+            values_json: Some(json!({field: next}).to_string()),
+        }, &dev.clock)
+    };
+    let alternatives = |dev: &TestDevice| {
+        let raw = read(dev).cell_conflicts_json.unwrap();
+        let cells: Value = serde_json::from_str(&raw).unwrap();
+        cells[field].as_object().unwrap().clone()
+    };
+    a.sync().await;
+    b.sync().await;
+    c.sync().await;
+    edit(&a, json!(111), None).unwrap();
+    edit(&a, json!(112), None).unwrap();
+    edit(&b, json!(222), None).unwrap();
+    edit(&c, Value::Null, None).unwrap();
+    a.sync().await;
+    b.sync().await;
+    let two = alternatives(&b);
+    assert_eq!(two.len(), 2);
+    assert!(edit(&b, json!(999), None).is_err());
+    c.sync().await;
+    a.sync().await;
+    b.sync().await;
+    let all = alternatives(&a);
+    assert_eq!(all, alternatives(&b));
+    assert_eq!(all, alternatives(&c));
+    assert_eq!(all.len(), 3);
+    for expected in [json!(112), json!(222), Value::Null] {
+        assert!(all.values().any(|v| *v == expected));
+    }
+    assert!(edit(&a, json!(222), Some(two.keys().cloned().collect())).is_err());
+    a.engine.create_remote_snapshot(&a.db, &a.clock).await.unwrap();
+    let d = device("tablet");
+    d.engine.restore_from_remote_snapshot(&d.db, &d.clock).await.unwrap().unwrap();
+    assert_eq!(alternatives(&d), all);
+    edit(&d, json!(222), Some(all.keys().cloned().collect())).unwrap();
+    d.sync().await;
+    for dev in [&a, &b, &c] {
+        dev.sync().await;
+        // Even a stale snapshot must not bring back acknowledged candidates.
+        dev.engine.restore_from_remote_snapshot(&dev.db, &dev.clock).await.unwrap();
+        let row = read(dev);
+        assert!(row.cell_conflicts_json.is_none());
+        assert_eq!(serde_json::from_str::<Value>(&row.values_json).unwrap()[field], 222);
+    }
+}
+
 /// Canonical snapshot of visible workspace state for cross-device convergence assertions.
 #[derive(Debug, PartialEq, Eq)]
 struct WorkspaceStateView {
@@ -427,6 +672,29 @@ async fn test_b_two_device_same_block_conflict_zero_loss() {
             .any(|b| b.block_type == "callout" && b.props_json.contains("warning")),
         "warning callout block must be created"
     );
+    let copy_a = dev_a.db.list_sync_conflicts().unwrap().remove(0);
+    let copy_b = dev_b.db.list_sync_conflicts().unwrap().remove(0);
+    assert_eq!(copy_a.conflict_block_id, copy_b.conflict_block_id);
+    let warning = blocks_a.iter().find(|b| b.id == copy_a.conflict_block_id).unwrap();
+    let details: serde_json::Value = serde_json::from_str(&warning.props_json).unwrap();
+    assert_eq!(details["sourceBlock"]["id"], shared_block_id);
+    assert!(details["sourceBlock"]["content_json"].is_string());
+    let request = cn_core::CheckedBlockMutationsInput {
+        workspace_id: ws.into(), page_id: page.id.clone(), resolving_conflict: true,
+        mutations: vec![BlockMutation::DeleteBlock { id: warning.id.clone() }],
+        expected_hlcs: BTreeMap::from([
+            (warning.id.clone(), Some(warning.hlc.clone())),
+            (main_a.id.clone(), Some(main_a.hlc.clone())),
+        ]),
+    };
+    dev_a.db.apply_checked_block_mutations(&request, &dev_a.clock).unwrap();
+    dev_a.sync().await;
+    dev_b.sync().await;
+    dev_a.sync().await;
+    for device in [&dev_a, &dev_b] {
+        assert!(device.db.list_sync_conflicts().unwrap().is_empty());
+        assert_eq!(device.db.get_page_blocks(&page.id).unwrap().blocks.len(), 1);
+    }
 }
 
 /// Test C: Edit-Wins vs Delete + 3-device randomized chaos simulation
@@ -1047,6 +1315,39 @@ async fn test_f_lazy_attachments_and_remote_snapshot_restore() {
         .unwrap();
     let rep_d2 = desktop.sync().await;
     assert_eq!(rep_d2.uploaded_blobs, 0, "HEAD dedup must skip already-uploaded blob");
+
+    // A missing sequence must not move a new peer's cursor past the gap.
+    let eager = TestDevice::new(ws, "eager03", &meta, Arc::clone(&keys), Arc::clone(&remote), false);
+    let store = remote.store();
+    let first = remote.snapshot_all().keys().find(|k| k.ends_with(".cnpack")).unwrap().clone();
+    let saved = store.write().remove(&first).unwrap();
+    assert!(eager.engine.push_and_pull(&eager.db, &eager.clock).await.is_err());
+    assert!(eager.db.get_sync_cursor("desk01").unwrap().is_none());
+    store.write().insert(first, saved);
+
+    // A failed blob fetch after both packs commit is retried without a new delta.
+    let path = desktop.engine.layout().blob_path(&att.blob_id).unwrap();
+    let cipher = store.write().remove(&path).unwrap();
+    assert!(eager.engine.push_and_pull(&eager.db, &eager.clock).await.is_err());
+    assert_eq!(eager.db.get_sync_cursor("desk01").unwrap().unwrap().last_pack_seq, 2);
+    store.write().insert(path.clone(), bytes::Bytes::from_static(b"truncated"));
+    assert!(eager.engine.push_and_pull(&eager.db, &eager.clock).await.is_err());
+    assert!(!blob_file_path(&eager.ws_dir, &att.blob_id).unwrap().exists());
+    store.write().insert(path, cipher);
+    let retried = eager.sync().await;
+    let before = eager.db.count_unpushed_ops().unwrap();
+    let devices = cn_sync::config::sync_devices(
+        &eager.db, "eager03", Some(("desk01".into(), "Desktop".into()))
+    ).unwrap();
+    assert_eq!(devices.len(), 2);
+    assert_eq!(devices[1].sequence, 2);
+    assert_eq!(devices[1].name, "Desktop");
+    assert_eq!(before, eager.db.count_unpushed_ops().unwrap());
+    assert!(!cn_sync::engine::collect_full_workspace_snapshot(&eager.db, "eager03").unwrap().0.iter()
+        .any(|op| op.entity_id == "local.sync.device_names"));
+    assert_eq!(retried.pulled_ops, 0);
+    assert!(retried.downloaded_blobs >= 1);
+    assert_eq!(eager.db.read_blob(&eager.ws_dir, &eager.cipher, &att.blob_id).unwrap(), png_bytes);
 
     // Mobile pulls with `lazy_attachments = true`: thumbnail IS fetched, full blob is NOT fetched yet
     let rep_m = mobile.sync().await;

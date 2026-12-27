@@ -48,6 +48,46 @@ pub enum BlockMutation {
     },
 }
 
+impl BlockMutation {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::UpsertBlock { id, .. } | Self::MoveBlock { id, .. } | Self::DeleteBlock { id } => id,
+        }
+    }
+}
+
+/// Every touched id must have a precondition. Null means absent at read time.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct CheckedBlockMutationsInput {
+    pub workspace_id: String,
+    pub page_id: String,
+    pub mutations: Vec<BlockMutation>,
+    pub expected_hlcs: std::collections::BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    pub resolving_conflict: bool,
+}
+
+impl From<ApplyBlockMutationsInput> for CheckedBlockMutationsInput {
+    fn from(input: ApplyBlockMutationsInput) -> Self {
+        // Legacy clients may append new blocks, but cannot replace existing data blindly.
+        let expected_hlcs = input.mutations.iter().map(|m| (m.id().to_owned(), None)).collect();
+        Self {
+            workspace_id: input.workspace_id,
+            page_id: input.page_id,
+            mutations: input.mutations,
+            expected_hlcs,
+            resolving_conflict: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct PageDraft {
+    pub id: String,
+    pub base_hlc: String,
+    pub doc_json: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct ApplyBlockMutationsInput {
     pub workspace_id: String,
@@ -61,6 +101,7 @@ pub struct ApplyBlockMutationsResult {
     pub latest_hlc: String,
     pub applied_count: u32,
     pub updated_block_ids: Vec<String>,
+    pub block_hlcs: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]

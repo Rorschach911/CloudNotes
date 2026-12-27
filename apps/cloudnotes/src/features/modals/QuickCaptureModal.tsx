@@ -1,6 +1,7 @@
 import type { QuickCaptureTarget } from "@cloudnotes/shared-types";
 import { Button, Modal, useToast } from "@cloudnotes/ui";
-import { Calendar, Inbox, Send, Sparkles } from "lucide-react";
+import { Calendar, FileInput, Inbox, ScanText, Send, Sparkles } from "lucide-react";
+import { nativeOcr, readClip, recognizeImage, supportsOcr } from "@/lib/capture";
 import React, { useEffect, useRef, useState } from "react";
 import { emitPageBlocksSynced } from "@/lib/editorRegistry";
 import { formatAppError, isTauriRuntime, quickCaptureAppend } from "@/lib/ipc";
@@ -19,16 +20,41 @@ export function QuickCaptureModal() {
   const [target, setTarget] = useState<QuickCaptureTarget>("inbox");
   const [text, setText] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [language, setLanguage] = useState("auto");
+  const clipRef = useRef<HTMLInputElement>(null);
+  const imageRef = useRef<HTMLInputElement>(null);
+  const importId = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
-    if (open) {
-      setTimeout(() => textareaRef.current?.focus(), 30);
+    setImporting(false);
+    const timer = open ? setTimeout(() => textareaRef.current?.focus(), 30) : undefined;
+    return () => { importId.current++; clearTimeout(timer); };
+  }, [open, activeWorkspaceId]);
+
+  const importFile = async (input: HTMLInputElement, image: boolean) => {
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file || importing || submitting) return;
+    const id = ++importId.current;
+    setImporting(true);
+    try {
+      const content = image ? await recognizeImage(file, language) : await readClip(file);
+      if (id !== importId.current) return;
+      setText(current => current.trim() ? current + "\n\n" + content : content);
+      textareaRef.current?.focus();
+    } catch (err) {
+      if (id === importId.current) pushToast({
+        title: image ? "图片识别失败" : "剪藏导入失败", description: formatAppError(err), variant: "error",
+      });
+    } finally {
+      if (id === importId.current) setImporting(false);
     }
-  }, [open]);
+  };
 
   const handleSubmit = async () => {
-    if (!text.trim() || submitting) return;
+    if (!text.trim() || submitting || importing) return;
     setSubmitting(true);
     try {
       const res = await quickCaptureAppend({
@@ -102,7 +128,7 @@ export function QuickCaptureModal() {
               variant="primary"
               size="sm"
               loading={submitting}
-              disabled={!text.trim()}
+              disabled={!text.trim() || importing}
               leftIcon={<Send size={13} />}
               onClick={() => void handleSubmit()}
             >
@@ -138,6 +164,24 @@ export function QuickCaptureModal() {
           </button>
         </div>
 
+        <div className="flex flex-wrap items-center gap-1">
+          <input hidden type="file" ref={clipRef} accept=".cnclip" onChange={e => void importFile(e.target, false)} />
+          <Button size="sm" variant="secondary" disabled={submitting || importing}
+            leftIcon={<FileInput size={14} />} onClick={() => clipRef.current?.click()}>导入剪藏</Button>
+          {supportsOcr() && <>
+            <input hidden type="file" ref={imageRef} accept="image/png,image/jpeg,image/webp,image/bmp"
+              onChange={e => void importFile(e.target, true)} />
+            <Button size="sm" variant="secondary" disabled={submitting || importing} leftIcon={<ScanText size={14} />}
+              onClick={() => imageRef.current?.click()} title="图片只在本机识别，保存前可编辑文字">图片识字</Button>
+            {nativeOcr() && <select aria-label="识别语言" className="rounded-md border border-[var(--cn-border)] bg-[var(--cn-bg-app)] p-1 text-xs"
+              value={language} onChange={e => setLanguage(e.target.value)}>
+              <option value="auto">系统语言</option>
+              <option value="zh-Hans">简体中文</option>
+              <option value="en-US">英语</option>
+            </select>}
+          </>}
+          {importing && <span role="status" className="text-xs text-[var(--cn-text-muted)]">正在本机处理…</span>}
+        </div>
         <textarea
           ref={textareaRef}
           rows={5}

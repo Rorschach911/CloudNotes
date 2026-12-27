@@ -12,6 +12,45 @@ use serde_json::json;
 use crate::db::{map_sql_err, VaultDb};
 use crate::fractional::{generate_n_keys, key_between};
 
+pub(crate) mod sync;
+mod cells;
+mod versions;
+pub(crate) use versions::cell_conflicts_json;
+pub use sync::collect_database_snapshot;
+use sync::Part::{Database, Field, Item, View};
+
+/// Keep the original number even if two offline devices allocated it.
+/// Include trashed rows so restoring one cannot change a sibling's label.
+/// ULIDs use their random tail here, falling back to the full ID on collision.
+fn duplicate_numbers(
+    conn: &rusqlite::Connection,
+    database_id: &str,
+    number: Option<i64>,
+) -> AppResult<std::collections::HashMap<String, String>> {
+    use std::collections::HashMap;
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, auto_id, substr(id, -6) FROM database_rows
+         WHERE database_id=?1 AND auto_id IN (
+           SELECT auto_id FROM database_rows WHERE database_id=?1 AND (?2 IS NULL OR auto_id=?2)
+           GROUP BY auto_id HAVING count(*) > 1
+         )",
+    ).map_err(map_sql_err)?;
+    let mut rows = stmt.query(params![database_id,number]).map_err(map_sql_err)?;
+    let mut groups: HashMap<(i64, String), Vec<String>> = HashMap::new();
+    while let Some(row) = rows.next().map_err(map_sql_err)? {
+        let key = (row.get(1).map_err(map_sql_err)?, row.get(2).map_err(map_sql_err)?);
+        groups.entry(key).or_default().push(row.get(0).map_err(map_sql_err)?);
+    }
+    let mut labels = HashMap::new();
+    for ((_, suffix), ids) in groups {
+        let unique = ids.len() == 1;
+        for id in ids {
+            labels.insert(id.clone(), if unique { suffix.clone() } else { id });
+        }
+    }
+    Ok(labels)
+}
+
 fn row_to_db_meta(row: &Row<'_>) -> rusqlite::Result<DatabaseMeta> {
     Ok(DatabaseMeta {
         id: row.get(0)?,
@@ -56,16 +95,23 @@ fn row_to_view(row: &Row<'_>) -> rusqlite::Result<DatabaseViewDef> {
 }
 
 fn row_to_item(row: &Row<'_>) -> rusqlite::Result<DatabaseRowItem> {
+    let values_json: String = row.get(8)?;
+    let conflicts = cell_conflicts_json(&row.get::<_, String>(12)?, &values_json)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(
+            12, rusqlite::types::Type::Text, Box::new(e),
+        ))?;
     Ok(DatabaseRowItem {
         id: row.get(0)?,
         database_id: row.get(1)?,
         page_id: row.get(2)?,
         order_key: row.get(3)?,
         auto_id: row.get(4)?,
+        auto_id_suffix: None,
         title: row.get(5)?,
         icon: row.get(6)?,
         cover_json: row.get(7)?,
-        values_json: row.get(8)?,
+        values_json,
+        cell_conflicts_json: conflicts,
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
         hlc: row.get(11)?,
@@ -165,20 +211,24 @@ impl VaultDb {
                     r#"
                     SELECT r.id, r.database_id, r.page_id, r.order_key, r.auto_id,
                            p.title, p.icon, p.cover_json, r.values_json,
-                           r.created_at, r.updated_at, r.hlc
+                           r.created_at, r.updated_at, r.hlc, r.cell_hlcs
                     FROM database_rows r
                     JOIN pages p ON p.id = r.page_id
                     WHERE r.database_id = ?1 AND r.is_deleted = 0 AND p.is_deleted = 0
-                    ORDER BY r.order_key ASC
+                    ORDER BY r.order_key ASC, r.id ASC
                     "#,
                 )
                 .map_err(map_sql_err)?;
-            let rows = r_stmt
+            let mut rows = r_stmt
                 .query_map(params![database_id], row_to_item)
                 .map_err(map_sql_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_sql_err)?;
 
+            let mut suffixes = duplicate_numbers(conn, database_id, None)?;
+            for row in &mut rows {
+                row.auto_id_suffix = suffixes.remove(&row.id);
+            }
             Ok(DatabaseFullData {
                 database,
                 fields,
@@ -228,7 +278,6 @@ impl VaultDb {
     ) -> AppResult<DatabaseFullData> {
         let db_id = new_id();
         let now = now_ms();
-        let hlc = hlc_clock.tick();
         let device_id = hlc_clock.device_id();
 
         let title = if input.title.trim().is_empty() {
@@ -247,6 +296,7 @@ impl VaultDb {
             .to_string();
 
         self.with_tx(|tx| {
+            let hlc = hlc_clock.tick();
             // For full-page databases without an explicit page_id, create the backing `database` page node in the sidebar tree.
             let hosting_page_id = if !input.is_inline && input.page_id.is_none() {
                 let page_id = new_id();
@@ -283,6 +333,7 @@ impl VaultDb {
                 )
                 .map_err(map_sql_err)?;
                 upsert_fts_entry(tx, &page_id, &page_id, "page_title", &title)?;
+                sync::record_page(tx, &page_id, device_id, None)?;
                 Some(page_id)
             } else {
                 input.page_id.clone()
@@ -293,7 +344,7 @@ impl VaultDb {
                 INSERT INTO databases (
                     id, page_id, title, icon, description, is_inline,
                     auto_id_prefix, next_auto_id, is_deleted, created_at, updated_at, hlc
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, ?8, ?9, ?10)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 3, 0, ?8, ?9, ?10)
                 "#,
                 params![
                     db_id,
@@ -309,6 +360,9 @@ impl VaultDb {
                 ],
             )
             .map_err(map_sql_err)?;
+
+            // The two starter rows reserve IDs 1 and 2.
+            Database.record(tx, &db_id, device_id, None)?;
 
             // Seed starter fields: Title, Status (Select), Priority (Select), Tags (MultiSelect), Due Date (Date), Done (Checkbox), Amount (Number)
             let field_keys = generate_n_keys(7, device_id);
@@ -360,8 +414,8 @@ impl VaultDb {
                 tx.execute(
                     r#"
                     INSERT INTO database_fields (
-                        id, database_id, name, field_type, order_key, options_json, width, is_visible, is_primary, is_deleted
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, 0)
+                        id, database_id, name, field_type, order_key, options_json, width, is_visible, is_primary, is_deleted, hlc
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, 0, ?9)
                     "#,
                     params![
                         fid,
@@ -371,10 +425,12 @@ impl VaultDb {
                         okey,
                         opts,
                         width,
-                        if is_primary { 1 } else { 0 }
+                        if is_primary { 1 } else { 0 },
+                        hlc_clock.tick()
                     ],
                 )
                 .map_err(map_sql_err)?;
+                Field.record(tx, fid, device_id, None)?;
             }
 
             // Seed 4 starter views: Table, Board (grouped by Status), Calendar (by Date), Gallery
@@ -386,14 +442,16 @@ impl VaultDb {
                 ("画廊视图", DatabaseViewType::Gallery, &view_keys[3], json!({ "cardSize": "medium", "filters": [], "sorts": [] }).to_string()),
             ];
             for (vname, vtype, vkey, vcfg) in starter_views {
+                let view_id = new_id();
                 tx.execute(
                     r#"
-                    INSERT INTO database_views (id, database_id, name, view_type, order_key, config_json, is_deleted)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+                    INSERT INTO database_views (id, database_id, name, view_type, order_key, config_json, is_deleted, hlc)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
                     "#,
-                    params![new_id(), db_id, vname, vtype.as_str(), vkey, vcfg],
+                    params![view_id, db_id, vname, vtype.as_str(), vkey, vcfg, hlc_clock.tick()],
                 )
                 .map_err(map_sql_err)?;
+                View.record(tx, &view_id, device_id, None)?;
             }
 
             // Seed 2 helpful sample rows (each backed by a real document page!)
@@ -428,7 +486,6 @@ impl VaultDb {
                 ),
             ];
 
-            let mut next_auto = 1i64;
             for (idx, (rtitle, ricon, rvals)) in sample_rows.into_iter().enumerate() {
                 let row_page_id = new_id();
                 let row_id = new_id();
@@ -456,35 +513,31 @@ impl VaultDb {
                 )
                 .map_err(map_sql_err)?;
                 upsert_fts_entry(tx, &row_page_id, &row_page_id, "page_title", rtitle)?;
+                sync::record_page(tx, &row_page_id, device_id, None)?;
 
                 tx.execute(
                     r#"
                     INSERT INTO database_rows (
                         id, database_id, page_id, order_key, auto_id, values_json,
-                        is_deleted, created_at, updated_at, hlc
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9)
+                        is_deleted, created_at, updated_at, hlc, cell_hlcs
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10)
                     "#,
                     params![
                         row_id,
                         db_id,
                         row_page_id,
                         row_keys[idx],
-                        next_auto,
+                        idx as i64 + 1,
                         rvals,
                         now,
                         now,
-                        r_hlc
+                        r_hlc,
+                        sync::cell_versions("{}", "{}", &rvals, &r_hlc)?
                     ],
                 )
                 .map_err(map_sql_err)?;
-                next_auto += 1;
+                Item.record(tx, &row_id, device_id, None)?;
             }
-
-            tx.execute(
-                "UPDATE databases SET next_auto_id = ?1 WHERE id = ?2",
-                params![next_auto, db_id],
-            )
-            .map_err(map_sql_err)?;
 
             Ok(())
         })?;
@@ -498,7 +551,6 @@ impl VaultDb {
         hlc_clock: &HlcClock,
     ) -> AppResult<DatabaseMeta> {
         let now = now_ms();
-        let hlc = hlc_clock.tick();
         self.with_tx(|tx| {
             let current = tx
                 .query_row(
@@ -510,6 +562,12 @@ impl VaultDb {
                 .map_err(map_sql_err)?
                 .ok_or_else(|| AppError::NotFound(format!("database '{}' not found", input.database_id)))?;
 
+            if input.expected_title.as_ref().is_some_and(|value| *value != current.title)
+                || input.expected_description.as_ref().is_some_and(|value| *value != current.description)
+            {
+                return Err(AppError::InvalidInput("表格名称或描述已更新，请核对后再保存。".into()));
+            }
+            let hlc = hlc_clock.observe(&current.hlc);
             let next_title = input.title.clone().unwrap_or(current.title);
             let next_icon = match &input.icon {
                 Some(opt) => opt.clone(),
@@ -528,16 +586,19 @@ impl VaultDb {
             .map_err(map_sql_err)?;
 
             // Keep backing full-page node title/icon in sync
-            if !current.is_inline {
+            if !current.is_inline && (input.title.is_some() || input.icon.is_some()) {
                 if let Some(ref pid) = current.page_id {
+                    let page = crate::pages::load_page_meta_in_conn(tx, pid)?;
                     tx.execute(
                         "UPDATE pages SET title = ?1, icon = ?2, updated_at = ?3, hlc = ?4 WHERE id = ?5",
                         params![next_title, next_icon, now, hlc, pid],
                     )
                     .map_err(map_sql_err)?;
                     upsert_fts_entry(tx, pid, pid, "page_title", &next_title)?;
+                    sync::record_page(tx, pid, hlc_clock.device_id(), Some(&page.hlc))?;
                 }
             }
+            Database.record(tx, &current.id, hlc_clock.device_id(), Some(&current.hlc))?;
 
             Ok(DatabaseMeta {
                 id: current.id,
@@ -585,8 +646,8 @@ impl VaultDb {
             tx.execute(
                 r#"
                 INSERT INTO database_fields (
-                    id, database_id, name, field_type, order_key, options_json, width, is_visible, is_primary, is_deleted
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, 0)
+                    id, database_id, name, field_type, order_key, options_json, width, is_visible, is_primary, is_deleted, hlc
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, 0, ?8)
                 "#,
                 params![
                     field_id,
@@ -595,10 +656,12 @@ impl VaultDb {
                     input.field_type.as_str(),
                     order_key,
                     options_json,
-                    width
+                    width,
+                    hlc_clock.tick()
                 ],
             )
             .map_err(map_sql_err)?;
+            Field.record(tx, &field_id, hlc_clock.device_id(), None)?;
             Ok(DatabaseFieldDef {
                 id: field_id,
                 database_id: input.database_id.clone(),
@@ -616,13 +679,14 @@ impl VaultDb {
     pub fn update_database_field(
         &self,
         input: &UpdateDatabaseFieldInput,
+        hlc_clock: &HlcClock,
     ) -> AppResult<DatabaseFieldDef> {
         self.with_tx(|tx| {
-            let current = tx
+            let (current, base_hlc) = tx
                 .query_row(
-                    "SELECT id, database_id, name, field_type, order_key, options_json, width, is_visible, is_primary FROM database_fields WHERE id = ?1 AND database_id = ?2 AND is_deleted = 0",
+                    "SELECT id, database_id, name, field_type, order_key, options_json, width, is_visible, is_primary, hlc FROM database_fields WHERE id = ?1 AND database_id = ?2 AND is_deleted = 0",
                     params![input.field_id, input.database_id],
-                    row_to_field,
+                    |r| Ok((row_to_field(r)?, r.get::<_, String>(9)?)),
                 )
                 .optional()
                 .map_err(map_sql_err)?
@@ -644,7 +708,7 @@ impl VaultDb {
             };
 
             tx.execute(
-                "UPDATE database_fields SET name = ?1, field_type = ?2, order_key = ?3, options_json = ?4, width = ?5, is_visible = ?6 WHERE id = ?7",
+                "UPDATE database_fields SET name = ?1, field_type = ?2, order_key = ?3, options_json = ?4, width = ?5, is_visible = ?6, hlc = ?8 WHERE id = ?7",
                 params![
                     name,
                     field_type.as_str(),
@@ -652,10 +716,12 @@ impl VaultDb {
                     options_json,
                     width,
                     if is_visible { 1 } else { 0 },
-                    input.field_id
+                    input.field_id,
+                    hlc_clock.observe(&base_hlc)
                 ],
             )
             .map_err(map_sql_err)?;
+            Field.record(tx, &input.field_id, hlc_clock.device_id(), Some(&base_hlc))?;
 
             Ok(DatabaseFieldDef {
                 id: current.id,
@@ -671,31 +737,31 @@ impl VaultDb {
         })
     }
 
-    pub fn delete_database_field(&self, database_id: &str, field_id: &str) -> AppResult<()> {
+    pub fn delete_database_field(
+        &self,
+        database_id: &str,
+        field_id: &str,
+        hlc_clock: &HlcClock,
+    ) -> AppResult<()> {
         self.with_tx(|tx| {
-            let is_primary: Option<i64> = tx
+            let (is_primary, base_hlc): (bool, String) = tx
                 .query_row(
-                    "SELECT is_primary FROM database_fields WHERE id = ?1 AND database_id = ?2 AND is_deleted = 0",
+                    "SELECT is_primary, hlc FROM database_fields WHERE id = ?1 AND database_id = ?2 AND is_deleted = 0",
                     params![field_id, database_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .map_err(map_sql_err)?;
-            match is_primary {
-                None => return Err(AppError::NotFound(format!("field '{field_id}' not found"))),
-                Some(1) => {
-                    return Err(AppError::InvalidInput(
-                        "cannot delete primary title column".to_string(),
-                    ))
-                }
-                _ => {}
+                .map_err(map_sql_err)?
+                .ok_or_else(|| AppError::NotFound(format!("field '{field_id}' not found")))?;
+            if is_primary {
+                return Err(AppError::InvalidInput("cannot delete primary title column".to_string()));
             }
             tx.execute(
-                "UPDATE database_fields SET is_deleted = 1 WHERE id = ?1",
-                params![field_id],
+                "UPDATE database_fields SET is_deleted = 1, hlc = ?2 WHERE id = ?1",
+                params![field_id, hlc_clock.observe(&base_hlc)],
             )
             .map_err(map_sql_err)?;
-            Ok(())
+            Field.record(tx, field_id, hlc_clock.device_id(), Some(&base_hlc))
         })
     }
 
@@ -726,17 +792,19 @@ impl VaultDb {
                 .map_err(map_sql_err)?;
             let order_key = key_between(last_key.as_deref(), None, hlc_clock.device_id());
             tx.execute(
-                "INSERT INTO database_views (id, database_id, name, view_type, order_key, config_json, is_deleted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                "INSERT INTO database_views (id, database_id, name, view_type, order_key, config_json, is_deleted, hlc) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
                 params![
                     view_id,
                     input.database_id,
                     name,
                     input.view_type.as_str(),
                     order_key,
-                    config_json
+                    config_json,
+                    hlc_clock.tick()
                 ],
             )
             .map_err(map_sql_err)?;
+            View.record(tx, &view_id, hlc_clock.device_id(), None)?;
             Ok(DatabaseViewDef {
                 id: view_id,
                 database_id: input.database_id.clone(),
@@ -751,13 +819,14 @@ impl VaultDb {
     pub fn update_database_view(
         &self,
         input: &UpdateDatabaseViewInput,
+        hlc_clock: &HlcClock,
     ) -> AppResult<DatabaseViewDef> {
         self.with_tx(|tx| {
-            let current = tx
+            let (current, base_hlc) = tx
                 .query_row(
-                    "SELECT id, database_id, name, view_type, order_key, config_json FROM database_views WHERE id = ?1 AND database_id = ?2 AND is_deleted = 0",
+                    "SELECT id, database_id, name, view_type, order_key, config_json, hlc FROM database_views WHERE id = ?1 AND database_id = ?2 AND is_deleted = 0",
                     params![input.view_id, input.database_id],
-                    row_to_view,
+                    |r| Ok((row_to_view(r)?, r.get::<_, String>(6)?)),
                 )
                 .optional()
                 .map_err(map_sql_err)?
@@ -769,10 +838,11 @@ impl VaultDb {
             let config_json = input.config_json.clone().unwrap_or(current.config_json);
 
             tx.execute(
-                "UPDATE database_views SET name = ?1, view_type = ?2, order_key = ?3, config_json = ?4 WHERE id = ?5",
-                params![name, view_type.as_str(), order_key, config_json, input.view_id],
+                "UPDATE database_views SET name = ?1, view_type = ?2, order_key = ?3, config_json = ?4, hlc = ?6 WHERE id = ?5",
+                params![name, view_type.as_str(), order_key, config_json, input.view_id, hlc_clock.observe(&base_hlc)],
             )
             .map_err(map_sql_err)?;
+            View.record(tx, &input.view_id, hlc_clock.device_id(), Some(&base_hlc))?;
 
             Ok(DatabaseViewDef {
                 id: current.id,
@@ -785,7 +855,12 @@ impl VaultDb {
         })
     }
 
-    pub fn delete_database_view(&self, database_id: &str, view_id: &str) -> AppResult<()> {
+    pub fn delete_database_view(
+        &self,
+        database_id: &str,
+        view_id: &str,
+        hlc_clock: &HlcClock,
+    ) -> AppResult<()> {
         self.with_tx(|tx| {
             let count: i64 = tx
                 .query_row(
@@ -799,12 +874,17 @@ impl VaultDb {
                     "a database must retain at least one view".to_string(),
                 ));
             }
+            let base_hlc: String = tx.query_row(
+                "SELECT hlc FROM database_views WHERE id = ?1 AND database_id = ?2 AND is_deleted = 0",
+                params![view_id, database_id], |r| r.get(0),
+            ).optional().map_err(map_sql_err)?
+                .ok_or_else(|| AppError::NotFound(format!("view '{view_id}' not found")))?;
             tx.execute(
-                "UPDATE database_views SET is_deleted = 1 WHERE id = ?1 AND database_id = ?2",
-                params![view_id, database_id],
+                "UPDATE database_views SET is_deleted = 1, hlc = ?2 WHERE id = ?1",
+                params![view_id, hlc_clock.observe(&base_hlc)],
             )
             .map_err(map_sql_err)?;
-            Ok(())
+            View.record(tx, view_id, hlc_clock.device_id(), Some(&base_hlc))
         })
     }
 
@@ -816,7 +896,6 @@ impl VaultDb {
         let row_id = new_id();
         let page_id = new_id();
         let now = now_ms();
-        let hlc = hlc_clock.tick();
         let title = input
             .title
             .as_deref()
@@ -831,6 +910,7 @@ impl VaultDb {
             .unwrap_or_else(|| "{}".to_string());
 
         self.with_tx(|tx| {
+            let hlc = hlc_clock.tick();
             let (db_page_id, next_auto_id): (Option<String>, i64) = tx
                 .query_row(
                     "SELECT page_id, next_auto_id FROM databases WHERE id = ?1 AND is_deleted = 0",
@@ -874,13 +954,14 @@ impl VaultDb {
             )
             .map_err(map_sql_err)?;
             upsert_fts_entry(tx, &page_id, &page_id, "page_title", &title)?;
+            sync::record_page(tx, &page_id, hlc_clock.device_id(), None)?;
 
             tx.execute(
                 r#"
                 INSERT INTO database_rows (
                     id, database_id, page_id, order_key, auto_id, values_json,
-                    is_deleted, created_at, updated_at, hlc
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9)
+                    is_deleted, created_at, updated_at, hlc, cell_hlcs
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10)
                 "#,
                 params![
                     row_id,
@@ -891,16 +972,15 @@ impl VaultDb {
                     values_json,
                     now,
                     now,
-                    hlc
+                    hlc,
+                    sync::cell_versions("{}", "{}", &values_json, &hlc)?
                 ],
             )
             .map_err(map_sql_err)?;
 
-            tx.execute(
-                "UPDATE databases SET next_auto_id = ?1, updated_at = ?2, hlc = ?3 WHERE id = ?4",
-                params![next_auto_id + 1, now, hlc, input.database_id],
-            )
-            .map_err(map_sql_err)?;
+            // A row allocation must not overwrite a concurrent database rename.
+            sync::advance_counter(tx, &input.database_id, next_auto_id, now)?;
+            Item.record(tx, &row_id, hlc_clock.device_id(), None)?;
 
             Ok(DatabaseRowItem {
                 id: row_id,
@@ -908,10 +988,12 @@ impl VaultDb {
                 page_id,
                 order_key,
                 auto_id: next_auto_id,
+                auto_id_suffix: None,
                 title,
                 icon,
                 cover_json: None,
                 values_json,
+                cell_conflicts_json: None,
                 created_at: now,
                 updated_at: now,
                 hlc,
@@ -925,48 +1007,66 @@ impl VaultDb {
         hlc_clock: &HlcClock,
     ) -> AppResult<DatabaseRowItem> {
         let now = now_ms();
-        let hlc = hlc_clock.tick();
 
         self.with_tx(|tx| {
-            let current = tx
+            let (current, cell_hlcs, page_hlc) = tx
                 .query_row(
                     r#"
                     SELECT r.id, r.database_id, r.page_id, r.order_key, r.auto_id,
                            p.title, p.icon, p.cover_json, r.values_json,
-                           r.created_at, r.updated_at, r.hlc
+                           r.created_at, r.updated_at, r.hlc, r.cell_hlcs, p.hlc
                     FROM database_rows r
                     JOIN pages p ON p.id = r.page_id
-                    WHERE r.id = ?1 AND r.database_id = ?2 AND r.is_deleted = 0
+                    WHERE r.id = ?1 AND r.database_id = ?2 AND r.is_deleted = 0 AND p.is_deleted = 0
                     "#,
                     params![input.row_id, input.database_id],
-                    row_to_item,
+                    |r| Ok((row_to_item(r)?, r.get::<_, String>(12)?, r.get::<_, String>(13)?)),
                 )
                 .optional()
                 .map_err(map_sql_err)?
                 .ok_or_else(|| AppError::NotFound(format!("row '{}' not found", input.row_id)))?;
 
+            if input.expected_title.as_ref().is_some_and(|value| *value != current.title) {
+                return Err(AppError::InvalidInput("记录标题已更新，请核对后再保存。".into()));
+            }
+            let hlc = hlc_clock.observe(current.hlc.as_str().max(&page_hlc));
             let next_title = input.title.clone().unwrap_or(current.title);
             let next_icon = match &input.icon {
                 Some(opt) => opt.clone(),
                 None => current.icon,
             };
             let next_order = input.order_key.clone().unwrap_or(current.order_key);
-            let next_values = input.values_json.clone().unwrap_or(current.values_json);
+            let next_values = cells::edit(tx, &current.values_json, input)?;
+            let resolution = match input.resolve_cell_hlcs.as_deref() {
+                None => None,
+                Some(versions) => Some((
+                    input.changed_field_id.as_deref().filter(|_| input.values_json.is_some())
+                        .ok_or_else(|| AppError::InvalidInput("请指定要解决冲突的字段和值。".into()))?,
+                    versions,
+                )),
+            };
+            let versions = versions::write(&cell_hlcs, &current.values_json, &next_values, &hlc, resolution)?;
+
+            if input.title.is_some() || input.icon.is_some() {
+                tx.execute(
+                    "UPDATE pages SET title = ?1, icon = ?2, updated_at = ?3, hlc = ?4 WHERE id = ?5",
+                    params![next_title, next_icon, now, hlc, current.page_id],
+                )
+                .map_err(map_sql_err)?;
+                upsert_fts_entry(tx, &current.page_id, &current.page_id, "page_title", &next_title)?;
+                sync::record_page(tx, &current.page_id, hlc_clock.device_id(), Some(&page_hlc))?;
+            }
 
             tx.execute(
-                "UPDATE pages SET title = ?1, icon = ?2, updated_at = ?3, hlc = ?4 WHERE id = ?5",
-                params![next_title, next_icon, now, hlc, current.page_id],
+                "UPDATE database_rows SET order_key = ?1, values_json = ?2, updated_at = ?3, hlc = ?4, cell_hlcs = ?6 WHERE id = ?5",
+                params![next_order, next_values, now, hlc, input.row_id, versions],
             )
             .map_err(map_sql_err)?;
-            upsert_fts_entry(tx, &current.page_id, &current.page_id, "page_title", &next_title)?;
+            Item.record(tx, &input.row_id, hlc_clock.device_id(), Some(&current.hlc))?;
 
-            tx.execute(
-                "UPDATE database_rows SET order_key = ?1, values_json = ?2, updated_at = ?3, hlc = ?4 WHERE id = ?5",
-                params![next_order, next_values, now, hlc, input.row_id],
-            )
-            .map_err(map_sql_err)?;
-
+            let mut suffixes = duplicate_numbers(tx, &input.database_id, Some(current.auto_id))?;
             Ok(DatabaseRowItem {
+                auto_id_suffix: suffixes.remove(&current.id),
                 id: current.id,
                 database_id: current.database_id,
                 page_id: current.page_id,
@@ -975,6 +1075,7 @@ impl VaultDb {
                 title: next_title,
                 icon: next_icon,
                 cover_json: current.cover_json,
+                cell_conflicts_json: cell_conflicts_json(&versions, &next_values)?,
                 values_json: next_values,
                 created_at: current.created_at,
                 updated_at: now,
@@ -990,19 +1091,18 @@ impl VaultDb {
         hlc_clock: &HlcClock,
     ) -> AppResult<()> {
         let now = now_ms();
-        let hlc = hlc_clock.tick();
         self.with_tx(|tx| {
-            let page_id: Option<String> = tx
+            let (pid, base_hlc): (String, String) = tx
                 .query_row(
-                    "SELECT page_id FROM database_rows WHERE id = ?1 AND database_id = ?2 AND is_deleted = 0",
+                    "SELECT page_id, hlc FROM database_rows WHERE id = ?1 AND database_id = ?2 AND is_deleted = 0",
                     params![row_id, database_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .map_err(map_sql_err)?;
-            let Some(pid) = page_id else {
-                return Err(AppError::NotFound(format!("row '{row_id}' not found")));
-            };
+                .map_err(map_sql_err)?
+                .ok_or_else(|| AppError::NotFound(format!("row '{row_id}' not found")))?;
+            let page = crate::pages::load_page_meta_in_conn(tx, &pid)?;
+            let hlc = hlc_clock.observe(base_hlc.as_str().max(&page.hlc));
             tx.execute(
                 "UPDATE database_rows SET is_deleted = 1, updated_at = ?1, hlc = ?2 WHERE id = ?3",
                 params![now, hlc, row_id],
@@ -1013,8 +1113,9 @@ impl VaultDb {
                 params![now, now, hlc, pid],
             )
             .map_err(map_sql_err)?;
-            delete_fts_entry(tx, &pid, "page")?;
-            Ok(())
+            delete_fts_entry(tx, &pid, cn_search::ENTITY_PAGE_TITLE)?;
+            Item.record(tx, row_id, hlc_clock.device_id(), Some(&base_hlc))?;
+            sync::record_page(tx, &pid, hlc_clock.device_id(), Some(&page.hlc))
         })
     }
 }
@@ -1035,6 +1136,74 @@ mod tests {
         let db_key = [0x42u8; 32];
         let db = VaultDb::open(&dir.path().join("vault.db"), "ws1", &db_key).unwrap();
         (dir, db, HlcClock::new("dev1"))
+    }
+
+    #[test]
+    fn version_one_tables_backfill_once_and_replay_atomically() {
+        let (dir, db, clock) = open_test_db();
+        let table = db
+            .create_database(
+                &CreateDatabaseInput {
+                    workspace_id: "ws1".into(),
+                    parent_id: None,
+                    page_id: None,
+                    title: "旧工作区".into(),
+                    icon: None,
+                    description: None,
+                    is_inline: false,
+                    auto_id_prefix: None,
+                },
+                &clock,
+            )
+            .unwrap();
+        // Simulate the v1 schema, with existing tables and no journal entries.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "
+                DELETE FROM sync_ops;
+                ALTER TABLE database_fields DROP COLUMN hlc;
+                ALTER TABLE database_views DROP COLUMN hlc;
+                ALTER TABLE database_rows DROP COLUMN cell_hlcs;
+                PRAGMA user_version = 1;
+            ",
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+        let reopen = || VaultDb::open(dir.path().join("vault.db"), "ws1", &[0x42; 32]).unwrap();
+        let ops = reopen().get_unpushed_ops(None).unwrap();
+        assert_eq!(ops.len(), 3 + 1 + 7 + 4 + 2);
+        assert_eq!(reopen().count_unpushed_ops().unwrap(), ops.len() as u64);
+        let (_other, peer, clock) = open_test_db();
+        let mut invalid = ops.clone();
+        invalid.last_mut().unwrap().payload_json = "{}".into();
+        assert!(peer
+            .apply_remote_snapshot(&invalid, &[], "peer", &clock)
+            .is_err());
+        assert!(peer.get_page_tree().unwrap().is_empty());
+        peer.apply_remote_batch("legacy", 1, "legacy", &ops, &clock)
+            .unwrap();
+        let id = &table.database.id;
+        assert_eq!(
+            serde_json::json!(peer.get_database(id).unwrap()),
+            serde_json::json!(table)
+        );
+        assert_eq!(peer.count_unpushed_ops().unwrap(), 0);
+
+        let page = table.database.page_id.as_deref().unwrap();
+        peer.trash_page(page, &clock).unwrap();
+        assert!(peer.list_databases().unwrap().is_empty());
+        peer.restore_page(page, &clock).unwrap();
+        assert_eq!(peer.get_database(id).unwrap().rows.len(), 2);
+        peer.delete_database_row(id, &table.rows[0].id, &clock)
+            .unwrap();
+        peer.restore_page(&table.rows[0].page_id, &clock).unwrap();
+        assert_eq!(peer.get_database(id).unwrap().rows.len(), 2);
+        peer.trash_page(page, &clock).unwrap();
+        peer.purge_trash(None, &clock).unwrap();
+        assert!(peer.list_trash().unwrap().is_empty());
     }
 
     #[test]
@@ -1089,17 +1258,20 @@ mod tests {
         assert_eq!(url_field.field_type, DatabaseFieldType::Url);
 
         let updated_field = db
-            .update_database_field(&UpdateDatabaseFieldInput {
-                workspace_id: "ws1".into(),
-                database_id: full.database.id.clone(),
-                field_id: url_field.id.clone(),
-                name: Some("参考地址".into()),
-                field_type: None,
-                order_key: None,
-                options_json: None,
-                width: Some(260),
-                is_visible: None,
-            })
+            .update_database_field(
+                &UpdateDatabaseFieldInput {
+                    workspace_id: "ws1".into(),
+                    database_id: full.database.id.clone(),
+                    field_id: url_field.id.clone(),
+                    name: Some("参考地址".into()),
+                    field_type: None,
+                    order_key: None,
+                    options_json: None,
+                    width: Some(260),
+                    is_visible: None,
+                },
+                &clock,
+            )
             .unwrap();
         assert_eq!(updated_field.name, "参考地址");
         assert_eq!(updated_field.width, 260);
@@ -1119,15 +1291,18 @@ mod tests {
         assert_eq!(list_view.view_type, DatabaseViewType::List);
 
         let renamed_view = db
-            .update_database_view(&UpdateDatabaseViewInput {
-                workspace_id: "ws1".into(),
-                database_id: full.database.id.clone(),
-                view_id: list_view.id.clone(),
-                name: Some("列表视图".into()),
-                view_type: None,
-                order_key: None,
-                config_json: None,
-            })
+            .update_database_view(
+                &UpdateDatabaseViewInput {
+                    workspace_id: "ws1".into(),
+                    database_id: full.database.id.clone(),
+                    view_id: list_view.id.clone(),
+                    name: Some("列表视图".into()),
+                    view_type: None,
+                    order_key: None,
+                    config_json: None,
+                },
+                &clock,
+            )
             .unwrap();
         assert_eq!(renamed_view.name, "列表视图");
 
@@ -1159,6 +1334,10 @@ mod tests {
         let updated_row = db
             .update_database_row(
                 &UpdateDatabaseRowInput {
+                    expected_title: None,
+                    changed_field_id: None,
+                    expected_value_json: None,
+                    resolve_cell_hlcs: None,
                     workspace_id: "ws1".into(),
                     database_id: full.database.id.clone(),
                     row_id: new_row.id.clone(),
@@ -1166,7 +1345,8 @@ mod tests {
                     icon: Some(Some("🎯".into())),
                     order_key: None,
                     values_json: Some(
-                        serde_json::json!({ &url_field.id: "https://cloudnotes.local" }).to_string(),
+                        serde_json::json!({ &url_field.id: "https://cloudnotes.local" })
+                            .to_string(),
                     ),
                 },
                 &clock,
@@ -1178,6 +1358,7 @@ mod tests {
         let updated_meta = db
             .update_database(
                 &UpdateDatabaseInput {
+                    expected_title: None, expected_description: None,
                     workspace_id: "ws1".into(),
                     database_id: full.database.id.clone(),
                     title: Some("🚀 产品路线图".into()),
@@ -1213,9 +1394,9 @@ mod tests {
         // Delete row, view, field
         db.delete_database_row(&full.database.id, &new_row.id, &clock)
             .unwrap();
-        db.delete_database_view(&full.database.id, &list_view.id)
+        db.delete_database_view(&full.database.id, &list_view.id, &clock)
             .unwrap();
-        db.delete_database_field(&full.database.id, &url_field.id)
+        db.delete_database_field(&full.database.id, &url_field.id, &clock)
             .unwrap();
         assert!(db
             .get_row_database_context(&new_row.page_id)

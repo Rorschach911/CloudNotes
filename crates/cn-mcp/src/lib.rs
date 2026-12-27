@@ -410,6 +410,7 @@ fn dispatch_jsonrpc(
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {
                     "tools": { "listChanged": false },
+                    "prompts": { "listChanged": false },
                     "resources": { "subscribe": false, "listChanged": false }
                 },
                 "serverInfo": {
@@ -421,6 +422,11 @@ fn dispatch_jsonrpc(
         "ping" => JsonRpcResponse::ok(id, json!({})),
         "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": mcp_tool_definitions(cfg.read_only) })),
         "tools/call" => handle_tool_call(id, params, cfg, backend),
+        "prompts/list" => JsonRpcResponse::ok(id, cn_core::note_prompts()),
+        "prompts/get" => match cn_core::note_prompt(&params) {
+            Some(prompt) => JsonRpcResponse::ok(id, prompt),
+            None => JsonRpcResponse::err(id, -32602, "Invalid prompt or topic", None),
+        },
         "resources/list" => handle_resources_list(id, cfg, backend),
         "resources/read" => handle_resources_read(id, params, cfg, backend),
         _ => JsonRpcResponse::err(id, -32601, format!("Method not found: {method}"), None),
@@ -728,6 +734,7 @@ fn handle_tool_call(
                     query: query_str.to_string(),
                     workspace_ids: ws_ids,
                     scope,
+                    updated_since: None,
                     tag_ids: None,
                     limit,
                 })
@@ -919,6 +926,7 @@ fn handle_tool_call(
             let values_json = args.get("values").map(|v| v.to_string());
             let row = backend
                 .update_database_row(UpdateDatabaseRowInput {
+                    expected_title: None,
                     workspace_id: ws.to_string(),
                     database_id: db_id.to_string(),
                     row_id: row_id.to_string(),
@@ -926,6 +934,9 @@ fn handle_tool_call(
                     icon: args.get("icon").and_then(Value::as_str).map(|s| Some(s.to_string())),
                     order_key: None,
                     values_json,
+                    changed_field_id: None,
+                    expected_value_json: None,
+                    resolve_cell_hlcs: None,
                 })
                 .map_err(map_app_err)?;
             Ok(json!({ "row": row }))

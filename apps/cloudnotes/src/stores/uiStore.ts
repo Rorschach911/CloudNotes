@@ -35,6 +35,8 @@ interface UiStoreState {
   inspectorOpen: boolean;
   inspectorTab: InspectorTab;
   commandPaletteOpen: boolean;
+  libraryOpen: boolean;
+  setLibraryOpen: (open: boolean) => void;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   quickCaptureOpen: boolean;
@@ -80,6 +82,8 @@ export const useUiStore = create<UiStoreState>((set) => ({
   inspectorOpen: false,
   inspectorTab: "toc",
   commandPaletteOpen: false,
+  libraryOpen: false,
+  setLibraryOpen: (libraryOpen) => set({ libraryOpen }),
   settingsOpen: false,
   settingsTab: "security",
   quickCaptureOpen: false,
@@ -138,6 +142,7 @@ export const useUiStore = create<UiStoreState>((set) => ({
   closeAllModals: () =>
     set({
       commandPaletteOpen: false,
+      libraryOpen: false,
       settingsOpen: false,
       quickCaptureOpen: false,
       trashOpen: false,

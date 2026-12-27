@@ -112,13 +112,15 @@ export function MobileShell() {
             <Menu size={19} />
           </IconButton>
 
-          <CloudNotesLogo size={32} alt="CloudNotes" />
+          <button type="button" aria-label="返回工作台" onClick={() => useTabsStore.getState().openHome()}>
+            <CloudNotesLogo size={32} alt="CloudNotes" />
+          </button>
           <div className="min-w-0 flex-1">
             <div className="truncate text-[10px] text-[var(--cn-text-muted)]">
               {activeWorkspace?.name || "CloudNotes"}
             </div>
             <div className="truncate text-sm font-semibold text-[var(--cn-text-primary)]">
-              {activeTab ? `${activeTab.icon || "📄"} ${activeTab.title}` : "选择或新建文档"}
+              {activeTab ? `${activeTab.icon || "📄"} ${activeTab.title}` : "工作台"}
             </div>
           </div>
         </div>

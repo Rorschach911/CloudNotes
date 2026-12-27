@@ -144,6 +144,30 @@ fn init() -> Value {
 }
 
 #[test]
+fn transfer_upload_is_session_scoped_and_never_accepts_a_server_path() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    let tmp = tempdir().unwrap();
+    let mut server = Server::open(tmp.path(), KEY, Some(PASSWORD), true).unwrap();
+    let token = signin(&mut server, "admin", PASSWORD);
+    let original = server.command(&token, "init_master_security", init()).unwrap();
+    let ws = original["default_workspace_id"].as_str().unwrap();
+    let file = tmp.path().join("export.cnote-transfer");
+    let code = server.core(&token, true).unwrap().export_transfer(ws, &file).unwrap();
+    let request = json!({"input":{"code":code, "bytes_base64":BASE64.encode(fs::read(&file).unwrap())}});
+    let second = signin(&mut server, "admin", PASSWORD);
+    assert!(server.command(&second, "import_transfer", request.clone()).is_err());
+    let mut wrong = request.clone();
+    wrong["input"]["source_path"] = json!(file);
+    assert!(server.command(&token, "import_transfer", wrong).is_err());
+    assert!(server.command(&token, "restore_vault_backup", json!({"backupPath":file})).is_err());
+    let response = server.command(&token, "import_transfer", request).unwrap();
+    assert_ne!(response["workspace_id"], ws);
+    assert!(response.get("local_path").is_none());
+    assert!(server.sessions[&second].core.is_none());
+    assert_eq!(server.command(&token, "list_workspaces", json!({})).unwrap().as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn migrate_legacy_vault_isolate_accounts_revoke_devices_and_restore() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

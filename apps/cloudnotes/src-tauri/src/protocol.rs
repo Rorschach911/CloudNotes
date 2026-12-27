@@ -271,7 +271,50 @@ fn resolve_blob_and_mime(
     )
 }
 
-/// Adapter directly registered with Tauri's `.register_uri_scheme_protocol("cn-blob", ...)`.
+/// Fetch only known attachments. A URI embedded in note content must not be
+/// able to trigger arbitrary requests to the user's sync provider.
+pub async fn ensure_attachment_cached(
+    core: &AppCoreService, workspace_id: &str, raw_id: &str,
+) -> cn_core::AppResult<()> {
+    let (db, keys, dir) = core.get_or_open_db(workspace_id)?;
+    let (blob, _) = resolve_blob_and_mime(&db, &dir, raw_id);
+    if blob_file_path(&dir, &blob)?.is_file() {
+        return Ok(());
+    }
+    let known = db.with_conn(|conn| conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM attachments WHERE is_deleted=0 AND (blob_id=?1 OR thumb_blob_id=?1))",
+        [&blob], |r| r.get::<_, bool>(0),
+    ).map_err(|e| cn_core::AppError::StorageError(e.to_string())))?;
+    if !known {
+        return Err(cn_core::AppError::NotFound("未找到附件记录".into()));
+    }
+    let config = cn_sync::load_sync_config(&db, &keys)?
+        .filter(|c| c.workspace_id == workspace_id && c.provider != cn_core::SyncProviderKind::None)
+        .ok_or_else(|| cn_core::AppError::NotFound("附件尚未下载，请先配置同步".into()))?;
+    let engine = cn_sync::SyncEngine::from_config(&config, dir, core.hlc_clock().device_id(), keys)?;
+    engine.fetch_blob_on_demand(&blob).await?;
+    Ok(())
+}
+
+pub async fn serve_cached_or_remote(
+    core: &AppCoreService, request: Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
+    if let Some((ws, id)) = parse_blob_uri(&request.uri().to_string()) {
+        if let Err(err) = ensure_attachment_cached(core, &ws, &id).await {
+            let status = match err {
+                cn_core::AppError::NotFound(_) => 404,
+                cn_core::AppError::InvalidInput(_) => 400,
+                cn_core::AppError::ClientLocked { .. } | cn_core::AppError::WorkspaceLocked { .. } => 403,
+                _ => 502,
+            };
+            return BlobHttpResponse::empty(status).into_tauri_response();
+        }
+    }
+    // Recheck both locks after the network await before decrypting for the WebView.
+    handle_cn_blob_protocol(core, request)
+}
+
+/// Adapter for requests against a local encrypted blob.
 pub fn handle_cn_blob_protocol(
     core: &AppCoreService,
     request: Request<Vec<u8>>,

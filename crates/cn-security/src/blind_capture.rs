@@ -100,7 +100,7 @@ impl BlindCaptureQueue {
             .count()
     }
 
-    /// Decrypt all queued blind captures in chronological (ULID) order and securely wipe
+    /// Decrypt all queued blind captures in capture-time order and securely wipe
     /// the `.cnbq` files from disk. Must only be invoked while unlocked.
     pub fn drain(&self, keyring: &dyn CredentialStore) -> AppResult<Vec<BlindCaptureEntry>> {
         if !self.dir.exists() {
@@ -135,17 +135,22 @@ impl BlindCaptureQueue {
         let key = Zeroizing::new(key);
 
         let mut drained = Vec::with_capacity(files.len());
-        for (id, path) in files {
+        for (id, path) in &files {
             let packed = fs::read(&path)?;
-            let aad = blind_entry_aad(&id);
+            let aad = blind_entry_aad(id);
             let plain = decrypt_aead_packed(&key, &packed, aad.as_bytes())?;
             let item: BlindCaptureEntry = serde_json::from_slice(&plain).map_err(|e| {
                 AppError::CryptoIntegrityFailed(format!("corrupted blind capture entry {id}: {e}"))
             })?;
-            secure_wipe_file(&path)?;
             drained.push(item);
         }
-
+        // A ULID has a random suffix. Two enqueues in the same system clock
+        // tick can therefore sort in reverse of their capture timestamps.
+        drained.sort_by_key(|entry| entry.created_at);
+        // Don't consume any entries until all of them have been authenticated.
+        for (_, path) in files {
+            secure_wipe_file(&path)?;
+        }
         Ok(drained)
     }
 }

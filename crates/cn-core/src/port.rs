@@ -31,6 +31,21 @@ pub struct ExportVaultBackupInput {
     pub output_file_path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct LocalBackupFile {
+    pub path: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+pub struct LocalBackupStatus {
+    pub interval_hours: u32,
+    pub keep: u32,
+    pub directory: String,
+    pub last_failure: Option<i64>,
+    pub files: Vec<LocalBackupFile>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct ExportResult {
     pub output_path: String,

@@ -19,6 +19,7 @@ export type AppError =
   | { code: "PinDisabledRequireMaster" }
   | { code: "CryptoIntegrityFailed"; detail: string }
   | { code: "NotFound"; detail: string }
+  | { code: "BlockConflict" }
   | { code: "SyncTransportError"; detail: string }
   | { code: "IoError"; detail: string }
   | { code: "InvalidInput"; detail: string }
@@ -278,6 +279,7 @@ export interface ApplyBlockMutationsResult {
   latest_hlc: string;
   applied_count: number;
   updated_block_ids: string[];
+  block_hlcs: Record<string, string>;
 }
 
 export interface AttachmentMeta {
@@ -340,6 +342,7 @@ export interface HighlightSpan {
 
 export interface SearchQuery {
   query: string;
+  updated_since?: number | null;
   workspace_ids?: string[] | null;
   scope: SearchScope;
   tag_ids?: string[] | null;
@@ -483,9 +486,12 @@ export type DatabaseFieldType =
   | "phone"
   | "created_time"
   | "updated_time"
-  | "auto_id";
+  | "auto_id"
+  | "relation"
+  | "rollup"
+  | "formula";
 
-export type DatabaseViewType = "table" | "board" | "calendar" | "gallery" | "list";
+export type DatabaseViewType = "table" | "board" | "calendar" | "gallery" | "list" | "timeline";
 
 export interface DatabaseMeta {
   id: string;
@@ -523,6 +529,8 @@ export interface DatabaseViewDef {
 }
 
 export interface DatabaseRowItem {
+  auto_id_suffix?: string | null;
+  cell_conflicts_json?: string | null;
   id: string;
   database_id: string;
   page_id: string;
@@ -562,6 +570,8 @@ export interface CreateDatabaseInput {
 }
 
 export interface UpdateDatabaseInput {
+  expected_title?: string;
+  expected_description?: string;
   workspace_id: string;
   database_id: string;
   title?: string | null;
@@ -618,6 +628,7 @@ export interface CreateDatabaseRowInput {
 }
 
 export interface UpdateDatabaseRowInput {
+  expected_title?: string;
   workspace_id: string;
   database_id: string;
   row_id: string;
@@ -625,6 +636,9 @@ export interface UpdateDatabaseRowInput {
   icon?: string | null;
   order_key?: string | null;
   values_json?: string | null;
+  changed_field_id?: string;
+  expected_value_json?: string;
+  resolve_cell_hlcs?: string[];
 }
 
 // ============================================================================

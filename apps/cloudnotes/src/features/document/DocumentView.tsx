@@ -3,6 +3,7 @@ import {
   SLASH_MENU_ITEMS,
   type BlockCandidate,
   type BlockEditorHandle,
+  type EditorSaveState,
 } from "@cloudnotes/editor";
 import type {
   BlockMutation,
@@ -49,14 +50,13 @@ import {
   subscribePageBlocksSynced,
 } from "@/lib/editorRegistry";
 import {
-  applyBlockMutations,
   createDatabase,
   createPageSnapshot,
   exportPageDocument,
   isTauriRuntime,
   formatAppError,
   getBlockPreview,
-  getPageBlocks,
+  parseAppError,
   uploadAttachment,
   resolveBlobUrl,
   searchWorkspace,
@@ -67,6 +67,9 @@ import { PdfCanvasReader, SecureMediaPreviewModal } from "@/features/media/Secur
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
+import { BlockConflictDialog } from "./BlockConflictDialog";
+import { useWorkbench } from "@/features/workspace/WorkbenchProvider";
+import { DocumentSession, readDraft, type Conflict, type SavedDraft } from "./documentSession";
 
 export interface DocumentViewProps {
   workspaceId: string;
@@ -109,13 +112,18 @@ function computeWordStats(blocks: BlockRecord[]) {
   };
 }
 
-export function DocumentView({
+export function DocumentView(props: DocumentViewProps) {
+  return <DocumentPane key={`${props.pane}:${props.workspaceId}:${props.pageId}`} {...props} />;
+}
+
+function DocumentPane({
   workspaceId,
   pageId,
   pane,
   isMobile = false,
 }: DocumentViewProps) {
   const { pushToast } = useToast();
+  const { data: workbench } = useWorkbench();
   const editorRef = useRef<BlockEditorHandle | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -125,7 +133,7 @@ export function DocumentView({
   const createPage = useWorkspaceStore((s) => s.createPage);
   const updatePageMeta = useWorkspaceStore((s) => s.updatePageMeta);
   const upsertTag = useWorkspaceStore((s) => s.upsertTag);
-  const setPageTags = useWorkspaceStore((s) => s.setPageTags);
+  const changePageTag = useWorkspaceStore((s) => s.changePageTag);
 
   const activePane = useTabsStore((s) => s.activePane);
   const openPage = useTabsStore((s) => s.openPage);
@@ -153,7 +161,19 @@ export function DocumentView({
   const [attachment, setAttachment] = useState<EditorUploadResult | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; caption?: string } | null>(null);
 
-  const lastLocalHlcRef = useRef<string | null>(null);
+  const [saveState, setSaveState] = useState<EditorSaveState>({ status: "saved" });
+  const [draftError, setDraftError] = useState<string | null>(null);
+  const [cacheError, setCacheError] = useState<string | null>(null);
+  const [session] = useState(() => new DocumentSession(workspaceId, pageId, pane,
+    err => setDraftError(err ? formatAppError(err) : null),
+    err => setCacheError(err ? formatAppError(err) : null)));
+  const [draft, setDraft] = useState<SavedDraft | null>(null);
+  const [conflict, setConflict] = useState<Conflict | null>(null);
+  const [editorVersion, setEditorVersion] = useState(0);
+  const mounted = useRef(false);
+  const dirty = useRef(false);
+  const deferredReload = useRef<string | null>(null);
+  const titleDirty = useRef(false);
   const isActivePane = activePane === pane;
 
   const loadDocument = useCallback(
@@ -163,29 +183,44 @@ export function DocumentView({
         setLoadError(null);
       }
       try {
-        const res = await getPageBlocks(workspaceId, pageId);
-        setPageMeta(res.page);
-        setTitleDraft(res.page.title);
-        setBlocks(res.blocks);
-        lastLocalHlcRef.current = res.hlc;
-        syncTabMeta(pageId, { title: res.page.title, icon: res.page.icon });
-        if (isActivePane) {
-          setActiveWordStats(computeWordStats(res.blocks));
+        const res = await session.load(!silent);
+        if (!res || !mounted.current) return;
+        if (!silent) {
+          setDraft(res.draft);
+          dirty.current = Boolean(res.draft);
+          setLoading(false);
         }
+        deferredReload.current = null;
+        setPageMeta(res.page);
+        if (!titleDirty.current) setTitleDraft(res.page.title);
+        setBlocks(res.blocks);
+        setEditorVersion(v => v + 1);
+        syncTabMeta(pageId, { title: res.page.title, icon: res.page.icon });
       } catch (err) {
         if (!silent) {
           setLoadError(formatAppError(err));
+          setLoading(false);
         }
-      } finally {
-        if (!silent) setLoading(false);
       }
     },
-    [workspaceId, pageId, isActivePane, syncTabMeta, setActiveWordStats],
+    [session, pageId, syncTabMeta],
   );
 
   useEffect(() => {
+    mounted.current = true;
     void loadDocument(false);
-  }, [loadDocument]);
+    return () => {
+      mounted.current = false;
+      session.invalidate();
+    };
+  }, [loadDocument, session]);
+
+  useEffect(() => {
+    if (isActivePane && !loading) {
+      setActiveWordStats(computeWordStats(blocks));
+      setActiveTocHeadings(editorRef.current?.getTocHeadings() ?? []);
+    }
+  }, [isActivePane, loading, blocks, setActiveWordStats, setActiveTocHeadings]);
 
   // Register BlockEditorHandle in global editor registry for flushNow() on tab switch / blur / lock
   useEffect(() => {
@@ -197,16 +232,17 @@ export function DocumentView({
       pageId,
       handle: editorRef.current,
     });
-  }, [pane, workspaceId, pageId, loading]);
+  }, [pane, workspaceId, pageId, loading, editorVersion]);
 
   // Live reload when `page:blocks_synced` arrives for this page from another pane or cloud sync
   useEffect(() => {
     return subscribePageBlocksSynced((ev) => {
       if (ev.workspace_id !== workspaceId || ev.page_id !== pageId) return;
-      if (ev.hlc && ev.hlc === lastLocalHlcRef.current) return;
-      void loadDocument(true);
+      if (ev.hlc && ev.hlc === session.hlc) return;
+      deferredReload.current = ev.hlc ?? "";
+      if (!dirty.current && !loading) void loadDocument(true);
     });
-  }, [workspaceId, pageId, loadDocument]);
+  }, [workspaceId, pageId, loadDocument, session, loading]);
 
   // Consume pendingFocusBlockId (from backlinks, TOC, or command palette)
   useEffect(() => {
@@ -221,35 +257,84 @@ export function DocumentView({
 
   const handleMutations = useCallback(
     async (mutations: BlockMutation[]) => {
-      if (mutations.length === 0) return;
-      try {
-        const res = await applyBlockMutations({
-          workspace_id: workspaceId,
-          page_id: pageId,
-          mutations,
-        });
-        lastLocalHlcRef.current = res.latest_hlc;
-        if (!isTauriRuntime()) {
-          emitPageBlocksSynced({
-            workspace_id: workspaceId, page_id: pageId, hlc: res.latest_hlc,
-            updated_block_ids: res.updated_block_ids, source: "web",
-          });
-        }
-      } catch (err) {
-        pushToast({
-          title: "保存块变更失败",
-          description: formatAppError(err),
-          variant: "error",
+      const res = await session.save(mutations);
+      if (!isTauriRuntime()) {
+        emitPageBlocksSynced({
+          workspace_id: workspaceId, page_id: pageId, hlc: res.latest_hlc,
+          updated_block_ids: res.updated_block_ids, source: "web",
         });
       }
     },
-    [workspaceId, pageId, pushToast],
+    [workspaceId, pageId, session],
   );
+
+  const clearDraft = () => session.clearDraft().then(
+    () => setDraftError(null),
+    err => setDraftError(formatAppError(err)),
+  );
+
+  const handleSaveState = (state: EditorSaveState) => {
+    dirty.current = state.status !== "saved";
+    if (state.status === "saved") void clearDraft();
+    if (!mounted.current) return;
+    setSaveState(state);
+    if (state.status === "error" && parseAppError(state.error)?.code === "BlockConflict") {
+      setConflict({ mutations: state.mutations, expectedHlcs: session.expected(state.mutations) });
+    }
+    if (state.status === "saved" && deferredReload.current !== null) {
+      if (deferredReload.current !== session.hlc) void loadDocument(true);
+      else deferredReload.current = null;
+    }
+  };
+
+  const dismissDraft = async () => {
+    try {
+      await session.clearDraft();
+      setDraft(null);
+      dirty.current = false;
+      if (deferredReload.current !== null) void loadDocument(true);
+    } catch (err) {
+      pushToast({ title: "清除草稿失败", description: formatAppError(err), variant: "error" });
+    }
+  };
+
+  const recoverDraft = () => {
+    const editor = editorRef.current?.getEditor();
+    if (!draft || !editor) return;
+    try {
+      const { doc, conflict, changed } = readDraft(draft, session.hlc, blocks);
+      const node = editor.schema.nodeFromJSON(doc);
+      node.check();
+      if (conflict) {
+        setConflict(conflict);
+      } else if (changed || node.eq(editor.state.doc)) {
+        void dismissDraft();
+      } else {
+        if (!editor.commands.setContent(node.toJSON(), true)) throw new Error("编辑器拒绝了草稿内容");
+        setDraft(null);
+      }
+    } catch (err) {
+      pushToast({ title: "恢复草稿失败", description: formatAppError(err), variant: "error" });
+    }
+  };
+
+  const finishMerge = async () => {
+    editorRef.current?.discardPending();
+    setConflict(null);
+    setSaveState({ status: "saved" });
+    dirty.current = false;
+    setLoading(true);
+    await clearDraft();
+    if (mounted.current) await loadDocument(false);
+  };
 
   const commitTitle = async (overrideTitle?: string) => {
     if (!pageMeta) return;
     const trimmed = (overrideTitle ?? titleDraft).trim() || "无标题文档";
-    if (trimmed === pageMeta.title) return;
+    if (trimmed === pageMeta.title) {
+      titleDirty.current = false;
+      return;
+    }
     try {
       const updated = await updatePageMeta({
         workspace_id: workspaceId,
@@ -257,7 +342,10 @@ export function DocumentView({
         title: trimmed,
       });
       setPageMeta(updated);
-      setTitleDraft(updated.title);
+      if (titleInputRef.current?.value.trim() === trimmed || !titleInputRef.current?.value.trim()) {
+        titleDirty.current = false;
+        setTitleDraft(updated.title);
+      }
       syncTabMeta(pageId, { title: updated.title });
     } catch (err) {
       pushToast({ title: "重命名失败", description: formatAppError(err), variant: "error" });
@@ -269,6 +357,7 @@ export function DocumentView({
     const start = input?.selectionStart ?? titleDraft.length;
     const end = input?.selectionEnd ?? titleDraft.length;
     const nextTitle = `${titleDraft.slice(0, start)}${emoji}${titleDraft.slice(end)}`;
+    titleDirty.current = true;
     setTitleDraft(nextTitle);
     void commitTitle(nextTitle);
     window.setTimeout(() => {
@@ -549,11 +638,8 @@ export function DocumentView({
   const assignedTagIds = useMemo(() => new Set(assignedTags.map((t) => t.id)), [assignedTags]);
 
   const togglePageTag = async (tagId: string) => {
-    const nextIds = assignedTagIds.has(tagId)
-      ? Array.from(assignedTagIds).filter((id) => id !== tagId)
-      : [...Array.from(assignedTagIds), tagId];
     try {
-      await setPageTags(workspaceId, pageId, nextIds);
+      await changePageTag(workspaceId, pageId, tagId, !assignedTagIds.has(tagId));
     } catch (err) {
       pushToast({ title: "更新标签失败", description: formatAppError(err), variant: "error" });
     }
@@ -567,7 +653,7 @@ export function DocumentView({
         WORKSPACE_ACCENT_PRESETS[tags.length % WORKSPACE_ACCENT_PRESETS.length];
       const created = await upsertTag(workspaceId, name, color);
       setNewTagName("");
-      await setPageTags(workspaceId, pageId, [...Array.from(assignedTagIds), created.id]);
+      await changePageTag(workspaceId, pageId, created.id, true);
     } catch (err) {
       pushToast({ title: "新建标签失败", description: formatAppError(err), variant: "error" });
     }
@@ -768,6 +854,22 @@ export function DocumentView({
         </div>
 
         <div className="flex items-center gap-1">
+          <span role="status" className="px-1 text-xs text-[var(--cn-text-muted)]">
+            {saveState.status === "pending" && "待保存"}
+            {saveState.status === "saving" && "保存中…"}
+            {saveState.status === "saved" && !draft && "已保存"}
+            {(saveState.status === "retrying" || saveState.status === "error") && (
+              <button
+                type="button"
+                className="text-[var(--cn-danger)] underline underline-offset-2"
+                title={formatAppError(saveState.error)}
+                onClick={() => void editorRef.current?.flushNow().catch(() => {})}
+              >
+                {parseAppError(saveState.error)?.code === "BlockConflict" ? "解决版本冲突" :
+                  saveState.status === "retrying" ? "保存失败，正在重试" : "保存失败，点击重试"}
+              </button>
+            )}
+          </span>
           {pageProps.read_only_lock && (
             <Badge variant="warning" size="sm">
               只读锁定
@@ -846,6 +948,41 @@ export function DocumentView({
           )}
         </div>
       </div>
+
+      {cacheError && (
+        <div role="status" className="px-4 py-1 text-xs text-[var(--cn-text-secondary)]">
+          本机离线草稿不可用 · {cacheError}
+        </div>
+      )}
+      {draftError && (
+        <div role="alert" className="px-4 py-2 text-xs text-[var(--cn-danger)]">
+          {saveState.status === "saved" ? "清除草稿失败" : "加密草稿未保存，请勿关闭页面"} · {draftError}
+        </div>
+      )}
+      {draft && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-[var(--cn-border)] bg-[var(--cn-accent-soft)] px-4 py-2 text-sm">
+          <span className="flex-1">
+            {draft.base_hlc === session.hlc
+              ? "此页有尚未确认保存的加密草稿。"
+              : "发现加密草稿。页面已更新，请先对比两个版本。"}
+          </span>
+          <Button variant="secondary" size="sm" onClick={() => {
+            if (window.confirm("确认丢弃这份未保存的草稿？")) void dismissDraft();
+          }}>丢弃草稿</Button>
+          <Button variant="primary" size="sm" disabled={pageProps.read_only_lock} onClick={recoverDraft}>
+            {draft.base_hlc === session.hlc ? "恢复草稿" : "对比并恢复"}
+          </Button>
+        </div>
+      )}
+      {conflict && (
+        <BlockConflictDialog
+          workspaceId={workspaceId}
+          pageId={pageId}
+          {...conflict}
+          onClose={() => setConflict(null)}
+          onResolved={() => void finishMerge()}
+        />
+      )}
 
       {/* Scrollable Document Canvas */}
       <div ref={printRef} className="flex-1 overflow-y-auto">
@@ -1034,7 +1171,10 @@ export function DocumentView({
               type="text"
               value={titleDraft}
               disabled={pageProps.read_only_lock}
-              onChange={(e) => setTitleDraft(e.target.value)}
+              onChange={(e) => {
+                titleDirty.current = true;
+                setTitleDraft(e.target.value);
+              }}
               onBlur={() => void commitTitle()}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
@@ -1107,16 +1247,20 @@ export function DocumentView({
           {/* @cloudnotes/editor BlockEditor */}
           <BlockEditor
             ref={editorRef}
-            key={`${workspaceId}:${pageId}`}
+            key={editorVersion}
             workspaceId={workspaceId}
             pageId={pageId}
             blocks={blocks}
             pages={pageTree}
             pageProps={pageProps}
-            readOnly={pageProps.read_only_lock}
+            readOnly={pageProps.read_only_lock || Boolean(draft || conflict)}
             isMobile={isMobile}
             showMobileToolbar={isMobile}
             onMutations={handleMutations}
+            shortcuts={workbench?.preferences.shortcuts}
+            onDocumentChange={(doc, base, uncertain) => session.edit(doc, base, uncertain)}
+            onSaveStateChange={handleSaveState}
+            shouldRetry={(err) => parseAppError(err)?.code !== "BlockConflict"}
             onNavigatePage={handleNavigatePage}
             onCreateLinkedPage={handleCreateLinkedPage}
             onUploadFile={handleUploadFile}

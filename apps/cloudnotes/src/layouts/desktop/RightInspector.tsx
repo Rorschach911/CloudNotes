@@ -1,5 +1,7 @@
-import type { BacklinkItem, PageSnapshotMeta } from "@cloudnotes/shared-types";
-import { Badge, Button, IconButton, Tabs, useToast } from "@cloudnotes/ui";
+import type { BacklinkItem, BlockRecord, PageSnapshotMeta } from "@cloudnotes/shared-types";
+import { Badge, Button, IconButton, Modal, Tabs, useToast } from "@cloudnotes/ui";
+import { BlockDiff } from "@/features/document/BlockConflictDialog";
+import { snapshotChanges } from "@/features/document/blockComparison";
 import {
   Camera,
   History,
@@ -19,7 +21,11 @@ import {
 import { formatDateTime } from "@/lib/format";
 import {
   createPageSnapshot,
+  createSnapshotCopy,
+  getPageBlocks,
+  getSnapshotBlocks,
   formatAppError,
+  parseAppError,
   getBacklinks,
   listPageSnapshots,
   restorePageSnapshot,
@@ -33,7 +39,18 @@ export interface RightInspectorProps {
   className?: string;
 }
 
-export function RightInspector({ onClose, className = "" }: RightInspectorProps) {
+export function RightInspector(props: RightInspectorProps) {
+  const workspace = useWorkspaceStore(s => s.activeWorkspaceId);
+  const page = useTabsStore(s => s.activePane === "right" && s.splitPageId
+    ? s.splitPageId : s.tabs.find(t => t.id === s.activeTabId)?.pageId);
+  return <PageInspector key={JSON.stringify([workspace, page])} {...props} />;
+}
+
+const reasons: Record<string, string> = {
+  auto: "自动快照", before_restore: "恢复前的版本", manual: "手动快照", conflict_backup: "合并前的版本",
+};
+
+function PageInspector({ onClose, className = "" }: RightInspectorProps) {
   const { pushToast } = useToast();
 
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
@@ -67,6 +84,14 @@ export function RightInspector({ onClose, className = "" }: RightInspectorProps)
   const [loadingSnapshots, setLoadingSnapshots] = useState(false);
   const [creatingSnapshot, setCreatingSnapshot] = useState(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [preview, setPreview] = useState<{ meta: PageSnapshotMeta; current: BlockRecord[]; saved: BlockRecord[] } | null>(null);
+  const changes = useMemo(() => preview ? snapshotChanges(preview.current, preview.saved) : [], [preview]);
+  const [historyError, setHistoryError] = useState("");
+  const active = React.useRef(true);
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
 
   const loadBacklinks = useCallback(async () => {
     if (!activeWorkspaceId || !activePageId) {
@@ -90,10 +115,12 @@ export function RightInspector({ onClose, className = "" }: RightInspectorProps)
       return;
     }
     setLoadingSnapshots(true);
+    setHistoryError("");
     try {
       const list = await listPageSnapshots(activeWorkspaceId, activePageId);
       setSnapshots(list);
-    } catch {
+    } catch (err) {
+      setHistoryError(formatAppError(err));
       setSnapshots([]);
     } finally {
       setLoadingSnapshots(false);
@@ -112,7 +139,7 @@ export function RightInspector({ onClose, className = "" }: RightInspectorProps)
     if (!activeWorkspaceId || !activePageId) return;
     setCreatingSnapshot(true);
     try {
-      await flushAllEditors();
+      await flushAllEditors(true);
       await createPageSnapshot(activeWorkspaceId, activePageId, "手动快照");
       pushToast({ title: "已创建页面历史快照", variant: "success" });
       await loadSnapshots();
@@ -123,16 +150,48 @@ export function RightInspector({ onClose, className = "" }: RightInspectorProps)
     }
   };
 
-  const handleRestoreSnapshot = async (snapshot: PageSnapshotMeta) => {
-    if (!activeWorkspaceId || !activePageId) return;
-    const confirmed = window.confirm(
-      `确定将当前文档恢复至「${formatDateTime(snapshot.created_at)}」的历史快照吗？恢复前系统会自动保留当前版本快照。`,
-    );
-    if (!confirmed) return;
+  const compare = async (meta: PageSnapshotMeta) => {
+    if (!activeWorkspaceId || !activePageId || restoringId) return;
+    setRestoringId(meta.id);
+    try {
+      await flushAllEditors(true);
+      const [current, saved] = await Promise.all([
+        getPageBlocks(activeWorkspaceId, activePageId),
+        getSnapshotBlocks(activeWorkspaceId, activePageId, meta.id),
+      ]);
+      setPreview({ meta, current: current.blocks, saved });
+    } catch (err) {
+      pushToast({ title: "无法比较版本", description: formatAppError(err), variant: "error" });
+    } finally {
+      setRestoringId(null);
+    }
+  };
 
+  const restoreCopy = async (meta: PageSnapshotMeta) => {
+    if (!activeWorkspaceId || !activePageId || restoringId) return;
+    setRestoringId(meta.id);
+    try {
+      const page = await createSnapshotCopy(activeWorkspaceId, activePageId, meta.id);
+      await useWorkspaceStore.getState().loadPageTree(activeWorkspaceId);
+      if (!active.current) return;
+      setPreview(null);
+      openPage({ workspaceId: activeWorkspaceId, pageId: page.id, title: page.title, icon: page.icon });
+    } catch (err) {
+      pushToast({ title: "创建副本失败", description: formatAppError(err), variant: "error" });
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
+  const handleRestoreSnapshot = async () => {
+    if (!activeWorkspaceId || !activePageId || !preview || restoringId) return;
+    const snapshot = preview.meta;
     setRestoringId(snapshot.id);
     try {
-      const res = await restorePageSnapshot(activeWorkspaceId, snapshot.id);
+      await flushAllEditors(true);
+      if (!active.current || snapshot.page_id !== activePageId) return;
+      const res = await restorePageSnapshot(activeWorkspaceId, activePageId, snapshot.id, preview.current);
+      setPreview(null);
       emitPageBlocksSynced({
         workspace_id: activeWorkspaceId,
         page_id: activePageId,
@@ -140,9 +199,14 @@ export function RightInspector({ onClose, className = "" }: RightInspectorProps)
         updated_block_ids: res.blocks.map((b) => b.id),
         source: "snapshot_restore",
       });
-      pushToast({ title: "已恢复历史快照", variant: "success" });
+      pushToast({ title: "已恢复历史快照，可从恢复前的版本撤销", variant: "success" });
       await loadSnapshots();
     } catch (err) {
+      if (parseAppError(err)?.code === "BlockConflict") {
+        setPreview(null);
+        pushToast({ title: "页面有新修改，已取消恢复", description: "请重新对比后再确认。", variant: "error" });
+        return;
+      }
       pushToast({ title: "恢复快照失败", description: formatAppError(err), variant: "error" });
     } finally {
       setRestoringId(null);
@@ -296,7 +360,7 @@ export function RightInspector({ onClose, className = "" }: RightInspectorProps)
             <div>
               <div className="mb-2 flex items-center justify-between">
                 <span className="flex items-center gap-1.5 text-xs font-semibold text-[var(--cn-text-primary)]">
-                  <History size={14} /> 历史版本快照 (Zstd)
+                  <History size={14} /> 历史版本
                 </span>
                 <Button
                   variant="secondary"
@@ -309,6 +373,7 @@ export function RightInspector({ onClose, className = "" }: RightInspectorProps)
                 </Button>
               </div>
 
+              {historyError && <p role="alert" className="text-xs text-[var(--cn-danger)]">{historyError}</p>}
               {loadingSnapshots ? (
                 <div className="flex items-center justify-center gap-2 py-6 text-xs text-[var(--cn-text-muted)]">
                   <Loader2 size={14} className="animate-spin" /> 加载快照列表...
@@ -326,24 +391,25 @@ export function RightInspector({ onClose, className = "" }: RightInspectorProps)
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-medium text-[var(--cn-text-primary)]">
-                          {snap.snapshot_reason || "自动快照"}
+                          {reasons[snap.snapshot_reason] || snap.snapshot_reason || "自动快照"}
                         </span>
                         <Badge variant="default" size="sm">
                           {snap.block_count} 块
                         </Badge>
                       </div>
-                      <div className="mt-1.5 flex items-center justify-between">
+                      <div className="mt-1.5 flex flex-wrap items-center justify-between">
                         <span className="text-[11px] text-[var(--cn-text-muted)]">
                           {formatDateTime(snap.created_at)}
                         </span>
                         <Button
                           variant="ghost"
                           size="sm"
+                          disabled={!!restoringId}
                           loading={restoringId === snap.id}
                           leftIcon={<RotateCcw size={12} />}
-                          onClick={() => void handleRestoreSnapshot(snap)}
+                          onClick={() => void compare(snap)}
                         >
-                          恢复
+                          {snap.snapshot_reason === "before_restore" && snapshots[0] === snap ? "对比并撤销恢复" : "对比与恢复"}
                         </Button>
                       </div>
                     </div>
@@ -354,6 +420,17 @@ export function RightInspector({ onClose, className = "" }: RightInspectorProps)
           </div>
         )}
       </div>
+      {preview && <Modal open title={"对比历史版本 · " + formatDateTime(preview.meta.created_at)}
+        size="lg" onClose={() => { if (!restoringId) setPreview(null); }}
+        footer={<>
+          <Button variant="secondary" disabled={!!restoringId} onClick={() => void restoreCopy(preview.meta)}>恢复为副本</Button>
+          <Button variant="primary" disabled={!!restoringId || !changes.length} onClick={() => void handleRestoreSnapshot()}>恢复此版本</Button>
+        </>}>
+        <div className="space-y-3">
+          <p className="text-sm">{changes.length ? "恢复后会更改 " + changes.length + " 个块。系统会自动保留恢复前的版本，方便撤销。" : "当前内容与快照相同。"}</p>
+          {changes.map(m => <BlockDiff key={m.id} change={m} current={preview.current.find(b => b.id === m.id)} incoming="历史版本" />)}
+        </div>
+      </Modal>}
     </aside>
   );
 }

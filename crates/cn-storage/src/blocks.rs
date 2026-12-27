@@ -5,12 +5,13 @@ use serde_json::Value;
 
 use cn_core::{
     new_id, now_ms, AppError, AppResult, ApplyBlockMutationsResult, BacklinkItem, BlockMutation,
-    BlockPreview, BlockRecord, HlcClock, LinkType, PageBlocksResponse,
+    BlockPreview, BlockRecord, CheckedBlockMutationsInput, HlcClock, LinkType, PageBlocksResponse,
 };
 use cn_search::{delete_fts_entry, upsert_fts_entry, ENTITY_BLOCK};
 
 use crate::db::{insert_sync_op, map_sql_err, VaultDb};
 use crate::pages::load_page_meta_in_conn;
+use crate::snapshots::{auto_snapshot_if_due, create_page_snapshot_in_tx};
 
 pub(crate) fn row_to_block_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
     Ok(BlockRecord {
@@ -241,23 +242,145 @@ pub(crate) fn extract_synced_source_block_id(block: &BlockRecord) -> Option<Stri
     get_str_field(obj, &["sourceBlockId", "source_block_id"]).map(|s| s.to_string())
 }
 
+// A lost response can cause the client to submit the same edit twice.
+// Acknowledge an already applied value without writing another log entry.
+fn already_applied(current: &BlockRecord, mutation: &BlockMutation) -> bool {
+    match mutation {
+        BlockMutation::DeleteBlock { .. } => current.is_deleted,
+        // A position alone cannot attest that the client's text is current.
+        BlockMutation::MoveBlock { .. } => false,
+        BlockMutation::UpsertBlock {
+            parent_id, order_key, block_type, props_json, content_json, plain_text, ..
+        } => {
+            !current.is_deleted && current.parent_id == *parent_id
+                && current.order_key == *order_key && current.block_type == *block_type
+                && current.props_json == *props_json && current.content_json == *content_json
+                && current.plain_text == *plain_text
+        }
+    }
+}
+
+fn page_revision(conn: &Connection, page_id: &str, page_hlc: &str) -> AppResult<String> {
+    // Include tombstones: deleting the last block must change the draft's base revision.
+    conn.query_row(
+        "SELECT max(?2, coalesce(max(hlc), '')) FROM blocks WHERE page_id = ?1",
+        params![page_id, page_hlc],
+        |row| row.get(0),
+    ).map_err(map_sql_err)
+}
+
 impl VaultDb {
     /// Load a page's metadata and all active blocks ordered by `(parent_id, order_key)`.
     pub fn get_page_blocks(&self, page_id: &str) -> AppResult<PageBlocksResponse> {
         self.with_conn(|conn| {
-            let page = load_page_meta_in_conn(conn, page_id)?;
-            let blocks = load_page_blocks_in_conn(conn, page_id)?;
-            let mut latest_hlc = page.hlc.clone();
-            for b in &blocks {
-                if b.hlc > latest_hlc {
-                    latest_hlc = b.hlc.clone();
-                }
-            }
+            let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
+            let page = load_page_meta_in_conn(&tx, page_id)?;
+            let blocks = load_page_blocks_in_conn(&tx, page_id)?;
+            let latest_hlc = page_revision(&tx, page_id, &page.hlc)?;
+            tx.commit().map_err(map_sql_err)?;
             Ok(PageBlocksResponse {
                 page,
                 blocks,
                 hlc: latest_hlc,
             })
+        })
+    }
+
+    /// Validate and write inside the same IMMEDIATE transaction, including across
+    /// separate server sessions with independent connections to this vault.
+    pub fn apply_checked_block_mutations(
+        &self,
+        input: &CheckedBlockMutationsInput,
+        clock: &HlcClock,
+    ) -> AppResult<ApplyBlockMutationsResult> {
+        if input.workspace_id != self.workspace_id() {
+            return Err(AppError::InvalidInput("工作区不匹配".into()));
+        }
+        self.with_tx(|tx| {
+            let page = load_page_meta_in_conn(tx, &input.page_id)?;
+            if page.is_deleted {
+                return Err(AppError::NotFound("页面已移入回收站".into()));
+            }
+            let mut seen = HashSet::new();
+            let mut pending = Vec::new();
+            let mut acknowledged = std::collections::BTreeMap::new();
+            for mutation in &input.mutations {
+                let id = mutation.id();
+                if !seen.insert(id) || id.is_empty() {
+                    return Err(AppError::InvalidInput("无效或重复的块标识".into()));
+                }
+                let expected = input.expected_hlcs.get(id).ok_or(AppError::BlockConflict)?;
+                let current = load_block_by_id(tx, id)?;
+                if let Some(block) = &current {
+                    if block.page_id != input.page_id {
+                        return Err(AppError::InvalidInput("块不属于此页面".into()));
+                    }
+                    if already_applied(block, mutation) {
+                        acknowledged.insert(id.to_string(), block.hlc.clone());
+                        continue;
+                    }
+                }
+                if current.is_none() && expected.is_none()
+                    && matches!(mutation, BlockMutation::DeleteBlock { .. })
+                {
+                    continue;
+                }
+                let actual = current.as_ref().map(|b| &b.hlc);
+                let explicitly_reviving = input.resolving_conflict && expected.is_none()
+                    && current.as_ref().is_some_and(|b| b.is_deleted)
+                    && matches!(mutation, BlockMutation::UpsertBlock { .. });
+                if actual != expected.as_ref() && !explicitly_reviving {
+                    return Err(AppError::BlockConflict);
+                }
+                if !matches!(mutation, BlockMutation::UpsertBlock { .. })
+                    && current.as_ref().is_none_or(|b| b.is_deleted)
+                {
+                    return Err(AppError::BlockConflict);
+                }
+                pending.push(mutation.clone());
+            }
+            for (id, version) in &input.expected_hlcs {
+                if seen.contains(id.as_str()) { continue; }
+                // "Keep both" inserts a new sibling, but still depends on the version shown.
+                let existing = load_block_by_id(tx, id)?;
+                if existing.as_ref().is_some_and(|b| b.page_id != input.page_id)
+                    || existing.as_ref().map(|b| &b.hlc) != version.as_ref() {
+                    return Err(AppError::BlockConflict);
+                }
+            }
+            if input.resolving_conflict && !pending.is_empty() {
+                create_page_snapshot_in_tx(tx, &input.page_id, "conflict_backup")?;
+            }
+            let mut result = Self::apply_block_mutations_in_tx(tx, &input.page_id, &pending, clock)?;
+            // Check the final tree, so a child may be inserted before its parent
+            // and a whole subtree may be deleted in either order in one request.
+            let mut checked = HashSet::new();
+            for mutation in &pending {
+                if let BlockMutation::DeleteBlock { id } = mutation {
+                    let orphaned: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM blocks WHERE page_id=?1 AND parent_id=?2 AND is_deleted=0)",
+                        params![input.page_id, id], |r| r.get(0),
+                    ).map_err(map_sql_err)?;
+                    if orphaned { return Err(AppError::BlockConflict); }
+                    continue;
+                }
+                let mut chain = HashSet::new();
+                let mut next = Some(mutation.id().to_owned());
+                while let Some(id) = next {
+                    if checked.contains(&id) { break; }
+                    if !chain.insert(id.clone()) { return Err(AppError::BlockConflict); }
+                    next = tx.query_row(
+                        "SELECT parent_id FROM blocks WHERE id=?1 AND page_id=?2 AND is_deleted=0",
+                        params![id, input.page_id], |r| r.get(0),
+                    ).optional().map_err(map_sql_err)?.ok_or(AppError::BlockConflict)?;
+                }
+                checked.extend(chain);
+            }
+            result.block_hlcs.extend(acknowledged);
+            if result.applied_count == 0 {
+                result.latest_hlc = page_revision(tx, &input.page_id, &page.hlc)?;
+            }
+            Ok(result)
         })
     }
 
@@ -288,6 +411,12 @@ impl VaultDb {
         let mut latest_hlc = page.hlc.clone();
         let mut applied_count: u32 = 0;
         let mut updated_block_ids: Vec<String> = Vec::with_capacity(mutations.len());
+        let mut block_hlcs = std::collections::BTreeMap::new();
+        if !mutations.is_empty() {
+            auto_snapshot_if_due(tx, page_id, now)?;
+            // Independent session clocks can otherwise emit the same HLC within one ms.
+            hlc_clock.observe(&page_revision(tx, page_id, &page.hlc)?);
+        }
 
         for mutation in mutations {
             match mutation {
@@ -379,6 +508,7 @@ impl VaultDb {
                         now,
                     )?;
 
+                    block_hlcs.insert(id.clone(), hlc.clone());
                     latest_hlc = hlc;
                     applied_count += 1;
                     updated_block_ids.push(id.clone());
@@ -419,6 +549,7 @@ impl VaultDb {
                         now,
                     )?;
 
+                    block_hlcs.insert(id.clone(), hlc.clone());
                     latest_hlc = hlc;
                     applied_count += 1;
                     updated_block_ids.push(id.clone());
@@ -460,6 +591,7 @@ impl VaultDb {
                             now,
                         )?;
 
+                        block_hlcs.insert(id.clone(), hlc.clone());
                         latest_hlc = hlc;
                         applied_count += 1;
                         updated_block_ids.push(id.clone());
@@ -481,6 +613,7 @@ impl VaultDb {
             latest_hlc,
             applied_count,
             updated_block_ids,
+            block_hlcs,
         })
     }
 

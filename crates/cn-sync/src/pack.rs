@@ -59,8 +59,8 @@ pub fn snapshot_aad(workspace_id: &str, device_id: &str, hlc: &str) -> String {
 ///   remain satisfied on remote peers.
 /// - Orders the output in FK-safe dependency phases:
 ///   1. `page` upserts (`hlc ASC`)
-///   2. `tag` upserts (`hlc ASC`)
-///   3. `block`, `attachment`, `kv` upserts (`hlc ASC`)
+///   2. `tag` upserts and database definitions (including soft-deleted parents)
+///   3. `block`, `attachment`, database fields, views, rows and `kv` upserts (`hlc ASC`)
 ///   4. `delete` ops (non-page deletes before `page` deletes, `hlc ASC`)
 ///
 /// Returns `(coalesced_ops, all_source_op_ids)`.
@@ -121,7 +121,12 @@ pub fn coalesce_sync_ops(ops: Vec<SyncOpRecord>) -> (Vec<SyncOpRecord>, Vec<Stri
             coalesced.push(group.latest);
         } else {
             let mut merged = group.latest;
-            merged.base_hlc = group.earliest_base_hlc;
+            // Both peers may create the same warning independently. A resolution
+            // before its first push still targets that deterministic warning.
+            if !(entity_type == "block" && merged.op_type == "delete"
+                && merged.entity_id.starts_with("conflict-")) {
+                merged.base_hlc = group.earliest_base_hlc;
+            }
             coalesced.push(merged);
         }
     }
@@ -137,6 +142,10 @@ pub fn coalesce_sync_ops(ops: Vec<SyncOpRecord>) -> (Vec<SyncOpRecord>, Vec<Stri
 }
 
 fn entity_apply_phase(op: &SyncOpRecord) -> u8 {
+    // Even a deleted database has child tombstones with live foreign keys.
+    if op.entity_type == "database" {
+        return 1;
+    }
     if op.op_type == "delete" {
         match op.entity_type.as_str() {
             "page" => 5,
@@ -147,7 +156,7 @@ fn entity_apply_phase(op: &SyncOpRecord) -> u8 {
             "page" => 0,
             "tag" => 1,
             "block" => 2,
-            "attachment" => 2,
+            "attachment" | "database_field" | "database_view" | "database_row" => 2,
             "kv" => 3,
             _ => 3,
         }

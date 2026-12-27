@@ -28,6 +28,10 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         remote_request,
         remote_save_file,
         remote_save_backup,
+        desktop_updates_enabled,
+        check_desktop_update,
+        download_desktop_update,
+        install_desktop_update,
         get_security_status,
         login_challenge,
         authenticator_status,
@@ -41,6 +45,8 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         unlock_with_biometric,
         unlock_with_recovery_kit,
         quick_capture_append,
+        ios_share_message,
+        recognize_local_image,
         // [Unlocked] Security Policy & Workspaces
         update_security_policy,
         get_background_config,
@@ -51,6 +57,7 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         update_workspace,
         switch_workspace,
         unlock_independent_workspace,
+        private_access_history,
         move_page_cross_workspace,
         // [Unlocked] Pages & Folders
         get_page_tree,
@@ -64,7 +71,17 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         get_folder_items,
         // [Unlocked] Blocks, Backlinks & Snapshots
         get_page_blocks,
+        workspace_overview,
+        record_page_visit,
+        update_workbench_preferences,
+        create_template_note,
         apply_block_mutations,
+        apply_checked_block_mutations,
+        get_page_draft,
+        save_page_draft,
+        delete_page_draft,
+        get_snapshot_blocks,
+        create_snapshot_copy,
         get_backlinks,
         get_block_preview,
         list_page_snapshots,
@@ -76,17 +93,29 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         open_attachment_external,
         // [Unlocked] Search & Tags
         search_workspace,
+        search_history,
+        library_index,
+        update_canvas_position,
+        delete_tag,
         list_tags,
+        list_page_tags,
+        change_page_tag,
         upsert_tag,
         set_page_tags,
         // [Unlocked] Cloud Sync & Import/Export
         configure_sync,
+        join_cloud_workspace,
         test_sync_connection,
         trigger_sync,
         get_sync_status,
+        sync_devices,
+        download_workspace_files,
         export_markdown,
         export_page_document,
         export_vault_backup,
+        restore_vault_backup,
+        local_backup,
+        export_transfer,
         import_markdown_folder,
         import_notion_zip,
         // [Unlocked] Multi-View Databases
@@ -154,13 +183,17 @@ pub fn run() {
                 responder.respond(remote::serve_blob(&state, req).await);
             });
         })
-        .register_uri_scheme_protocol("cn-blob", |ctx, request| {
-            let core = ctx.app_handle().state::<Arc<AppCoreService>>();
-            protocol::handle_cn_blob_protocol(&core, request)
+        .register_asynchronous_uri_scheme_protocol("cn-blob", |ctx, request, responder| {
+            let core = ctx.app_handle().state::<Arc<AppCoreService>>().inner().clone();
+            tauri::async_runtime::spawn(async move {
+                responder.respond(protocol::serve_cached_or_remote(&core, request).await);
+            });
         })
         .invoke_handler(specta_builder.invoke_handler())
         .setup(move |app| {
             specta_builder.mount_events(app)?;
+            #[cfg(desktop)]
+            register_updater(app)?;
 
             let data_dir = resolve_data_dir(app);
             let core = Arc::new(
@@ -188,6 +221,14 @@ pub fn run() {
             desktop_native::sync_window_privacy(app.handle(), &core);
             desktop_native::start_security_monitors(app.handle().clone(), Arc::clone(&core));
             desktop_native::start_background_auto_sync(app.handle().clone(), Arc::clone(&core));
+            let backups = Arc::downgrade(&core);
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    let Some(core) = backups.upgrade() else { break };
+                    let _ = tauri::async_runtime::spawn_blocking(move || core.run_due_backups()).await;
+                }
+            });
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
@@ -481,7 +522,7 @@ mod tests {
         assert_client_locked(core.get_block_preview(&ws1_id, &block_id));
         assert_client_locked(core.list_page_snapshots(&ws1_id, &page.id));
         assert_client_locked(core.create_page_snapshot(&ws1_id, &page.id, None));
-        assert_client_locked(core.restore_page_snapshot(&ws1_id, &snap.id));
+        assert_client_locked(core.restore_page_snapshot(&ws1_id, &page.id, &snap.id, &Default::default()));
         assert_client_locked(core.ingest_attachment_bytes(IngestAttachmentBytesInput {
             workspace_id: ws1_id.clone(),
             page_id: page.id.clone(),
@@ -495,6 +536,7 @@ mod tests {
             query: "SECRET_PROBES".into(),
             workspace_ids: None,
             scope: SearchScope::All,
+            updated_since: None,
             tag_ids: None,
             limit: Some(10),
         }));
@@ -577,6 +619,7 @@ mod tests {
                 query: "SECRET_PROBES".into(),
                 workspace_ids: Some(vec![ws1_id]),
                 scope: SearchScope::All,
+                updated_since: None,
                 tag_ids: None,
                 limit: Some(10),
             })
@@ -699,6 +742,7 @@ mod tests {
                 query: canary.to_string(),
                 workspace_ids: Some(vec![ws1.clone()]),
                 scope: SearchScope::All,
+                updated_since: None,
                 tag_ids: None,
                 limit: Some(20),
             })

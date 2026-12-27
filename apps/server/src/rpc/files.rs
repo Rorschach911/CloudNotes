@@ -6,7 +6,7 @@ use std::{fs, io, path::Path};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use cn_core::{
     AppError, AppResult, ExportMarkdownInput, ExportPageInput, ExportResult,
-    ExportVaultBackupInput, IngestAttachmentBytesInput, PageExportFormat,
+    IngestAttachmentBytesInput, PageExportFormat,
 };
 use cn_service::AppCoreService;
 use cn_storage::{validate_blob_id, CnCryptoBlobCipher};
@@ -17,6 +17,33 @@ use zip::{write::SimpleFileOptions, ZipWriter};
 
 const MAX_ATTACHMENT: usize = 16 * 1024 * 1024;
 const MAX_EXPORT: u64 = 64 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transfer {
+    code: String,
+    bytes_base64: String,
+}
+
+pub fn import_transfer(core: &AppCoreService, args: Value, remaining: u64) -> AppResult<Value> {
+    let request: Transfer = super::input(args)?;
+    let code = zeroize::Zeroizing::new(request.code);
+    let invalid = || AppError::InvalidInput("迁移包或迁移码无效，请检查文件和大小（最多 16 MiB）".into());
+    if request.bytes_base64.len() > MAX_ATTACHMENT.div_ceil(3) * 4 {
+        return Err(invalid());
+    }
+    let bytes = BASE64.decode(request.bytes_base64).map_err(|_| invalid())?;
+    if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT {
+        return Err(invalid());
+    }
+    if bytes.len() as u64 > remaining {
+        return Err(AppError::InvalidInput("存储配额不足".into()));
+    }
+    let temp = tempfile::NamedTempFile::new()?;
+    fs::write(temp.path(), bytes)?;
+    let (id, files) = core.import_transfer(temp.path(), &code, remaining).map_err(|_| invalid())?;
+    super::encode(serde_json::json!({ "workspace_id": id, "blobs_restored": files }))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -164,18 +191,10 @@ pub(super) fn backup(core: &AppCoreService, request: Backup) -> AppResult<Value>
     if !request.output_file_path.is_empty() {
         return Err(super::unsupported());
     }
-    let (db, _, ws) = core.get_or_open_db(&request.workspace_id)?;
     let temp = tempfile::tempdir()?;
     let name = "cloudnotes.cnote-vault";
     let path = temp.path().join(name);
-    let result = cn_port::export_vault_backup(
-        &db,
-        &ws,
-        &ExportVaultBackupInput {
-            workspace_id: request.workspace_id,
-            output_file_path: path.to_string_lossy().into_owned(),
-        },
-    )?;
+    let result = core.export_verified_backup(&request.workspace_id, &path, MAX_EXPORT)?;
     download(&path, name, result)
 }
 

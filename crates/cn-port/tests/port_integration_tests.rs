@@ -77,6 +77,34 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 #[test]
+fn obsidian_import_resolves_aliases_embeds_and_reports_missing_targets() {
+    let vault = TestVault::new("ws_obsidian", "PortPass#2026");
+    let source = TempDir::new().unwrap();
+    fs::create_dir(source.path().join("notes")).unwrap();
+    fs::create_dir(source.path().join("attachments")).unwrap();
+    fs::write(source.path().join("notes/Plan.md"), "# 计划\n\n正文").unwrap();
+    fs::write(source.path().join("Home.md"),
+        "参见 [[notes/Plan#详情|项目计划]] 与 [[Plan]]\n\n![[photo.png]]\n\n[[missing]]\n\n![[absent.png]]\n\n`![[photo.png]]`").unwrap();
+    fs::write(source.path().join("attachments/photo.png"), make_sample_png()).unwrap();
+    let result = import_markdown_folder(
+        &vault.db, &vault.ws_dir, &vault.cipher,
+        &ImportInput { workspace_id: vault.ws_id.clone(), target_parent_id: None,
+            source_path: source.path().to_string_lossy().into_owned() }, &vault.clock,
+    ).unwrap();
+    assert_eq!(result.attachments_imported, 1);
+    let pages = vault.db.get_page_tree().unwrap();
+    let target = pages.iter().find(|p| p.title == "计划").unwrap();
+    let backlinks = vault.db.get_backlinks(&target.id, None).unwrap();
+    assert_eq!(backlinks.len(), 1);
+    assert!(backlinks[0].snippet.contains("项目计划"));
+    assert!(result.warnings.iter().any(|w| w.contains("missing")));
+    assert!(result.warnings.iter().any(|w| w.contains("absent.png")));
+    let index = vault.db.library_index().unwrap();
+    assert_eq!(index.attachments.len(), 1);
+    assert_eq!(index.links.len(), 1);
+}
+
+#[test]
 fn test_markdown_export_all_blocks_gfm_tables_links_and_roundtrip_import() {
     let vault = TestVault::new("ws_md_port", "PortPass#2026");
 
@@ -673,6 +701,7 @@ All local files use streaming AEAD encryption.
                 query: "SigV4".into(),
                 workspace_ids: None,
                 scope: SearchScope::All,
+                updated_since: None,
                 tag_ids: None,
                 limit: Some(10),
             },

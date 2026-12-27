@@ -5,6 +5,7 @@ import type {
 } from "@cloudnotes/shared-types";
 import type { JSONContent } from "@tiptap/react";
 import { isUploadedVideo, videoAttachment } from "../utils/media";
+import { taskSchedule } from "../utils/taskSchedule";
 import { ulid } from "ulid";
 import { compareOrderKeys, generateOrderKeyBetween } from "../utils/fractionalIndex";
 import {
@@ -278,6 +279,7 @@ function convertListItem(node: TreeBlock, tiptapType: "listItem" | "taskItem"): 
   };
   if (tiptapType === "taskItem") {
     attrs.checked = Boolean(props.checked);
+    Object.assign(attrs, taskSchedule(props));
   }
 
   return {
@@ -385,6 +387,7 @@ function convertSingleBlock(tree: TreeBlock): JSONContent {
         type: "callout",
         attrs: {
           blockId,
+          ...(props.conflictOf ? { conflict: props } : {}),
           icon: String(props.icon ?? "💡"),
           bgColor: String(props.bgColor ?? "blue"),
           borderColor: props.borderColor ?? null,
@@ -697,7 +700,9 @@ function collectRawBlocks(nodes: JSONContent[] | undefined): RawBlockItem[] {
       case "taskList": {
         for (const ti of node.content ?? []) {
           if (ti.type === "taskItem") {
-            items.push(extractListItemRaw(ti, "todo_item", { checked: Boolean(ti.attrs?.checked) }));
+            items.push(extractListItemRaw(ti, "todo_item", {
+              checked: Boolean(ti.attrs?.checked), ...taskSchedule(ti.attrs ?? {}),
+            }));
           }
         }
         break;
@@ -778,6 +783,7 @@ function collectRawBlocks(nodes: JSONContent[] | undefined): RawBlockItem[] {
           id: ensureId(node.attrs),
           block_type: "callout",
           props: {
+            ...(node.attrs?.conflict ?? {}),
             icon: String(node.attrs?.icon ?? "💡"),
             bgColor: String(node.attrs?.bgColor ?? "blue"),
             borderColor: node.attrs?.borderColor ?? null,
@@ -1121,33 +1127,26 @@ function assignSiblingOrderKeys(
     }
   }
 
-  // Find longest strictly increasing subsequence of existing keys so moving 1 item only updates that 1 item!
-  if (candidates.length > 0) {
-    const dp = new Array<number>(candidates.length).fill(1);
-    const parentIdx = new Array<number>(candidates.length).fill(-1);
-    let bestLen = 1;
-    let bestEnd = 0;
-
-    for (let i = 1; i < candidates.length; i++) {
-      for (let j = 0; j < i; j++) {
-        if (compareOrderKeys(candidates[j].key, candidates[i].key) < 0 && dp[j] + 1 > dp[i]) {
-          dp[i] = dp[j] + 1;
-          parentIdx[i] = j;
-        }
-      }
-      if (dp[i] > bestLen) {
-        bestLen = dp[i];
-        bestEnd = i;
-      }
+  // Preserve a longest increasing subsequence in O(n log n). Keep the
+  // earliest end of the best chain so swapping two neighbors stays stable.
+  const tails: number[] = [];
+  const parent: number[] = [];
+  let bestEnd = -1;
+  for (let i = 0; i < candidates.length; i++) {
+    let low = 0;
+    let high = tails.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (compareOrderKeys(candidates[tails[mid]].key, candidates[i].key) < 0) low = mid + 1;
+      else high = mid;
     }
-
-    let cur = bestEnd;
-    while (cur !== -1) {
-      assigned[candidates[cur].idx] = candidates[cur].key;
-      cur = parentIdx[cur];
-    }
+    if (low === tails.length) bestEnd = i;
+    parent[i] = low > 0 ? tails[low - 1] : -1;
+    tails[low] = i;
   }
-
+  for (let i = bestEnd; i !== -1; i = parent[i]) {
+    assigned[candidates[i].idx] = candidates[i].key;
+  }
   // Second pass: fill any null slots between anchored keys
   let i = 0;
   while (i < n) {
