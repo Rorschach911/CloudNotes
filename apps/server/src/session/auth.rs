@@ -25,7 +25,8 @@ fn login_error() -> AppError {
 
 impl Server {
     pub fn login(&mut self, h: &HeaderMap, input: Login) -> AppResult<SignIn> {
-        self.audit.check(h)?;
+        // A premature retry must not consume a fresh captcha.
+        self.audit.check_login(h, !input.password.is_empty())?;
         let key_only = input.key.is_some() && input.password.is_empty() && input.code.is_none();
         if !key_only && !self.captcha.verify(&input.captcha_id, &input.answer) {
             return Err(invalid("加法验证码错误或已过期，请刷新后重试。"));
@@ -85,7 +86,8 @@ impl Server {
         input: Login,
         second: Option<(String, String)>,
     ) -> AppResult<SignIn> {
-        self.audit.check(h)?;
+        let has_password = !input.password.is_empty();
+        self.audit.check_login(h, has_password)?;
         let name = input.username.trim().to_lowercase();
         let key_hash: Option<[u8; 32]> = input
             .key
@@ -107,7 +109,6 @@ impl Server {
         });
         let methods = user.map(User::methods).unwrap_or_default();
         let wants = |v: &str| methods.iter().any(|s| s == v);
-        let has_password = !input.password.is_empty();
         let code = input.code.as_deref().filter(|v| !v.is_empty());
         let supplied: Vec<_> = [
             has_password.then_some("password"),
@@ -137,10 +138,12 @@ impl Server {
                 })
         });
         if !valid {
-            let kind = if supplied == ["totp"] {
+            let kind = if has_password {
+                Kind::Password
+            } else if supplied == ["totp"] {
                 Kind::Totp
             } else {
-                Kind::Password
+                Kind::KeyOrWords
             };
             self.audit
                 .failure(h, kind, user, "账号、凭据或登录方式错误")?;
@@ -277,11 +280,11 @@ impl Server {
         };
         if !valid {
             self.audit
-                .failure(h, Kind::Password, user, "恢复词登录失败")?;
+                .failure(h, Kind::KeyOrWords, user, "恢复词登录失败")?;
             return Err(invalid("用户名、恢复词位置或单词不匹配，请重新获取题目。"));
         }
         let user = user.unwrap().clone();
-        self.audit.success(h, Kind::Password)?;
+        self.audit.success(h, Kind::KeyOrWords)?;
         self.finish_login(h, &user, "使用恢复词登录", true)
     }
 

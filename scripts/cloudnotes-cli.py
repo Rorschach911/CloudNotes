@@ -79,6 +79,10 @@ class Client:
                         404: "资源不存在，请检查服务版本和备份列表。",
                         429: "尝试次数过多，请稍后再试。",
                     }.get(response.status, "服务请求失败。")
+                    if response.status == 429 and path in ("login", "login/verify"):
+                        delay = (response.getheader("Retry-After") or "").strip(" \t")
+                        if re.fullmatch(r"[0-9]{1,9}", delay) and int(delay) > 0:
+                            message = f"请在 {int(delay)} 秒后重试。"
                     raise ClientError(f"HTTP {response.status}  {message}")
                 yield response
         finally:

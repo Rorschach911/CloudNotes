@@ -211,6 +211,8 @@ export function formatAppError(err: unknown): string {
         return `凭据错误，剩余尝试次数：${parsed.detail.remaining_attempts} 次`;
       case "LockoutCooldown":
         return `错误次数过多，安全冷却中，请 ${parsed.detail.retry_after_sec} 秒后再试。`;
+      case "PasswordRetryCooldown":
+        return `请在 ${parsed.detail.retry_after_sec} 秒后重新提交登录密码。`;
       case "PinDisabledRequireMaster":
         return "PIN 连续输错 10 次已被禁用，请用完整的 24 词恢复套件重设 PIN。";
       case "CryptoIntegrityFailed":

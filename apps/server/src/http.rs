@@ -354,7 +354,15 @@ fn error(err: AppError) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR,
             AppError::StorageError("无法访问加密数据".into()),
         ),
-        AppError::LockoutCooldown { .. } => (StatusCode::TOO_MANY_REQUESTS, err),
+        AppError::LockoutCooldown { retry_after_sec }
+        | AppError::PasswordRetryCooldown { retry_after_sec } => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, retry_after_sec.to_string())],
+                Json(err),
+            )
+                .into_response()
+        }
         AppError::NotFound(_) => (StatusCode::NOT_FOUND, err),
         AppError::BlockConflict => (StatusCode::CONFLICT, err),
         AppError::ClientLocked { .. } | AppError::WorkspaceLocked { .. } => {
@@ -433,6 +441,106 @@ mod tests {
         );
         h.insert("x-forwarded-for", "192.0.2.8, malformed".parse().unwrap());
         assert_eq!(client_ip(peer, &h, &[peer]), peer);
+    }
+
+    #[tokio::test]
+    async fn password_wait_applies_to_both_steps_and_preserves_the_challenge() {
+        let root = tempfile::tempdir().unwrap();
+        let password = "Admin-Account-42";
+        let mut s = Server::open(root.path(), [35; 32], Some(password), false).unwrap();
+        let h = HeaderMap::new();
+        let admin = s
+            .credentials(&h, "admin", password, None)
+            .unwrap()
+            .0
+            .unwrap();
+        let policy = |seconds| {
+            json!({
+                "password":password, "lock_minutes":7, "password_limit":3,
+                "totp_limit":1, "recovery_limit":2, "password_retry_seconds":seconds
+            })
+        };
+        let mut wrong = policy(90);
+        wrong["password"] = json!("wrong");
+        assert!(s.write(&admin, "admin/security", wrong).is_err());
+        assert_eq!(
+            s.read(&admin, "admin/security").unwrap()["password_retry_seconds"],
+            5
+        );
+        s.write(&admin, "admin/security", policy(90)).unwrap();
+        let key = s
+            .write(&admin, "account/key/create", json!({"password":password}))
+            .unwrap();
+        s.write(
+            &admin,
+            "account/login-methods",
+            json!({"password":password,"methods":["key","password"]}),
+        )
+        .unwrap();
+        let mut other = HeaderMap::new();
+        other.insert("x-cn-real-ip", "192.0.2.8".parse().unwrap());
+        assert!(matches!(
+            s.credentials(&other, "unknown", "wrong", None),
+            Err(AppError::PasswordRetryCooldown { .. })
+        ));
+        assert!(matches!(
+            s.credentials(&other, "admin", password, None),
+            Err(AppError::PasswordRetryCooldown { .. })
+        ));
+        let state = Arc::new(Mutex::new(s));
+        let app = router(state.clone(), root.path().join("static"));
+        let post = |path: &str, body: Value| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/{path}"))
+                    .header("content-type", "application/json")
+                    .header("x-cloudnotes", "1")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        // An independent address can start the key step, then submit the wrong password.
+        let first = post("login", json!({"key":key["key"]})).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let step: Value =
+            serde_json::from_slice(&axum::body::to_bytes(first.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(step["next_method"], "password");
+        let verify = |pw: &str| json!({"challenge":step["challenge"],"password":pw});
+        for (path, body) in [
+            ("login/verify", verify("wrong")),
+            ("login", json!({"username":"admin","password":password})),
+            ("login/verify", verify(password)),
+        ] {
+            let response = post(path, body).await.unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            let left: u64 = response.headers()[header::RETRY_AFTER]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((1..=90).contains(&left));
+            let error: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                error,
+                json!({"code":"PasswordRetryCooldown","detail":{"retry_after_sec":left}})
+            );
+        }
+        state
+            .lock()
+            .await
+            .write(&admin, "admin/security", policy(0))
+            .unwrap();
+        let success = post("login/verify", verify(password)).await.unwrap();
+        assert_eq!(success.status(), StatusCode::OK);
+        assert!(success.headers().contains_key(header::SET_COOKIE));
     }
 
     #[tokio::test]

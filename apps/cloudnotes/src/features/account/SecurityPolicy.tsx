@@ -4,6 +4,7 @@ import { CurrentPassword, hint, row, section, useAction, useResource } from "./s
 
 interface Policy {
   password_limit: number;
+  password_retry_seconds?: number;
   totp_limit: number;
   recovery_limit: number;
   lock_minutes: number;
@@ -31,6 +32,8 @@ export function SecurityPolicy() {
           void run(async () => {
             const result = await webPost<Policy>("admin/security", {
               password_limit: Number(data.get("password_limit")),
+              password_retry_seconds: data.has("password_retry_seconds")
+                ? Number(data.get("password_retry_seconds")) : undefined,
               totp_limit: Number(data.get("totp_limit")),
               recovery_limit: Number(data.get("recovery_limit")),
               lock_minutes: Number(data.get("lock_minutes")),
@@ -50,6 +53,11 @@ export function SecurityPolicy() {
             <Input type="number" label="封禁时长（分钟）" name="lock_minutes" min={1} max={1440}
               step={1} required defaultValue={policy.data.lock_minutes} hint="1 至 1440 分钟" />
           </div>
+          {policy.data.password_retry_seconds == null
+            ? <p className={hint}>升级服务器后可设置密码错误后的重试等待时间。</p>
+            : <Input type="number" label="密码错误后等待时间（秒）" name="password_retry_seconds"
+                min={0} max={3600} step={1} required defaultValue={policy.data.password_retry_seconds}
+                hint="可设 0 至 3600 秒，0 表示关闭。密码登录失败后，同一 IP 需等待指定秒数才能再次提交密码。等待期间可用其他已启用的方式登录。" />}
           <CurrentPassword />
           <Button type="submit" variant="primary" loading={busy} disabled={policy.loading}>保存封禁策略</Button>
         </form>

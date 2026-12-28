@@ -3,7 +3,29 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { LoginForm } from "./ServerLogin";
 
 describe("server login", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("resumes a password wait after navigation and ignores stale or invalid deadlines", () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    vi.stubGlobal("window", { isSecureContext: true });
+    const getItem = vi.fn().mockReturnValue(String(now + 4500));
+    vi.stubGlobal("sessionStorage", { getItem });
+    const render = () => renderToStaticMarkup(<LoginForm onLogin={vi.fn()} initialError="" />);
+    expect(render()).toContain("5 秒后可再次提交密码");
+    expect(getItem).toHaveBeenCalledWith("cloudnotes.passwordRetry:web");
+    vi.setSystemTime(now + 4000);
+    expect(render()).toContain("1 秒后可再次提交密码");
+    vi.setSystemTime(now + 4500);
+    expect(render()).not.toContain("再次提交密码");
+    getItem.mockReturnValue(String(now + 4_000_000));
+    expect(render()).not.toContain("再次提交密码");
+    getItem.mockImplementation(() => { throw new Error("Storage is disabled"); });
+    expect(render()).toContain("登录密码");
+  });
 
   it("offers three individual methods and keeps recovery separate from the first password step", () => {
     vi.stubGlobal("window", { isSecureContext: true });

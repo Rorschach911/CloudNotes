@@ -237,6 +237,22 @@ describe("Web client", () => {
     }));
   });
 
+  it("passes a password retry delay to either login step without treating it as an IP ban", async () => {
+    setWebSession(null);
+    const delay = { code: "PasswordRetryCooldown", detail: { retry_after_sec: 5 } };
+    const first = { username: "alice", password: "wrong", captcha_id: "abc", answer: "12" };
+    const second = { challenge: "pending", password: "wrong" };
+    for (const input of [first, second]) {
+      http.mockResolvedValueOnce(Response.json(delay, { status: 429 }));
+      await expect(loginWeb(input)).rejects.toEqual(delay);
+    }
+    for (const retry_after_sec of [0, -1, 1.5, 3601, "1", null]) {
+      http.mockResolvedValueOnce(Response.json({ ...delay, detail: { retry_after_sec } }, { status: 429 }));
+      await expect(loginWeb(first)).rejects.toThrow("请稍后重试");
+    }
+    expect(http.mock.calls.map(([url]) => url)).not.toContain("/api/session");
+  });
+
   it("reports the shared IP cooldown without treating recovery failures as session expiry", async () => {
     const expired = vi.fn();
     window.addEventListener(SESSION_ENDED, expired);

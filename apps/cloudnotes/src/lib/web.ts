@@ -197,6 +197,10 @@ async function webRequest<T>(path: string, method: "GET" | "POST", body?: unknow
       window.dispatchEvent(new Event(error.detail.mode === "quick" ? VAULT_QUICK_LOCKED : VAULT_LOCKED));
     }
     if (response.status === 429) {
+      if ((path === "login" || path === "login/verify") && error?.code === "PasswordRetryCooldown") {
+        const seconds = error.detail?.retry_after_sec;
+        if (Number.isInteger(seconds) && seconds > 0 && seconds <= 3600) throw error;
+      }
       if (!authenticated && error?.code === "LockoutCooldown") {
         const seconds = error.detail.retry_after_sec;
         const wait = seconds >= 60 ? `${Math.ceil(seconds / 60)} 分钟` : `${seconds} 秒`;

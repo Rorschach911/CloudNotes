@@ -27,6 +27,28 @@ class ClientTests(unittest.TestCase):
         self.client = cli.Client("https://notes.example.org")
         self.client.api = Mock()
 
+    def test_login_retry_after_reports_seconds_without_resubmitting(self):
+        for path, delay, expected in [
+            ("login", "7", "请在 7 秒后重试。"),
+            ("login/verify", "1800", "请在 1800 秒后重试。"),
+            ("login", None, "尝试次数过多，请稍后再试。"),
+            ("login", "0", "尝试次数过多，请稍后再试。"),
+            ("login/verify", "-1", "尝试次数过多，请稍后再试。"),
+            ("login", "2\x1b[1m", "尝试次数过多，请稍后再试。"),
+            ("account/password", "7", "尝试次数过多，请稍后再试。"),
+        ]:
+            with self.subTest(path=path, delay=delay), patch.object(cli, "HTTPSConnection") as transport:
+                conn = transport.return_value
+                response = conn.getresponse.return_value.__enter__.return_value
+                response.status = 429
+                response.getheader.side_effect = {"Retry-After": delay}.get
+                with self.assertRaises(cli.ClientError) as caught:
+                    with self.client.request(path, {"password": "test"}):
+                        self.fail("Unexpected successful login")
+                self.assertEqual(str(caught.exception), f"HTTP 429  {expected}")
+                conn.request.assert_called_once()
+                conn.close.assert_called_once()
+
     def test_first_use_displays_the_kit_once_and_later_sessions_require_pin(self):
         words = [f"word{i:02}" for i in range(1, 25)]
         self.client.api.side_effect = [

@@ -218,12 +218,23 @@ describe("security events and administrator controls", () => {
   it("only allows managing ordinary users and loads the actual server limits", () => {
     resource.mockReturnValueOnce({ data: [admin, account, { ...admin, id: "other" }] });
     expect(render(<Users />, admin).match(/>管理</g)).toHaveLength(1);
-    resource.mockReturnValueOnce({ data: { password_limit: 8, totp_limit: 3, recovery_limit: 11, lock_minutes: 45 } });
+    resource.mockReturnValueOnce({ data: { password_limit: 8, totp_limit: 3, recovery_limit: 11, lock_minutes: 45, password_retry_seconds: 17 } });
     const policy = render(<SecurityPolicy />, admin);
     expect(policy).toMatch(/name="password_limit"[^>]*value="8"/);
     expect(policy).toMatch(/name="recovery_limit"[^>]*value="11"/);
     expect(policy).toMatch(/max="1440"[^>]*name="lock_minutes"[^>]*value="45"/);
+    expect(policy).toMatch(/min="0"[^>]*max="3600"[^>]*name="password_retry_seconds"[^>]*value="17"/);
     expect(policy).toContain('autoComplete="current-password"');
+  });
+
+  it("distinguishes a disabled password wait from a server without the setting", () => {
+    const limits = { password_limit: 8, totp_limit: 3, recovery_limit: 11, lock_minutes: 45 };
+    resource.mockReturnValueOnce({ data: { ...limits, password_retry_seconds: 0 } });
+    expect(render(<SecurityPolicy />, admin)).toMatch(/name="password_retry_seconds"[^>]*value="0"/);
+    resource.mockReturnValueOnce({ data: limits });
+    const legacy = render(<SecurityPolicy />, admin);
+    expect(legacy).not.toContain('name="password_retry_seconds"');
+    expect(legacy).toContain("升级服务器");
   });
 
   it("only displays unread alerts while unlocked and keeps the administrator view separate", () => {

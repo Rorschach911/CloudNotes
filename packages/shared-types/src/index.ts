@@ -16,6 +16,7 @@ export type AppError =
   | { code: "WorkspaceLocked"; detail: { workspace_id: string } }
   | { code: "InvalidCredentials"; detail: { remaining_attempts: number } }
   | { code: "LockoutCooldown"; detail: { retry_after_sec: number } }
+  | { code: "PasswordRetryCooldown"; detail: { retry_after_sec: number } }
   | { code: "PinDisabledRequireMaster" }
   | { code: "CryptoIntegrityFailed"; detail: string }
   | { code: "NotFound"; detail: string }

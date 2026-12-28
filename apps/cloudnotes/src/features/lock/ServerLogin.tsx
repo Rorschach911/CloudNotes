@@ -1,10 +1,11 @@
 import { Button, Input } from "@cloudnotes/ui";
 import { ArrowRight, Check, CircleCheck, FileKey, KeyRound, LockKeyhole, Smartphone, UserRound } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useEffect, useReducer, useRef, useState, type FormEvent } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { hint, useAction, useResource } from "@/features/account/shared";
 import { SwitchConnection } from "@/features/connection/ConnectionGate";
 import { remoteAddress } from "@/lib/connection";
+import { parseAppError } from "@/lib/ipc";
 import {
   loginWeb, readLoginKey, resetWebPassword, startPasswordReset, startRecoveryLogin,
   type LoginChallenge, type LoginMethod, type RecoveryChallenge, type WebSessionUser,
@@ -142,14 +143,50 @@ async function readProof(method: LoginMethod, form: FormData) {
   return { code: String(form.get("code") ?? "").trim() };
 }
 
+// Keep only a deadline for this tab and server. The server enforces the wait.
+function usePasswordRetry() {
+  const key = "cloudnotes.passwordRetry:" + (remoteAddress() ?? "web");
+  const [until, setUntil] = useState(() => {
+    try {
+      const saved = Number(sessionStorage.getItem(key));
+      if (saved > Date.now() && saved <= Date.now() + 3_600_000) return saved;
+    } catch { /* Storage may be disabled. */ }
+    return 0;
+  });
+  const [, tick] = useReducer((n: number) => n + 1, 0);
+  const remaining = Math.max(0, until - Date.now());
+  useEffect(() => {
+    if (!remaining) return;
+    const timer = window.setTimeout(tick, remaining % 1000 || 1000);
+    return () => window.clearTimeout(timer);
+  }, [remaining]);
+  function wait(seconds: number) {
+    const deadline = Date.now() + seconds * 1000;
+    setUntil(deadline);
+    try { sessionStorage.setItem(key, String(deadline)); } catch { /* In-memory timer still works. */ }
+  }
+  return { seconds: Math.ceil(remaining / 1000), wait, until };
+}
+
 function SignIn({ username, account, onLogin, navigate }: FormProps & { navigate: (page: Page) => void }) {
   const [method, setMethod] = useState<LoginMethod>("password");
-  const [pending, setPending] = useState<LoginChallenge>();
+  const [pending, setPending] = useState<LoginChallenge & { expiresAt: number }>();
   const [answer, setAnswer] = useState("");
   const { run, busy, notice, clearNotice } = useAction();
   const captcha = useResource<{ id: string; image: string }>("captcha");
   const needsCaptcha = !pending && method !== "key";
   const active = pending?.next_method ?? method;
+  const retry = usePasswordRetry();
+  const waiting = active === "password" && retry.seconds > 0;
+  const restart = !!pending && active === "password" && retry.until >= pending.expiresAt;
+  const submitLabel = restart ? "请返回登录" : pending ? "验证并登录" : "登录";
+
+  // Replace a two-minute captcha after a long wait without polling while idle.
+  const captchaTime = useRef(0);
+  useEffect(() => { captchaTime.current = Date.now(); }, [captcha.data]);
+  useEffect(() => {
+    if (needsCaptcha && !waiting && captcha.data && Date.now() - captchaTime.current >= 110_000) refresh();
+  }, [needsCaptcha, waiting, captcha.data]);
 
   function refresh() {
     setAnswer("");
@@ -167,18 +204,24 @@ function SignIn({ username, account, onLogin, navigate }: FormProps & { navigate
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (waiting || restart) return;
     const form = new FormData(event.currentTarget);
     void run(async () => {
       try {
         const result = await authenticate(form);
         if ("challenge" in result) {
           setAnswer("");
-          setPending(result);
+          setPending({ ...result, expiresAt: Date.now() + 180_000 });
         } else {
           onLogin(result);
         }
       } catch (error) {
         if (needsCaptcha) refresh();
+        const failure = parseAppError(error);
+        if (active === "password" && failure?.code === "PasswordRetryCooldown") {
+          retry.wait(failure.detail.retry_after_sec);
+          return;
+        }
         throw error;
       }
     });
@@ -201,10 +244,13 @@ function SignIn({ username, account, onLogin, navigate }: FormProps & { navigate
           {captcha.notice}
         </>}
         {notice}
+        {restart
+          ? <p role="alert" className={hint}>等待时间超过二次验证有效期，请返回登录并在等待结束后重新验证。</p>
+          : waiting && <p role="alert" className={hint}>密码验证未通过，请检查登录信息。</p>}
         <Button type="submit" variant="primary" size="lg" className="w-full" loading={busy}
-          disabled={needsCaptcha && (!username || !answer || !captcha.data)}
-          rightIcon={<ArrowRight size={16} />}>
-          {pending ? "验证并登录" : "登录"}
+          disabled={waiting || restart || (needsCaptcha && (!username || !answer || !captcha.data))}
+          rightIcon={!waiting && <ArrowRight size={16} />}>
+          {waiting ? `${retry.seconds} 秒后可再次提交密码` : submitLabel}
         </Button>
         {pending
           ? <Button variant="ghost" className="w-full" onClick={() => {

@@ -28,6 +28,9 @@ pub enum AppError {
     #[error("lockout cooldown active, retry after {retry_after_sec}s")]
     LockoutCooldown { retry_after_sec: u64 },
 
+    #[error("password login temporarily paused, retry after {retry_after_sec}s")]
+    PasswordRetryCooldown { retry_after_sec: u64 },
+
     #[error("PIN disabled after 10 consecutive failures; master password or recovery kit required")]
     PinDisabledRequireMaster,
 
