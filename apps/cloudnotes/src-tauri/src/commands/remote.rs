@@ -44,7 +44,7 @@ pub struct Reply {
     body: String,
 }
 
-fn origin(address: &str) -> Result<String> {
+fn origin(address: &str) -> Result<(String, bool)> {
     let input = address.trim();
     let bad = "请输入完整服务器地址，只包含协议、主机和可选端口。";
     let (_, host) = input.split_once("://").ok_or(bad)?;
@@ -80,7 +80,7 @@ fn origin(address: &str) -> Result<String> {
         }
         _ => return Err(bad.into()),
     }
-    Ok(url.origin().ascii_serialization())
+    Ok((url.origin().ascii_serialization(), private))
 }
 
 fn transport(err: reqwest::Error) -> String {
@@ -187,8 +187,15 @@ fn read_cookie(response: &Response, tls: bool) -> Result<Zeroizing<String>> {
 
 impl Endpoint {
     async fn probe(address: &str) -> Result<Self> {
-        let origin = origin(address)?;
-        let client = Client::builder()
+        Self::probe_with_builder(address, Client::builder()).await
+    }
+
+    async fn probe_with_builder(address: &str, builder: reqwest::ClientBuilder) -> Result<Self> {
+        let (origin, private) = origin(address)?;
+        // The native proxy resolver can ignore the OS bypass list. This client
+        // is scoped to one validated origin and never follows redirects.
+        let builder = if private { builder.no_proxy() } else { builder };
+        let client = builder
             .user_agent(format!(
                 "CloudNotes/{} ({})",
                 env!("CARGO_PKG_VERSION"),
@@ -207,7 +214,13 @@ impl Endpoint {
             .send()
             .await
             .map_err(transport)?;
-        if !probe.status().is_success() || !is_json(&probe) {
+        if !probe.status().is_success() {
+            return Err(format!(
+                "连接检测返回 HTTP {}，请检查服务器、端口或代理设置。",
+                probe.status().as_u16()
+            ));
+        }
+        if !is_json(&probe) {
             return Err(MISMATCH.into());
         }
         let value: serde_json::Value =
@@ -473,12 +486,20 @@ mod tests {
         for address in [
             "http://localhost:8080",
             "http://192.168.1.23:18080",
+            "https://192.168.1.23",
             "http://[::1]:8080",
+            "https://[fd00::1]",
             "http://100.64.10.9",
             "http://10.20.0.100",
-            "https://notes.example.org",
         ] {
-            assert_eq!(origin(&format!("{address}/")).unwrap(), address);
+            let (normalized, private) = origin(&format!("{address}/")).unwrap();
+            assert_eq!(normalized, address);
+            assert!(private);
+        }
+        for address in ["https://notes.example.org", "https://203.0.113.1"] {
+            let (normalized, private) = origin(&format!("{address}/")).unwrap();
+            assert_eq!(normalized, address);
+            assert!(!private);
         }
         for address in [
             "",
@@ -537,6 +558,67 @@ mod tests {
             assert!(check_api(path, true));
             assert!(!public_post(path));
         }
+    }
+
+    #[tokio::test]
+    async fn probe_reports_gateway_status_without_exposing_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            stream.read(&mut buf).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 7\r\n\r\nprivate")
+                .await
+                .unwrap();
+        });
+        let error = Endpoint::probe(&address).await.err().unwrap();
+        assert!(error.contains("HTTP 502"));
+        assert!(!error.contains("private"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_endpoint_bypasses_proxy_for_probe_and_subsequent_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        // A proxy receives an absolute URL. Serve the same 502 as a proxy that
+        // cannot reach the NAS, while serving direct requests normally.
+        let proxy = reqwest::Proxy::all(&address).unwrap();
+        let server = tokio::spawn(async move {
+            for path in ["captcha", "session"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut line = String::new();
+                tokio::io::AsyncBufReadExt::read_line(
+                    &mut tokio::io::BufReader::new(&mut stream),
+                    &mut line,
+                )
+                .await
+                .unwrap();
+                let (status, body) = if !line.starts_with(&format!("GET /api/{path} ")) {
+                    ("502 Bad Gateway", "{}")
+                } else if path == "captcha" {
+                    (
+                        "200 OK",
+                        r#"{"id":"test","image":"data:image/png;base64,iVBORw0KGgo="}"#,
+                    )
+                } else {
+                    ("401 Unauthorized", "{}")
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let endpoint = Endpoint::probe_with_builder(&address, Client::builder().proxy(proxy))
+            .await
+            .unwrap();
+        let reply = endpoint.request("session", None, None).await.unwrap();
+        assert_eq!(reply.status, 401);
+        server.await.unwrap();
     }
 
     #[tokio::test]

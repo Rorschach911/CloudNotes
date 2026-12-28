@@ -160,12 +160,13 @@ test("release preflight resolves an empty dispatch input using the same version 
   }
 });
 
-test("release upgrades 1001 and increments the last public code on subsequent builds", (t) => {
-  const latest = { ...releaseFlags, ANDROID_PREVIOUS_VERSION_CODE: "1001" };
-  assert.equal(releasePreflight(latest), 1002);
-  assert.equal(releasePreflight({ ...latest, ANDROID_PREVIOUS_VERSION_CODE: "1002" }), 1003);
-  assert.throws(() => releasePreflight({ ...latest, NEXT_CODE: "1001" }), /increase/);
-  assert.throws(() => releasePreflight({ ...latest, ANDROID_PREVIOUS_VERSION_CODE: "0", NEXT_CODE: "1001" }), /below/);
+test("release upgrades 1002 even if the previous version variable is stale", (t) => {
+  const latest = { ...releaseFlags, ANDROID_PREVIOUS_VERSION_CODE: "1002" };
+  assert.equal(releasePreflight(latest), 1003);
+  assert.equal(releasePreflight({ ...latest, ANDROID_PREVIOUS_VERSION_CODE: "1001" }), 1003);
+  assert.equal(releasePreflight({ ...latest, ANDROID_PREVIOUS_VERSION_CODE: "1003" }), 1004);
+  assert.throws(() => releasePreflight({ ...latest, NEXT_CODE: "1002" }), /increase/);
+  assert.throws(() => releasePreflight({ ...latest, ANDROID_PREVIOUS_VERSION_CODE: "1001", NEXT_CODE: "1002" }), /below/);
   const { root, opts, env } = setup(t, "release");
   for (const key of ["ANDROID_PREVIOUS_VERSION_CODE", "ANDROID_SIGNER_SHA256"]) {
     assert.throws(() => build(opts, { ...env, [key]: "" }, root, assert.fail), /upgrade checks/);

@@ -88,7 +88,7 @@ test("mobile initialization is repeatable and keeps cleartext restrictions", (t)
 });
 
 for (const sdk of [36, 37]) {
-  test("Tauri Android local network permission for targetSdk " + sdk, (t) => {
+  test("Tauri Android window insets, sharing and local network for targetSdk " + sdk, (t) => {
     const root = mkdtempSync(join(tmpdir(), "cloudnotes-network-test-"));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const main = join(root, "app/src/main");
@@ -99,13 +99,32 @@ for (const sdk of [36, 37]) {
     const manifest = join(main, "AndroidManifest.xml");
     const activity = join(packageDir, "MainActivity.kt");
     writeFileSync(join(root, "app/build.gradle.kts"), "android {\n  defaultConfig {\n    targetSdk = " + sdk + "\n  }\n}");
-    writeFileSync(manifest, '<manifest><application android:usesCleartextTraffic="${usesCleartextTraffic}"><activity android:name=".MainActivity"></activity></application></manifest>');
+    const softInput = sdk === 36 ? ' android:windowSoftInputMode="stateHidden|adjustPan"' : "";
+    writeFileSync(manifest, '<manifest><application android:usesCleartextTraffic="${usesCleartextTraffic}">' +
+      '<activity android:name=".OtherActivity" android:windowSoftInputMode="adjustPan"/>' +
+      '<activity android:name=".MainActivity"' + softInput + '></activity></application></manifest>');
     writeFileSync(activity, "package app.cloudnotes.desktop\nclass MainActivity : TauriActivity() {\n  override fun onCreate(savedInstanceState: Bundle?) {\n    enableEdgeToEdge()\n    super.onCreate(savedInstanceState)\n  }\n}");
     prepareAndroid(root, icons);
+    const original = [manifest, activity].map((file) => readFileSync(file, "utf8"));
     prepareAndroid(root, icons);
     const xml = readFileSync(manifest, "utf8");
     const kt = readFileSync(activity, "utf8");
+    assert.deepEqual([xml, kt], original);
     assert.match(kt, /enableEdgeToEdge\(\)/);
+    assert.equal((kt.match(/override fun onWebViewCreate/g) ?? []).length, 1);
+    assert.equal((kt.match(/app\.cloudnotes\.mobile\.layout\.SafeArea\.bind\(this\)/g) ?? []).length, 1);
+    assert.match(xml, /android:name="\.OtherActivity" android:windowSoftInputMode="adjustPan"/);
+    const launcher = xml.match(/<activity\b[^>]*android:name="\.MainActivity"[^>]*>/)[0];
+    assert.equal((launcher.match(/windowSoftInputMode=/g) ?? []).length, 1);
+    assert.ok(launcher.includes('android:windowSoftInputMode="' + (sdk === 36 ? 'stateHidden|' : '') + 'adjustResize"'));
+    const layout = readFileSync(join(main, "java/app/cloudnotes/mobile/layout/SafeArea.kt"), "utf8");
+    assert.match(layout, /android\.R\.id\.content/);
+    assert.match(layout, /setOnApplyWindowInsetsListener/);
+    for (const type of ["systemBars", "displayCutout", "mandatorySystemGestures", "ime"]) {
+      assert.ok(layout.includes("Type." + type + "()"));
+    }
+    assert.match(layout, /setPadding\(safe\.left, safe\.top, safe\.right, safe\.bottom\)/);
+    assert.match(layout, /WindowInsetsCompat.CONSUMED/);
     assert.match(xml, /android:usesCleartextTraffic="\$\{usesCleartextTraffic\}"/);
     assert.equal((xml.match(/ACCESS_LOCAL_NETWORK/g) ?? []).length, sdk === 37 ? 1 : 0);
     assert.equal((kt.match(/cloudNotesNetwork\.bind/g) ?? []).length, sdk === 37 ? 1 : 0);

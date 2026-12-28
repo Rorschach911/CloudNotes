@@ -16,6 +16,38 @@ const run = (...args) => {
   if (result.status !== 0) throw new Error("Tauri " + args[0] + " failed");
 };
 
+function mainActivity(main) {
+  const paths = readdirSync(main, { recursive: true }).filter((name) => /(^|[\\/])MainActivity\.kt$/.test(name));
+  if (paths.length !== 1) throw new Error("Expected one generated MainActivity.kt");
+  return join(main, paths[0]);
+}
+
+function installSafeArea(main, xml) {
+  if (!/<activity\b/.test(xml)) return xml;
+  const path = mainActivity(main);
+  const activity = readFileSync(path, "utf8");
+  const hook = "super.onWebViewCreate(webView)";
+  const bind = "app.cloudnotes.mobile.layout.SafeArea.bind(this)";
+  if (!activity.includes(hook)) throw new Error("Missing WebView hook for Android window insets");
+  if (!activity.includes(bind)) writeFileSync(path, activity.replace(hook, hook + "\n    " + bind));
+  const layout = join(main, "java/app/cloudnotes/mobile/layout");
+  mkdirSync(layout, { recursive: true });
+  cpSync(join(dirname(script), "android/SafeArea.kt"), join(layout, "SafeArea.kt"));
+
+  // adjustResize lets older Android versions report keyboard insets. Keep
+  // the activity's initial keyboard visibility and leave other activities alone.
+  const launcher = /<activity\b[^>]*android:name="(?:app\.cloudnotes\.desktop)?\.MainActivity"[^>]*>/;
+  if (!launcher.test(xml)) throw new Error("Missing launcher activity for Android window insets");
+  return xml.replace(launcher, (tag) => {
+    const mode = /android:windowSoftInputMode="([^"]*)"/;
+    if (!mode.test(tag)) return tag.replace("<activity", '<activity android:windowSoftInputMode="adjustResize"');
+    return tag.replace(mode, (_, flags) => {
+      const state = flags.split("|").map((flag) => flag.trim()).filter((flag) => flag && !flag.startsWith("adjust"));
+      return 'android:windowSoftInputMode="' + [...state, "adjustResize"].join("|") + '"';
+    });
+  });
+}
+
 function installLocalNetwork(root, main, xml) {
   const gradle = join(root, "app/build.gradle.kts");
   if (!existsSync(gradle)) return xml;
@@ -24,9 +56,7 @@ function installLocalNetwork(root, main, xml) {
   const source = readFileSync(gradle, "utf8");
   const target = source.match(/^\s*targetSdk\s*=\s*(\d+)\b/m);
   if (!target || Number(target[1]) < 37) return xml;
-  const activities = readdirSync(main, { recursive: true }).filter((name) => /(^|[\\/])MainActivity\.kt$/.test(name));
-  if (activities.length !== 1) throw new Error("Expected one generated MainActivity.kt");
-  const path = join(main, activities[0]);
+  const path = mainActivity(main);
   const activity = readFileSync(path, "utf8");
   const declaration = /class\s+MainActivity\s*:\s*TauriActivity\(\)\s*\{/;
   if (!activity.includes("cloudNotesNetwork.bind(webView)")) {
@@ -62,9 +92,7 @@ if (System.getenv("CLOUDNOTES_TEST_APK") == "1") {
 `);
   }
   if (!/<activity\b/.test(xml)) return xml;
-  const paths = readdirSync(main, { recursive: true }).filter((name) => /(^|[\\/])MainActivity\.kt$/.test(name));
-  if (paths.length !== 1) throw new Error("Expected one generated MainActivity.kt");
-  const path = join(main, paths[0]);
+  const path = mainActivity(main);
   const activity = readFileSync(path, "utf8");
   if (!activity.includes("cloudNotesShare.bind(webView)")) {
     const declaration = /class\s+MainActivity\s*:\s*TauriActivity\(\)\s*\{/;
@@ -142,7 +170,9 @@ export function prepareAndroid(root, icons) {
   xml = /android:allowBackup=/.test(xml)
     ? xml.replace(/android:allowBackup="[^"]*"/, 'android:allowBackup="false"')
     : xml.replace(/<application\b/, '<application android:allowBackup="false"');
-  writeFileSync(manifest, installCapture(root, main, installLocalNetwork(root, main, xml)));
+  xml = installLocalNetwork(root, main, xml);
+  xml = installCapture(root, main, xml);
+  writeFileSync(manifest, installSafeArea(main, xml));
   const security = join(main, "java/app/cloudnotes/mobile/security");
   mkdirSync(security, { recursive: true });
   cpSync(join(dirname(script), "android/CloudNotesCredentials.java"), join(security, "CloudNotesCredentials.java"));
