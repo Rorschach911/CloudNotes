@@ -35,7 +35,9 @@ jobs:
       - name: Build the unsigned Windows x64 preview
         shell: pwsh
         run: |
-          pnpm tauri:build --ci --bundles nsis -- --locked
+          Push-Location apps/cloudnotes
+          node node_modules/@tauri-apps/cli/tauri.js build --ci --bundles nsis '--' --locked
+          Pop-Location
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installer = @(Get-Item target/release/bundle/nsis/*x64*-setup.exe)
           if ($installer.Count -ne 1) { throw 'Expected one Windows x64 installer' }
