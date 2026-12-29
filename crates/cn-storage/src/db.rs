@@ -294,6 +294,9 @@ fn configure_sqlcipher_connection(conn: &Connection, db_key_hex: &str) -> AppRes
             ))
         })?;
 
+    // Host policy must never travel with a synced workspace or an exported vault.
+    conn.execute_batch("CREATE TEMP TABLE snapshot_policy (keep INTEGER NOT NULL)")
+        .map_err(map_sql_err)?;
     Ok(())
 }
 
@@ -475,6 +478,9 @@ impl VaultDb {
                 .map_err(|e| AppError::StorageError(format!("backup step failed: {e}")))?;
         }
 
+        // The replica cursor and receipt log are bound to the original
+        // endpoint. Portable vaults must keep their strict schema allowlist.
+        crate::replica::strip_state(&dst_conn)?;
         Ok(())
     }
 

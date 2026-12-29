@@ -15,9 +15,9 @@ The macOS, Windows, iOS and Android clients share a startup screen. The browser 
 
 | | Local vault | Server connection |
 |---|---|---|
-| Where notes live | On this device | In your account on the server |
-| How to open them | Unlock with the local vault credentials | Sign in, then unlock the server vault |
-| Offline editing | Available | Requires a connection |
+| Where notes live | On this device | On your server, with an encrypted per-device copy of ordinary workspaces |
+| How to open them | Unlock with the local vault credentials | Sign in to open the server vault |
+| Offline editing | Available | Available in native clients after the first sync. Browsers require a connection |
 | Other devices | Optional encrypted WebDAV or S3 sync | Open the same server and sign in with the same account |
 | Backup | Export the workspace | Personal exports and administrator-managed site backups |
 
@@ -26,7 +26,9 @@ The macOS, Windows, iOS and Android clients share a startup screen. The browser 
   <img src="docs/images/mobile.png" alt="The field journal in the narrow-screen editor" width="23%" />
 </div>
 
-Select **本地使用** to create or unlock a local vault. Select **连接服务器** to enter a server address like `https://notes.example.org`. Test the connection, then sign in. You can save several addresses and choose whether to reconnect at launch. The app keeps the server session in memory. The next sign-in may still require your password and second factor.
+Select **本地使用** to create or unlock a local vault. Select **连接服务器** to enter a server address like `https://notes.example.org`. Test the connection, then sign in. You can save several addresses and choose whether to reconnect at launch. Over HTTPS or loopback, the native app automatically downloads ordinary workspaces, history and attachments. Wait for the first sync to finish. Set a device PIN under **离线同步** to reopen the encrypted cache after restarting without a network connection. Independently protected workspaces require an online unlock.
+
+Edits are saved locally and sent in batches when the connection returns. The native client encrypts the session credential with the device cache. If the session expires or the server locks it, sign back in to the same account to resume syncing. Signing out of an unlocked cache removes it and is blocked while edits are pending. See the [offline guide](docs/Reliability.md#服务器离线模式) for recovery and conflict handling.
 
 Use **切换模式或服务器** on the lock screen or in Settings to switch. The two vaults stay separate. Switching does not copy, merge or upload local notes. WebDAV and S3 are storage options for local sync, with a different protocol from the CloudNotes server.
 
@@ -38,6 +40,8 @@ New vaults include three editable guides. Start a travel journal, press `/` to a
 - Use database views to track structured information. Export documents or save an encrypted workspace archive.
 - Insert an image inline or attach the original file. Uploaded videos stay as attachments. Supported video links play in the note when the provider and network allow it.
 - Pick a light, reading, dark or Misty Aurora theme, or follow the device appearance.
+
+Open **检查器 → 信息 → 历史版本** to compare or restore document content. The trash keeps deleted pages for 30 days. Permanent deletion removes the page and its history. Locked workspaces catch up on expiry when reopened. Server administrators can [set a per-document limit](docs/Docker.md#版本留存与回收站) of 1–1000 versions under **账号管理 → 版本留存**.
 
 ## Run your own server
 
@@ -69,7 +73,7 @@ docker compose ps
 | Initial administrator | Account creation and suspension, quotas, login resets, device revocation across accounts, and encrypted site backups |
 | Docker host operator | Network exposure, image selection, installation key, data mounts and offline restore |
 
-Server accounts support a password, Authenticator and a portable login key. Choose one or require two together. Each session also needs the vault PIN. Local mode uses the PIN alone. New passwords require at least 12 characters and three of uppercase letters, lowercase letters, digits and punctuation. Existing vaults require one-time migration with the old master password or the full recovery kit. See [account security](docs/Docker.md#账号管理) and [email setup](docs/Email.md). Keep recovery words and the server installation key separately from backups. A recovery phrase cannot reconstruct missing files.
+Server accounts support a password, Authenticator and a portable login key. Choose one or require two together. Completing sign-in opens the vault. Enter your PIN after a manual or idle lock, recovery sign-in, credential reset or the first upgrade of an existing PIN vault. The server stores an encrypted unlock credential. Anyone with the installation key and complete server data can access standard workspaces. Local mode uses the PIN alone. New passwords require at least 12 characters and three of uppercase letters, lowercase letters, digits and punctuation. Existing vaults require one-time migration with the old master password or the full recovery kit. See [account security](docs/Docker.md#账号管理) and [email setup](docs/Email.md). Keep recovery words and the server installation key separately from backups. A recovery phrase cannot reconstruct missing files.
 
 Admins can schedule daily encrypted backups and retain up to 90 copies. Move copies off the host and verify a restore in an empty directory before relying on them.
 

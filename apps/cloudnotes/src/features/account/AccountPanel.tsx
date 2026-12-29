@@ -2,6 +2,7 @@ import { Tabs } from "@cloudnotes/ui";
 import { useEffect, useReducer, useState } from "react";
 import { Devices, Users } from "./Administration";
 import { ServerBackups } from "./Backups";
+import { HistorySettings } from "./HistorySettings";
 import { LoginKey } from "./LoginKey";
 import { LoginMethods } from "./LoginMethods";
 import { scheduleExpiry } from "./mcpOptions";
@@ -48,6 +49,7 @@ export function AccountPanel() {
             { key: "users", label: "用户管理" },
             { key: "policy", label: "封禁策略" },
             { key: "smtp", label: "邮件服务" },
+            { key: "history", label: "版本留存" },
             { key: "backups", label: "服务器备份" },
           ] : []),
         ]} />
@@ -59,6 +61,7 @@ export function AccountPanel() {
       {user.admin && tab === "users" && <Users />}
       {user.admin && tab === "policy" && <SecurityPolicy />}
       {user.admin && tab === "smtp" && <SmtpSettings />}
+      {user.admin && tab === "history" && <HistorySettings />}
       {user.admin && tab === "backups" && <ServerBackups />}
     </div>
   );

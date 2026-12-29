@@ -1,4 +1,4 @@
-//! All public sign-in paths use the same IP ban and issue a locked session.
+//! All public sign-in paths use the same IP ban.
 //! Account policy is authoritative even if a client submits fewer factors.
 use super::*;
 use rand::{rngs::OsRng, seq::index};
@@ -192,10 +192,13 @@ impl Server {
         if wants("totp") {
             self.audit.success(h, Kind::Totp)?;
         }
-        let event = if wants("totp") {
-            "Authenticator 登录"
-        } else {
-            "账号登录"
+        let event = match (wants("password"), wants("totp"), wants("key")) {
+            (true, true, _) => "密码 + Authenticator 登录",
+            (true, _, true) => "密码 + 密钥登录",
+            (_, true, true) => "Authenticator + 密钥登录",
+            (_, true, _) => "Authenticator 登录",
+            (_, _, true) => "密钥登录",
+            _ => "密码登录",
         };
         self.finish_login(h, &user, event, false)
     }
@@ -207,15 +210,36 @@ impl Server {
         event: &str,
         recovery: bool,
     ) -> AppResult<SignIn> {
+        // Only the login that verified every factor gets a fresh open core.
+        // Polls and cached cookies can never re-open a locked session.
+        let mut opened = None;
+        if !recovery && !user.must_change {
+            if let Some(envelope) = &user.login_envelope {
+                let core = self.accounts.core(&user.id)?;
+                if let Some(limit) = self.backups.snapshot_limit() {
+                    core.set_snapshot_limit(limit)?;
+                }
+                match core.unlock_after_account_login(&user.id, envelope) {
+                    Ok(()) => opened = Some(core),
+                    Err(AppError::LockoutCooldown { .. }) => (),
+                    Err(_) => {
+                        // A stale envelope after an interrupted PIN change
+                        // will be refreshed on the next successful unlock.
+                        let mut stale = user.clone();
+                        stale.login_envelope = None;
+                        self.accounts.save(stale)?;
+                    }
+                }
+            }
+        }
         self.audit.login(h, user, event, recovery)?;
         let (token, mut info) = self.issue(h, &user.id)?;
+        let session = self.sessions.get_mut(token.as_ref().unwrap()).unwrap();
+        session.core = opened;
         if recovery {
             // This session still has to unlock with the PIN. Never clear a
             // temporary-password requirement for other sessions.
-            self.sessions
-                .get_mut(token.as_ref().unwrap())
-                .unwrap()
-                .recovered = true;
+            session.recovered = true;
             info["must_change"] = json!(false);
         }
         Ok((token, info))

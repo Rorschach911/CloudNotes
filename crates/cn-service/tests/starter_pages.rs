@@ -146,3 +146,37 @@ fn upgrade_preserves_user_content_and_retries_a_failed_install_atomically() {
     assert_eq!(upgraded[2].title, docs[2].title);
     assert_eq!(first.get_page_tree(&ws).unwrap()[2].id, upgraded[2].id);
 }
+
+#[test]
+fn trash_maintenance_leaves_locked_vaults_closed_and_catches_up_on_open() {
+    let root = tempfile::tempdir().unwrap();
+    let core = open(root.path(), Arc::new(MemoryKeyringStore::new()));
+    let ws = initialize(&core);
+    let pages = core.get_page_tree(&ws).unwrap();
+    for page in &pages[..2] {
+        core.create_page_snapshot(&ws, &page.id, None).unwrap();
+        core.trash_page(&ws, &page.id).unwrap();
+    }
+    let db = core.get_or_open_db(&ws).unwrap().0;
+    db.with_conn(|conn| {
+        conn.execute("UPDATE pages SET deleted_at=1 WHERE id=?1", [&pages[0].id]).unwrap();
+        Ok(())
+    }).unwrap();
+    drop(db);
+    core.lock_client(true, "test");
+    core.sweep_trash_if_due();
+    assert_eq!(core.open_db_count(), 0);
+
+    core.unlock_with_password(PASSWORD).unwrap();
+    let db = core.get_or_open_db(&ws).unwrap().0;
+    assert!(db.list_page_snapshots(&pages[0].id).unwrap().is_empty());
+    assert!(core.restore_page(&ws, &pages[0].id).is_err());
+    assert_eq!(db.list_page_snapshots(&pages[1].id).unwrap().len(), 1);
+    db.with_conn(|conn| {
+        conn.execute("UPDATE pages SET deleted_at=1 WHERE id=?1", [&pages[1].id]).unwrap();
+        Ok(())
+    }).unwrap();
+    core.sweep_trash_if_due();
+    assert!(db.list_trash().unwrap().is_empty());
+    assert!(db.list_page_snapshots(&pages[1].id).unwrap().is_empty());
+}

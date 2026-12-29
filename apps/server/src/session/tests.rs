@@ -149,6 +149,98 @@ fn init() -> Value {
 }
 
 #[test]
+fn fresh_login_opens_the_vault_but_never_reopens_locked_sessions() {
+    let tmp = tempdir().unwrap();
+    let mut s = Server::open(tmp.path(), KEY, Some(PASSWORD), true).unwrap();
+    let original = signin(&mut s, "admin", PASSWORD);
+    s.command(&original, "init_pin_security", init()).unwrap();
+    // Simulate an existing installation without an account login wrapper.
+    let mut owner = s.user(&original).unwrap().clone();
+    owner.login_envelope = None;
+    s.accounts.save(owner).unwrap();
+    let old = signin(&mut s, "admin", PASSWORD);
+    assert!(s.require_unlocked(&old).is_err());
+    s.command(&old, "unlock_with_pin", json!({"pin": PIN}))
+        .unwrap();
+    drop(s);
+
+    let mut s = Server::open(tmp.path(), KEY, None, true).unwrap();
+    let first = signin(&mut s, "admin", PASSWORD);
+    s.require_unlocked(&first).unwrap();
+    assert!(s.command(&first, "list_workspaces", json!({})).is_ok());
+    let info = s.read(&first, "session").unwrap();
+    assert!(info.get("login_envelope").is_none());
+    assert!(s
+        .command(&first, "unlock_after_account_login", json!({}))
+        .is_err());
+    s.command(&first, "lock_client", json!({"deep":true}))
+        .unwrap();
+    let second = signin(&mut s, "admin", PASSWORD);
+    s.require_unlocked(&second).unwrap();
+    assert!(s.require_unlocked(&first).is_err());
+    let idle = s
+        .core(&second, false)
+        .unwrap()
+        .get_security_status()
+        .policy
+        .auto_lock_idle_secs;
+    assert!(idle > 0);
+    s.sessions.get_mut(&second).unwrap().active -= Duration::from_secs(idle + 1);
+    s.expire();
+    assert!(s.require_unlocked(&second).is_err());
+    assert!(s.command(&second, "list_workspaces", json!({})).is_err());
+    s.command(&second, "unlock_with_pin", json!({"pin": PIN}))
+        .unwrap();
+    s.require_unlocked(&second).unwrap();
+    assert!(s.require_unlocked(&first).is_err());
+
+    let mut user = s.user(&second).unwrap().clone();
+    user.change_password("Temporary-Pass-83", true).unwrap();
+    assert!(user.login_envelope.is_none());
+}
+
+#[test]
+fn authenticator_only_and_two_factor_login_open_after_final_verification() {
+    let tmp = tempdir().unwrap();
+    let mut s = Server::open(tmp.path(), KEY, Some(PASSWORD), true).unwrap();
+    let token = signin(&mut s, "admin", PASSWORD);
+    s.command(&token, "init_pin_security", init()).unwrap();
+    let (secret, uri) = cn_core::new_totp("admin").unwrap();
+    let app = TOTP::from_url(&uri).unwrap();
+    let now = now_ms() as u64 / 1000;
+    let (factor, _) = Factor::bind(secret, &app.generate(now - 30)).unwrap();
+    let mut user = s.user(&token).unwrap().clone();
+    user.factor = Some(factor);
+    s.accounts.save(user).unwrap();
+    let h = HeaderMap::new();
+    let (pending, step) = s.credentials(&h, "admin", PASSWORD, None).unwrap();
+    assert!(pending.is_none());
+    let (cookie, _) = s
+        .verify(
+            &h,
+            Verify {
+                challenge: step["challenge"].as_str().unwrap().into(),
+                code: app.generate(now),
+                ..Verify::default()
+            },
+        )
+        .unwrap();
+    s.require_unlocked(&cookie.unwrap()).unwrap();
+    let mut user = s.user(&token).unwrap().clone();
+    user.login_methods = vec!["totp".into()];
+    s.accounts.save(user).unwrap();
+    let (cookie, _) = s
+        .credentials(&h, "admin", "", Some(app.generate(now + 30)))
+        .unwrap();
+    let token = cookie.unwrap();
+    s.require_unlocked(&token).unwrap();
+    let log = s.read(&token, "account/security").unwrap();
+    assert_eq!(log["events"][0]["event"], "Authenticator 登录");
+    assert_eq!(log["events"][0]["login"], true);
+    assert_eq!(log["events"][1]["event"], "密码 + Authenticator 登录");
+}
+
+#[test]
 fn transfer_upload_is_session_scoped_and_never_accepts_a_server_path() {
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
     let tmp = tempdir().unwrap();
@@ -160,6 +252,8 @@ fn transfer_upload_is_session_scoped_and_never_accepts_a_server_path() {
     let code = server.core(&token, true).unwrap().export_transfer(ws, &file).unwrap();
     let request = json!({"input":{"code":code, "bytes_base64":BASE64.encode(fs::read(&file).unwrap())}});
     let second = signin(&mut server, "admin", PASSWORD);
+    server.require_unlocked(&second).unwrap();
+    server.command(&second, "lock_client", json!({"deep":true})).unwrap();
     assert!(server.command(&second, "import_transfer", request.clone()).is_err());
     let mut wrong = request.clone();
     wrong["input"]["source_path"] = json!(file);
@@ -220,6 +314,8 @@ fn migrate_legacy_vault_isolate_accounts_revoke_devices_and_restore() {
         .to_string()
         .contains("Owner note"));
     let other = signin(&mut s, "admin", PASSWORD);
+    s.require_unlocked(&other).unwrap();
+    s.command(&other, "lock_client", json!({"deep":true})).unwrap();
     assert!(s.command(&other, "get_page_tree", tree.clone()).is_err());
     assert_eq!(s.read(&a, "devices").unwrap().as_array().unwrap().len(), 2);
     let id = s.sessions[&other].id.clone();
@@ -516,4 +612,209 @@ async fn personal_mcp_is_scoped_read_only_and_revocable() {
     assert!(s.write(&user, "account/mcp/enable", input).is_err());
     s.write(&user, "account/mcp/revoke", json!({})).unwrap();
     assert_eq!(s.mcp(&key, list).status(), 401);
+}
+
+#[test]
+fn history_policy_requires_admin_password_persists_and_applies_to_live_workspaces() {
+    let tmp = tempdir().unwrap();
+    let mut s = Server::open(tmp.path(), KEY, Some(PASSWORD), true).unwrap();
+    let owner = signin(&mut s, "admin", PASSWORD);
+    let ws = s.command(&owner, "init_pin_security", init()).unwrap()["default_workspace_id"]
+        .as_str().unwrap().to_owned();
+    let core = s.core(&owner, false).unwrap();
+    let page = core.create_page(cn_core::CreatePageInput {
+        workspace_id: ws.clone(), parent_id: None, after_page_id: None,
+        node_type: cn_core::NodeType::Document, title: "History".into(),
+        icon: None, template_id: None, is_template: None,
+    }).unwrap();
+    for _ in 0..3 {
+        core.create_page_snapshot(&ws, &page.id, None).unwrap();
+    }
+    let path = "admin/history";
+    assert_eq!(s.read(&owner, path).unwrap()["limit"], Value::Null);
+    assert!(s.write(&owner, path, json!({"limit":1,"password":"wrong"})).is_err());
+    for invalid in [0, 1001] {
+        assert!(s.write(&owner, path, json!({"limit":invalid,"password":PASSWORD})).is_err());
+    }
+    let body = json!({"limit":2,"password":PASSWORD});
+    s.write(&owner, path, body.clone()).unwrap();
+    assert_eq!(s.core(&owner, false).unwrap().list_page_snapshots(&ws, &page.id).unwrap().len(), 2);
+    s.write(&owner, "admin/users/create", json!({"username":"Reader","password":PASSWORD,"quota_mb":0})).unwrap();
+    let user = signin(&mut s, "Reader", PASSWORD);
+    s.write(&user, "account/password", json!({"password":PASSWORD,"new_password":"Example-Reader-01"})).unwrap();
+    assert!(s.read(&user, path).is_err());
+    assert!(s.write(&user, path, json!({"limit":1,"password":"Example-Reader-01"})).is_err());
+    drop(s);
+    let s = Server::open(tmp.path(), KEY, None, true).unwrap();
+    assert_eq!(s.backups.snapshot_limit(), Some(2));
+}
+
+#[test]
+fn offline_access_requires_unlocked_account_and_does_not_extend_idle_timeout() {
+    let tmp = tempdir().unwrap();
+    let mut s = Server::open(tmp.path(), KEY, Some(PASSWORD), true).unwrap();
+    let token = signin(&mut s, "admin", PASSWORD);
+    assert!(s.read(&token, "account/offline").is_err());
+    s.command(&token, "init_pin_security", init()).unwrap();
+    let start = s.sessions[&token].active;
+    let manifest = s.read(&token, "account/offline").unwrap();
+    assert_eq!(manifest["user"]["session_id"], s.sessions[&token].id);
+    assert!(manifest["user"].get("login_envelope").is_none());
+    let ws = &manifest["workspaces"][0];
+    assert_eq!(ws["local_path"], "");
+    assert_eq!(manifest["factor"].as_array().unwrap().len(), 32);
+    let history = json!({"workspaceId":ws["id"],"request":{"after":null,"upload":null}});
+    s.command(&token, "offline_history", history.clone())
+        .unwrap();
+    assert_eq!(start, s.sessions[&token].active);
+    s.command(&token, "lock_client", json!({"deep":true}))
+        .unwrap();
+    assert!(s.read(&token, "account/offline").is_err());
+    assert!(s.command(&token, "offline_history", history).is_err());
+    let next = signin(&mut s, "admin", PASSWORD);
+    let other = s.read(&next, "account/offline").unwrap();
+    assert_eq!(manifest["factor"], other["factor"]);
+    assert_ne!(
+        manifest["factor"],
+        json!(*s.accounts.offline_factor("different-user").unwrap())
+    );
+}
+
+#[test]
+fn offline_replica_roundtrip_same_account_after_session_expiry() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use cn_core::{CreatePageInput, HlcClock, NodeType};
+    use cn_storage::VaultDb;
+    let tmp = tempdir().unwrap();
+    let client = tempdir().unwrap();
+    let mut server = Server::open(tmp.path(), KEY, Some(PASSWORD), true).unwrap();
+    let token = signin(&mut server, "admin", PASSWORD);
+    let init = server.command(&token, "init_pin_security", init()).unwrap();
+    let ws = init["default_workspace_id"].as_str().unwrap();
+    let local = VaultDb::open(client.path().join("vault.db"), ws, &[82; 32]).unwrap();
+    let clock = HlcClock::new("local101");
+    let exchange = |s: &mut Server, token: &str, repeat: bool| {
+        for _ in 0..50 {
+            let req = local.replica_request().unwrap();
+            let args = json!({"workspaceId":ws,"request":req});
+            if repeat && !req.ops.is_empty() {
+                s.command(token, "offline_sync", args.clone()).unwrap();
+            }
+            let reply =
+                serde_json::from_value(s.command(token, "offline_sync", args).unwrap()).unwrap();
+            if !local.replica_accept(&req, &reply, &clock).unwrap() {
+                return;
+            }
+        }
+        panic!("initial pull did not converge");
+    };
+    let input = json!({"input":{"workspace_id":ws,"title":"Device tables","is_inline":false}});
+    let db = server.command(&token, "create_database", input).unwrap();
+    let database = &db["database"]["id"];
+    let input =
+        json!({"input":{"workspace_id":ws,"database_id":database,"title":"Before disconnect"}});
+    server
+        .command(&token, "create_database_row", input)
+        .unwrap();
+    let expected_table = server
+        .command(
+            &token,
+            "get_database",
+            json!({"workspaceId":ws,"databaseId":database}),
+        )
+        .unwrap();
+    let expected = server
+        .command(&token, "get_page_tree", json!({"workspaceId":ws}))
+        .unwrap();
+    let activity = server.sessions[&token].active;
+    exchange(&mut server, &token, false);
+    assert_eq!(activity, server.sessions[&token].active);
+    assert_eq!(json!(local.get_page_tree().unwrap()), expected);
+    assert_eq!(
+        json!(local.get_database(database.as_str().unwrap()).unwrap()),
+        expected_table
+    );
+    assert_eq!(local.count_unpushed_ops().unwrap(), 0);
+    server.logout(&token);
+    let page = local
+        .create_page(
+            &CreatePageInput {
+                workspace_id: ws.into(),
+                node_type: NodeType::Document,
+                title: "Offline changes".into(),
+                parent_id: None,
+                after_page_id: None,
+                template_id: None,
+                icon: None,
+                is_template: None,
+            },
+            &clock,
+        )
+        .unwrap();
+    let sample = b"file added while offline";
+    let cipher = cn_storage::CnCryptoBlobCipher::new(std::sync::Arc::new(
+        cn_crypto::VaultKeys::from_dek(&[19; 32]).unwrap(),
+    ));
+    let file = local
+        .ingest_attachment(
+            client.path(),
+            &cipher,
+            &page.id,
+            None,
+            "offline.bin",
+            None,
+            sample,
+            &clock,
+        )
+        .unwrap();
+    let req = local.replica_request().unwrap();
+    assert!(server
+        .command(
+            &token,
+            "offline_sync",
+            json!({"workspaceId":ws,"request":req})
+        )
+        .is_err());
+    assert!(local.count_unpushed_ops().unwrap() > 0);
+    let login = signin(&mut server, "admin", PASSWORD);
+    let upload = json!({"input":{"workspace_id":ws,"blob_id":file.blob_id,"bytes_base64":BASE64.encode(sample)}});
+    let read = json!({"input":{"workspace_id":ws,"blob_id":file.blob_id,"offset":0}});
+    let activity = server.sessions[&login].active;
+    server
+        .command(&login, "offline_blob_upload", upload)
+        .unwrap();
+    assert!(server
+        .command(&login, "offline_blob_read", read.clone())
+        .unwrap()
+        .is_null());
+    exchange(&mut server, &login, true);
+    let chunk = server
+        .command(&login, "offline_blob_read", read.clone())
+        .unwrap();
+    assert_eq!(chunk["bytes_base64"], BASE64.encode(sample));
+    assert_eq!(activity, server.sessions[&login].active);
+    assert_eq!(local.count_unpushed_ops().unwrap(), 0);
+    let args = json!({"workspaceId":ws,"pageId":page.id});
+    assert_eq!(
+        server
+            .command(&login, "get_page_blocks", args.clone())
+            .unwrap()["page"]["title"],
+        "Offline changes"
+    );
+    server.command(&login, "trash_page", args).unwrap();
+    exchange(&mut server, &login, false);
+    assert!(local.get_page_meta(&page.id).unwrap().is_deleted);
+    server
+        .command(
+            &login,
+            "purge_trash",
+            json!({"workspaceId":ws,"pageIds":[page.id]}),
+        )
+        .unwrap();
+    exchange(&mut server, &login, false);
+    assert!(server
+        .command(&login, "offline_blob_read", read)
+        .unwrap()
+        .is_null());
+    assert!(local.get_page_meta(&page.id).is_err());
 }

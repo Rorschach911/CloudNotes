@@ -1,4 +1,4 @@
-import { Badge, Button } from "@cloudnotes/ui";
+import { Badge, Button, Input } from "@cloudnotes/ui";
 import { useQuery } from "@tanstack/react-query";
 import { TriangleAlert } from "lucide-react";
 import { useState } from "react";
@@ -17,9 +17,22 @@ interface SecurityEvent {
   event: string;
   alert: boolean;
   success: boolean;
+  login?: boolean;
 }
 
 interface LogResponse { events: SecurityEvent[]; unread: number }
+
+export function filterSecurityLog(records: SecurityEvent[], query: string, result: string, warnings: boolean) {
+  const needle = query.trim().toLowerCase();
+  return records.filter((item) => {
+    if (warnings && !item.alert) return false;
+    if (result === "failed" && item.success) return false;
+    if (result === "login" && !item.login) return false;
+    if (result === "successful" && (!item.login || !item.success)) return false;
+    return !needle || [item.username, item.ip, item.device, item.event, formatDateTime(item.at)]
+      .some((value) => value?.toLowerCase().includes(needle));
+  });
+}
 
 function useSecurityLog(all: boolean, poll = false) {
   const { user } = useWebAccount();
@@ -61,14 +74,29 @@ export function SecurityLog() {
   const { user } = useWebAccount();
   const [all, setAll] = useState(false);
   const [warnings, setWarnings] = useState(false);
+  const [query, setQuery] = useState("");
+  const [result, setResult] = useState("all");
   const [limit, setLimit] = useState(20);
   const { log, events: records, unread, markRead, notice } = useSecurityLog(all);
-  const events = warnings ? records.filter((item) => item.alert) : records;
+  const events = filterSecurityLog(records, query, result, warnings);
+  const supportsLoginFilter = records.some((item) => item.login !== undefined);
   return (
     <section className={section}>
       <div className={row}>
         <h3 className="m-0 text-sm font-semibold">{all ? "全部用户" : "我的"}登录日志</h3>
         <Button size="sm" disabled={log.isFetching} onClick={() => void log.refetch()}>刷新</Button>
+      </div>
+      <div className="grid gap-2 sm:grid-cols-[1fr_auto]">
+        <Input type="search" aria-label="搜索登录日志" placeholder="账号、IP、设备、日期或事件"
+          value={query} onChange={(e) => { setQuery(e.target.value); setLimit(20); }} />
+        <select aria-label="筛选日志结果" value={result}
+          className="min-h-9 rounded-lg border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] px-2 text-sm"
+          onChange={(e) => { setResult(e.target.value); setLimit(20); }}>
+          <option value="all">全部事件</option>
+          {supportsLoginFilter && <option value="login">登录记录</option>}
+          {supportsLoginFilter && <option value="successful">登录成功</option>}
+          <option value="failed">验证失败</option>
+        </select>
       </div>
       <div className="flex flex-wrap gap-4 text-sm">
         <label className="flex items-center gap-2">
@@ -83,6 +111,7 @@ export function SecurityLog() {
             setLimit(20);
           }} />查看所有用户
         </label>}
+        {log.data && <span className={hint} role="status">共 {events.length} 条</span>}
       </div>
       {unread > 0 && <div className={row}>
         <Badge variant="warning">{unread} 条未读安全警告</Badge>
@@ -91,7 +120,7 @@ export function SecurityLog() {
       {notice}
       {log.isPending && <p role="status" className={hint}>正在加载登录日志…</p>}
       {log.error && <p role="alert" className="text-xs text-[var(--cn-danger)]">{formatAppError(log.error)}</p>}
-      {log.data && !events.length && <p className={hint}>{warnings ? "暂无安全警告。" : "暂无登录日志。"}</p>}
+      {log.data && !events.length && <p className={hint}>{records.length ? "没有符合筛选条件的记录。" : "暂无登录日志。"}</p>}
       <ol className="m-0 list-none p-0">
         {events.slice(0, limit).map((item) => <LogEntry key={item.id} item={item} />)}
       </ol>

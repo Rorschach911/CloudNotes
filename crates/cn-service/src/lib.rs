@@ -148,6 +148,8 @@ pub struct AppCoreService {
     cached_recovery_words: RwLock<Option<Zeroizing<String>>>,
     background_config: RwLock<BackgroundRunConfig>,
     backup_gate: Mutex<()>,
+    snapshot_limit: RwLock<Option<u16>>,
+    last_trash_sweep: Mutex<Option<std::time::Instant>>,
 }
 
 impl AppCoreService {
@@ -213,6 +215,8 @@ impl AppCoreService {
             cached_recovery_words: RwLock::new(None),
             background_config: RwLock::new(bg_cfg),
             backup_gate: Mutex::new(()),
+            snapshot_limit: RwLock::new(None),
+            last_trash_sweep: Mutex::new(None),
         })
     }
 
@@ -377,6 +381,10 @@ impl AppCoreService {
 
         let db_path = ws_dir.join("vault.db");
         let db = Arc::new(VaultDb::open(&db_path, workspace_id, &keys.db_key)?);
+        if let Some(limit) = *self.snapshot_limit.read() {
+            db.set_snapshot_limit(limit, true)?;
+        }
+        self.expire_trash(&db, &ws_dir)?;
         self.open_dbs
             .write()
             .insert(workspace_id.to_string(), Arc::clone(&db));
@@ -716,6 +724,9 @@ impl AppCoreService {
             icon: icon.clone(),
             accent_color: accent_color.clone(),
         };
+        if let Some(limit) = *self.snapshot_limit.read() {
+            db.set_snapshot_limit(limit, false)?;
+        }
         db.set_workspace_profile(&profile, &self.hlc_clock)?;
         self.open_dbs.write().insert(workspace_id.clone(), db);
 
@@ -872,8 +883,47 @@ impl AppCoreService {
         db.get_page_tree()
     }
 
+    /// Called under the server's single writer lock before dispatching a command.
+    pub fn set_snapshot_limit(&self, limit: u16) -> AppResult<()> {
+        let mut current = self.snapshot_limit.write();
+        if *current != Some(limit) {
+            for db in self.open_dbs.read().values() {
+                db.set_snapshot_limit(limit, true)?;
+            }
+            *current = Some(limit);
+        }
+        Ok(())
+    }
+
+    fn expire_trash(&self, db: &VaultDb, dir: &Path) -> AppResult<()> {
+        let blobs = db.purge_expired_trash(&self.hlc_clock)?;
+        shred_blob_files(dir, &blobs)?;
+        Ok(())
+    }
+
+    /// Locked vaults catch up when opened. Maintenance never unlocks a vault.
+    pub fn sweep_trash_if_due(&self) {
+        if self.security.lock_state() != LockState::Unlocked {
+            return;
+        }
+        let mut last = self.last_trash_sweep.lock();
+        if last.is_some_and(|t| t.elapsed().as_secs() < 3600) {
+            return;
+        }
+        let ids: Vec<_> = self.open_dbs.read().keys().cloned().collect();
+        for id in ids {
+            if let Ok((db, _, dir)) = self.get_or_open_db(&id) {
+                if let Err(error) = self.expire_trash(&db, &dir) {
+                    eprintln!("CloudNotes trash cleanup failed: {error}");
+                }
+            }
+        }
+        *last = Some(std::time::Instant::now());
+    }
+
     pub fn list_trash(&self, workspace_id: &str) -> AppResult<Vec<PageNode>> {
-        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        let (db, _, dir) = self.get_or_open_db(workspace_id)?;
+        self.expire_trash(&db, &dir)?;
         db.list_trash()
     }
 
@@ -898,7 +948,8 @@ impl AppCoreService {
     }
 
     pub fn restore_page(&self, workspace_id: &str, page_id: &str) -> AppResult<Vec<String>> {
-        let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        let (db, _, dir) = self.get_or_open_db(workspace_id)?;
+        self.expire_trash(&db, &dir)?;
         db.restore_page(page_id, &self.hlc_clock)
     }
 
@@ -1265,6 +1316,14 @@ impl AppCoreService {
         text: &str,
     ) -> AppResult<(String, String)> {
         let (db, _, _) = self.get_or_open_db(workspace_id)?;
+        Self::append_capture(&db, &self.hlc_clock, target, text)
+    }
+
+    /// Reuse the same inbox, ordering and block representation in a local replica.
+    pub fn append_capture(
+        db: &VaultDb, clock: &HlcClock, target: QuickCaptureTarget, text: &str,
+    ) -> AppResult<(String, String)> {
+        let workspace_id = db.workspace_id();
         let (page_title, page_icon) = match target {
             QuickCaptureTarget::Inbox => ("收集箱".to_string(), "📥".to_string()),
             QuickCaptureTarget::DailyNote => (
@@ -1291,7 +1350,7 @@ impl AppCoreService {
                         template_id: None,
                         is_template: Some(false),
                     },
-                    &self.hlc_clock,
+                    clock,
                 )?;
                 created.id
             }
@@ -1304,7 +1363,7 @@ impl AppCoreService {
             .filter(|b| b.parent_id.is_none())
             .map(|b| b.order_key.as_str())
             .max();
-        let order_key = key_between(last_order, None, self.hlc_clock.device_id());
+        let order_key = key_between(last_order, None, clock.device_id());
         let block_id = new_id();
         let stamp = Local::now().format("%H:%M").to_string();
         let formatted = format!("[{stamp}] {text}");
@@ -1320,7 +1379,7 @@ impl AppCoreService {
                 content_json: serde_json::json!([{ "type": "text", "text": formatted }]).to_string(),
                 plain_text: formatted,
             }],
-            &self.hlc_clock,
+            clock,
         )?;
 
         Ok((page_id, block_id))

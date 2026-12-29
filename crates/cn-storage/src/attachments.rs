@@ -124,6 +124,34 @@ pub(crate) fn load_page_attachments_in_conn(
 }
 
 impl VaultDb {
+    /// Resolve only active attachments on pages whose entire ancestry is
+    /// visible. A deduplicated blob can have more than one referring page.
+    pub fn visible_attachment_blob(&self, id: &str) -> AppResult<Option<(String, String)>> {
+        crate::validate_blob_id(id)?;
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT page_id,
+                        CASE WHEN thumb_blob_id = ?1 THEN thumb_blob_id ELSE blob_id END,
+                        CASE WHEN thumb_blob_id = ?1 THEN 'image/webp' ELSE mime_type END
+                   FROM attachments WHERE is_deleted = 0
+                    AND (id = ?1 OR blob_id = ?1 OR thumb_blob_id = ?1)",
+                )
+                .map_err(map_sql_err)?;
+            let mut rows = stmt.query([id]).map_err(map_sql_err)?;
+            while let Some(row) = rows.next().map_err(map_sql_err)? {
+                let page: String = row.get(0).map_err(map_sql_err)?;
+                if crate::replica::page_visible(conn, &page)? {
+                    return Ok(Some((
+                        row.get(1).map_err(map_sql_err)?,
+                        row.get(2).map_err(map_sql_err)?,
+                    )));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     /// Ingest raw plaintext attachment bytes into the workspace encrypted blob pool,
     /// generating an encrypted WebP thumbnail (max 480px) for images, indexing `original_name`
     /// in `fts_index`, and logging a `sync_ops` entry.

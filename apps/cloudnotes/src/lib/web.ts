@@ -1,4 +1,5 @@
 import { bindRemoteSession, serverFetch } from "./connection";
+import { currentReplica, needsLogin, pauseOffline, useOffline } from "./offline";
 import type { AppError, ExportResult } from "@cloudnotes/shared-types";
 
 export type LoginMethod = "password" | "totp" | "key";
@@ -28,6 +29,8 @@ export const VAULT_QUICK_LOCKED = "cloudnotes:vault-quick-locked";
 // Bind this tab's requests to the session opened here. Cookies alone can switch
 // accounts when the same browser logs in on a different tab.
 let sessionId: string | null = null;
+let activeUser: WebSessionUser | null = null;
+export const currentWebUser = () => activeUser;
 let sessionGeneration = 0;
 let lifecycleChannel: BroadcastChannel | undefined;
 
@@ -36,6 +39,7 @@ export const webSessionGeneration = () => sessionGeneration;
 
 export function setWebSession(user: WebSessionUser | null) {
   if (sessionId !== (user?.session_id ?? null)) sessionGeneration++;
+  activeUser = user;
   sessionId = user?.session_id ?? null;
   bindRemoteSession(sessionId);
 }
@@ -171,6 +175,11 @@ async function webRequest<T>(path: string, method: "GET" | "POST", body?: unknow
   if (method === "POST") headers["Content-Type"] = "application/json";
   if (authenticated) {
     if (!expected) throw new Error("请重新登录。");
+    const cache = currentReplica();
+    if (cache && !["activity", "logout", "rpc/lock_client"].includes(path)) {
+      if (needsLogin(cache)) throw new Error("此操作需要重新登录服务器。");
+      if (!cache.online && useOffline.getState().localUnlock) throw new Error("此操作需要在线验证，请先恢复同步。");
+    }
     headers["X-CloudNotes-Session"] = expected;
   }
   const response = await serverFetch(path, {
@@ -188,13 +197,15 @@ async function webRequest<T>(path: string, method: "GET" | "POST", body?: unknow
       if (path.startsWith("login/recovery")) throw new Error("用户名或恢复词错误，请重新验证。");
       throw new Error("用户名、邮箱或验证码不匹配，请重新验证。");
     }
-    window.dispatchEvent(new Event(SESSION_ENDED));
+    if (path === "logout" || !pauseOffline("SESSION_EXPIRED")) window.dispatchEvent(new Event(SESSION_ENDED));
     throw new Error("登录已失效，请重新登录。");
   }
   if (!response.ok) {
     const error: AppError | null = data;
     if (error?.code === "ClientLocked") {
-      window.dispatchEvent(new Event(error.detail.mode === "quick" ? VAULT_QUICK_LOCKED : VAULT_LOCKED));
+      const cache = currentReplica();
+      if (cache && (useOffline.getState().localUnlock || needsLogin(cache))) pauseOffline("LOCKED");
+      else window.dispatchEvent(new Event(error.detail.mode === "quick" ? VAULT_QUICK_LOCKED : VAULT_LOCKED));
     }
     if (response.status === 429) {
       if ((path === "login" || path === "login/verify") && error?.code === "PasswordRetryCooldown") {

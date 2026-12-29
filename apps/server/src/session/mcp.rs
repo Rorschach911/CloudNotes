@@ -330,6 +330,11 @@ impl Server {
                 let Ok(db) = grant.open_db(user_id, bearer, &self.accounts, write) else {
                     return error(-32603, "Workspace unavailable");
                 };
+                if let Some(limit) = self.backups.snapshot_limit().filter(|_| write) {
+                    if db.set_snapshot_limit(limit, false).is_err() {
+                        return error(-32603, "Workspace unavailable");
+                    }
+                }
                 match tools::call(&db, &self.grants.clock, &grant.permissions, params, remaining) {
                     Ok(output) => json!({"content":[{"type":"text","text":output.to_string()}]}),
                     Err(_) => return error(-32602, "Tool not authorized, invalid input, unavailable page or insufficient storage"),

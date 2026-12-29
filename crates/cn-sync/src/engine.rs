@@ -355,6 +355,10 @@ impl SyncEngine {
 
         }
 
+        // Apply permanent deletions before downloading any orphaned attachments.
+        let orphaned = db.purge_expired_trash(hlc_clock)?;
+        cn_storage::shred_blob_files(&self.workspace_dir, &orphaned)?;
+
         // Cursors commit with the rows. A failed download must be retried even
         // on a later cycle with no new packs. Ignore already deleted attachments.
         for id in db.required_attachment_files(!self.options.lazy_attachments)? {

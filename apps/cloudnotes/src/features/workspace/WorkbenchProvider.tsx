@@ -20,6 +20,7 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
   const workspaceId = active?.id;
   const home = useTabsStore(s => !s.activeTabId);
   const loadPageTree = useWorkspaceStore(s => s.loadPageTree);
+  const remoteRevision = useWorkspaceStore(s => s.remoteRevision);
   const { pushToast } = useToast();
   const [result, setResult] = useState<{ id: string; data: Overview } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -46,9 +47,9 @@ export function WorkbenchProvider({ children }: { children: React.ReactNode }) {
   }, [workspaceId]);
 
   useEffect(() => {
-    if (home || !data) void refresh();
+    if (home || !data || remoteRevision) void refresh();
     if (home && workspaceId) void loadPageTree(workspaceId).catch(() => {});
-  }, [workspaceId, home, refresh, loadPageTree]);
+  }, [workspaceId, home, refresh, loadPageTree, remoteRevision]);
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;

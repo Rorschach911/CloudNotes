@@ -612,6 +612,7 @@ impl VaultDb {
             page_id: page_id.to_string(),
             latest_hlc,
             applied_count,
+            updated_at: if applied_count > 0 { now } else { page.updated_at },
             updated_block_ids,
             block_hlcs,
         })

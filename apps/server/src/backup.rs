@@ -86,6 +86,8 @@ pub struct Status {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Settings {
+    #[serde(default)]
+    snapshot_limit: Option<u16>,
     schedule: Schedule,
     next_run_at: Option<i64>,
 }
@@ -143,9 +145,27 @@ impl Backups {
         write_bytes_atomic(&self.data.join(SETTINGS), &encrypted)
     }
 
+    pub fn snapshot_limit(&self) -> Option<u16> {
+        self.settings.snapshot_limit
+    }
+
+    pub fn set_snapshot_limit(&mut self, limit: u16) -> AppResult<()> {
+        if !(1..=1000).contains(&limit) {
+            return Err(AppError::InvalidInput("历史版本数量需为 1 至 1000。".into()));
+        }
+        let settings = Settings {
+            snapshot_limit: Some(limit),
+            ..self.settings
+        };
+        self.save(&settings)?;
+        self.settings = settings;
+        Ok(())
+    }
+
     pub fn configure(&mut self, schedule: Schedule) -> AppResult<Status> {
         schedule.validate()?;
         let settings = Settings {
+            snapshot_limit: self.settings.snapshot_limit,
             schedule,
             next_run_at: schedule.next(now_ms()),
         };

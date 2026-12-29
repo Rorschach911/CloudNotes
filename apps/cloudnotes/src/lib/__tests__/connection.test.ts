@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connect, disconnect, preferences, remoteAddress, remoteSessionId, savePreferences } from "../connection";
 import { isTauriRuntime, resolveBlobUrl, getPageTree, joinCloudWorkspace, restoreVaultBackup } from "../ipc";
 import { loginWeb, setWebSession, webGet } from "../web";
+import { logoutCurrentSession } from "@/features/connection/ConnectionGate";
+import { registerEditor } from "../editorRegistry";
+import type { BlockEditorHandle } from "@cloudnotes/editor";
 
 const address = "http://192.168.1.50:8080";
 const user = { id:"user", session_id:"demo", username:"test", admin:false, must_change:false, totp:false, used_bytes:0, quota_mb:0 };
@@ -20,6 +23,37 @@ describe("native mode selection", () => {
     await disconnect();
     vi.unstubAllGlobals();
     invoke.mockReset();
+  });
+  it("seals a local vault before leaving and keeps saved server addresses", async () => {
+    const reload = vi.fn();
+    Object.assign(window.location, { reload });
+    savePreferences({ servers: [address], auto: "local" });
+    await logoutCurrentSession();
+    expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(["lock_client", "remote_disconnect"]);
+    expect(invoke.mock.calls[0][1]).toEqual({ deep: true });
+    expect(preferences()).toEqual({ servers: [address], auto: null });
+    expect(reload).toHaveBeenCalledOnce();
+  });
+  it("only logs out of a connected server after pending edits are saved", async () => {
+    invoke.mockResolvedValueOnce(address);
+    await connect(address, true);
+    setWebSession(user);
+    invoke.mockClear();
+    const flushNow = vi.fn().mockRejectedValueOnce(new Error("unsaved")).mockResolvedValueOnce(undefined);
+    const unregister = registerEditor({ key: "logout", pageId: "p", pane: "left", workspaceId: "ws",
+      handle: { flushNow } as unknown as BlockEditorHandle });
+    try {
+      await expect(logoutCurrentSession()).rejects.toThrow("unsaved");
+      expect(invoke).not.toHaveBeenCalled();
+      invoke.mockResolvedValueOnce(reply({}));
+      await logoutCurrentSession();
+      expect(invoke).toHaveBeenCalledWith("remote_request", expect.objectContaining({
+        address, path: "logout", session: user.session_id,
+      }), undefined);
+      expect(flushNow).toHaveBeenCalledTimes(2);
+    } finally {
+      unregister();
+    }
   });
   it("only restores personal backups locally and defaults to an independent copy", async () => {
     invoke.mockResolvedValueOnce(["new", 2]);

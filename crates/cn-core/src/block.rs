@@ -100,6 +100,7 @@ pub struct ApplyBlockMutationsResult {
     pub page_id: String,
     pub latest_hlc: String,
     pub applied_count: u32,
+    pub updated_at: i64,
     pub updated_block_ids: Vec<String>,
     pub block_hlcs: std::collections::BTreeMap<String, String>,
 }

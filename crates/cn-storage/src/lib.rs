@@ -18,6 +18,7 @@ mod library;
 mod page_transfer;
 pub mod pages;
 pub mod registry;
+pub mod replica;
 mod restore;
 pub mod snapshots;
 pub mod starter;

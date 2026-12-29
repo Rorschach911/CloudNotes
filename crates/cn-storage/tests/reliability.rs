@@ -48,6 +48,56 @@ fn write(page: &str, changes: &[(&str, &str, Option<&str>)]) -> CheckedBlockMuta
 }
 
 #[test]
+fn page_times_survive_writes_retries_and_trash() {
+    let dir = tempdir().unwrap();
+    let db = VaultDb::open(dir.path().join("times.db"), "ws", &[17; 32]).unwrap();
+    let clock = HlcClock::new("times");
+    let page = document(&db, &clock);
+    let first = db.get_page_tree().unwrap().remove(0);
+    assert_eq!(first.created_at, first.updated_at);
+    let edit = write(&page, &[("a", "saved", None)]);
+    let saved = db.apply_checked_block_mutations(&edit, &clock).unwrap();
+    let retry = db.apply_checked_block_mutations(&edit, &clock).unwrap();
+    let current = db.get_page_tree().unwrap().remove(0);
+    assert_eq!(current.created_at, first.created_at);
+    assert!(current.updated_at >= first.updated_at);
+    assert_eq!(current.updated_at, saved.updated_at);
+    assert_eq!(retry.updated_at, saved.updated_at);
+    db.trash_page(&page, &clock).unwrap();
+    let trashed = db.list_trash().unwrap().remove(0);
+    assert_eq!(trashed.created_at, first.created_at);
+    assert_eq!(trashed.updated_at, trashed.deleted_at.unwrap());
+}
+
+#[test]
+fn synced_page_uses_original_block_edit_times_including_deletions() {
+    let dir = tempdir().unwrap();
+    let source = VaultDb::open(dir.path().join("source.db"), "ws", &[17; 32]).unwrap();
+    let peer = VaultDb::open(dir.path().join("peer.db"), "ws", &[18; 32]).unwrap();
+    let clock = HlcClock::new("times");
+    let other = HlcClock::new("peer");
+    let page = document(&source, &clock);
+    let created = source.get_page_meta(&page).unwrap().created_at;
+    let changes = write(&page, &[("a", "text", None)]);
+    source.apply_checked_block_mutations(&changes, &clock).unwrap();
+    source.apply_block_mutations(&page, &[BlockMutation::DeleteBlock { id: "a".into() }], &clock).unwrap();
+    for mut op in source.get_unpushed_ops(None).unwrap() {
+        let time = created + if op.op_type == "delete" { 2000 } else { 1000 };
+        if op.entity_type == "block" {
+            let mut payload: serde_json::Value = serde_json::from_str(&op.payload_json).unwrap();
+            payload["updated_at"] = time.into();
+            op.payload_json = payload.to_string();
+        }
+        peer.apply_remote_op(&op, &other).unwrap();
+        if op.entity_type == "block" {
+            let current = peer.get_page_meta(&page).unwrap();
+            assert_eq!(current.created_at, created);
+            assert_eq!(current.updated_at, time);
+        }
+    }
+}
+
+#[test]
 fn independent_sessions_compare_every_block_before_writing_any_and_retry_idempotently() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("vault.db");
@@ -303,4 +353,107 @@ fn encrypted_drafts_survive_restart_are_client_scoped_and_never_synced() {
     assert_eq!(db.list_page_tags().unwrap()[&page].len(), 2);
     db.change_page_tag(&page, &y.id, false, &clock).unwrap();
     assert_eq!(db.get_page_tags(&page).unwrap()[0].id, x.id);
+}
+
+#[test]
+fn retention_is_per_page_and_restore_keeps_an_undo_version() {
+    let dir = tempdir().unwrap();
+    let db = VaultDb::open(dir.path().join("vault.db"), "ws", &[5; 32]).unwrap();
+    let clock = HlcClock::new("device");
+    let page = document(&db, &clock);
+    let other = document(&db, &clock);
+    db.create_page_snapshot(&other, "manual").unwrap();
+    db.create_page_snapshot(&page, "manual").unwrap();
+    db.create_page_snapshot(&page, "auto").unwrap();
+    let latest = db.create_page_snapshot(&page, "conflict_backup").unwrap();
+    assert!(db.set_snapshot_limit(0, true).is_err());
+    db.set_snapshot_limit(2, true).unwrap();
+    let versions = db.list_page_snapshots(&page).unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].id, latest.id);
+    db.create_page_snapshot(&page, "manual").unwrap();
+    assert_eq!(db.list_page_snapshots(&page).unwrap().len(), 2);
+    db.set_snapshot_limit(1, true).unwrap();
+    let newest = db.list_page_snapshots(&page).unwrap().remove(0);
+    db.restore_page_snapshot(&newest.id, &clock).unwrap();
+    let versions = db.list_page_snapshots(&page).unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].snapshot_reason, "before_restore");
+    assert_eq!(db.list_page_snapshots(&other).unwrap().len(), 1);
+}
+
+#[test]
+fn expired_and_manual_purge_remove_history_but_restore_preserves_it() {
+    let dir = tempdir().unwrap();
+    let db = VaultDb::open(dir.path().join("vault.db"), "ws", &[5; 32]).unwrap();
+    let clock = HlcClock::new("device");
+    let old = document(&db, &clock);
+    let fresh = document(&db, &clock);
+    for page in [&old, &fresh] {
+        db.create_page_snapshot(page, "manual").unwrap();
+        db.trash_page(page, &clock).unwrap();
+    }
+    db.with_conn(|conn| {
+        conn.execute("UPDATE pages SET deleted_at=?1 WHERE id=?2",
+                     rusqlite::params![cn_core::now_ms() - 30 * 86_400_000_i64, old]).unwrap();
+        Ok(())
+    }).unwrap();
+    db.purge_expired_trash(&clock).unwrap();
+    assert!(db.list_page_snapshots(&old).unwrap().is_empty());
+    assert_eq!(db.list_trash().unwrap().len(), 1);
+    db.restore_page(&fresh, &clock).unwrap();
+    assert_eq!(db.list_page_snapshots(&fresh).unwrap().len(), 1);
+    db.trash_page(&fresh, &clock).unwrap();
+    db.purge_trash(Some(std::slice::from_ref(&fresh)), &clock).unwrap();
+    assert!(db.list_page_snapshots(&fresh).unwrap().is_empty());
+}
+
+#[test]
+fn offline_history_retries_and_rotates_without_losing_pending_acknowledgements() {
+    let dir = tempdir().unwrap();
+    let source = VaultDb::open(dir.path().join("source.db"), "ws", &[37; 32]).unwrap();
+    let peer = VaultDb::open(dir.path().join("peer.db"), "ws", &[38; 32]).unwrap();
+    let clock = HlcClock::new("testhost");
+    let page = document(&source, &clock);
+    let changes = write(&page, &[("a", "contents", None)]);
+    source
+        .apply_checked_block_mutations(&changes, &clock)
+        .unwrap();
+    for op in source.get_unpushed_ops(None).unwrap() {
+        peer.apply_remote_op(&op, &clock).unwrap();
+    }
+    peer.init_replica_history().unwrap();
+    let first = source.create_page_snapshot(&page, "server").unwrap();
+    let request = peer.history_request().unwrap();
+    let response = source.history_exchange(&request).unwrap();
+    peer.history_accept(&request, &response).unwrap();
+    peer.history_accept(&request, &response).unwrap();
+    assert_eq!(peer.list_page_snapshots(&page).unwrap().len(), 1);
+    assert_eq!(
+        peer.get_snapshot_blocks(&page, &first.id).unwrap()[0].plain_text,
+        "contents"
+    );
+    peer.queue_replica_snapshot(&page, "explicit").unwrap();
+    let upload = peer.history_request().unwrap();
+    source.history_exchange(&upload).unwrap(); // Lost response after commit.
+    assert_eq!(peer.pending_snapshots().unwrap(), 1);
+    let retry = source.history_exchange(&upload).unwrap();
+    peer.history_accept(&upload, &retry).unwrap();
+    assert_eq!(peer.pending_snapshots().unwrap(), 0);
+    assert_eq!(source.list_page_snapshots(&page).unwrap().len(), 2);
+    assert_eq!(peer.list_page_snapshots(&page).unwrap().len(), 2);
+
+    source.set_snapshot_limit(1, true).unwrap();
+    peer.set_snapshot_limit(1, true).unwrap();
+    let latest = source.create_page_snapshot(&page, "newest").unwrap();
+    let request = peer.history_request().unwrap();
+    let response = source.history_exchange(&request).unwrap();
+    peer.history_accept(&request, &response).unwrap();
+    let list = peer.list_page_snapshots(&page).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, latest.id);
+    peer.queue_replica_snapshot(&page, "explicit").unwrap();
+    peer.trash_page(&page, &clock).unwrap();
+    peer.purge_trash(None, &clock).unwrap();
+    assert_eq!(peer.pending_snapshots().unwrap(), 0);
 }

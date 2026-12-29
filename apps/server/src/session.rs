@@ -168,6 +168,8 @@ impl Server {
                     && s.active.elapsed() >= Duration::from_secs(idle)
                 {
                     core.lock_client(false, "web_idle");
+                } else {
+                    core.sweep_trash_if_due();
                 }
             }
             true
@@ -279,7 +281,11 @@ impl Server {
         if session.core.is_none() {
             session.core = Some(self.accounts.core(&session.user)?);
         }
-        Ok(session.core.as_ref().unwrap())
+        let core = session.core.as_ref().unwrap();
+        if let Some(limit) = self.backups.snapshot_limit() {
+            core.set_snapshot_limit(limit)?;
+        }
+        Ok(core)
     }
 
     #[cfg(test)]
@@ -298,7 +304,9 @@ impl Server {
         let id = user.id.clone();
         let quota_mb = user.quota_mb;
         if quota_mb > 0
-            && (cmd.starts_with("create_")
+            && ((cmd == "offline_history" && !args["request"]["upload"].is_null())
+                || (cmd == "offline_sync" && args["request"]["ops"].as_array().is_some_and(|ops| !ops.is_empty()))
+                || cmd.starts_with("create_")
                 || cmd.starts_with("update_")
                 || matches!(
                     cmd,
@@ -332,15 +340,19 @@ impl Server {
         if resets_pin {
             self.limits.entry(limit_key.clone()).or_default().check()?;
         }
-        let result = if cmd == "import_transfer" {
+        let result = if matches!(cmd, "import_transfer" | "offline_blob_upload") {
             let remaining = if quota_mb == 0 {
                 u64::MAX
             } else {
                 (quota_mb * MIB).saturating_sub(self.accounts.used(&id)?)
             };
-            rpc::import_transfer(self.core(token, true)?, args, remaining)
+            if cmd == "offline_blob_upload" {
+                rpc::upload_offline_blob(self.core(token, false)?, args, remaining)
+            } else {
+                rpc::import_transfer(self.core(token, true)?, args, remaining)
+            }
         } else {
-            rpc::dispatch(self.core(token, cmd != "get_security_status")?, cmd, args)
+            rpc::dispatch(self.core(token, cmd != "get_security_status" && !cmd.starts_with("offline_"))?, cmd, args)
         };
         if matches!(
             cmd,
@@ -382,14 +394,19 @@ impl Server {
             self.audit
                 .log(h, self.accounts.by_id(&id)?, "已修改或重置 PIN", true)?;
         }
+        let account = self.accounts.by_id(&id)?;
         if resets_pin
-            || cmd == "init_pin_security"
-            || cmd == "unlock_with_pin" && self.accounts.by_id(&id)?.recovery_proofs.is_empty()
+            || matches!(cmd, "init_pin_security" | "change_pin")
+            || cmd == "unlock_with_pin"
+                && (account.login_envelope.is_none() || account.recovery_proofs.is_empty())
         {
-            let mut user = self.accounts.by_id(&id)?.clone();
+            let mut user = account.clone();
             let core = self.sessions[token].core.as_ref().unwrap();
-            user.recovery_proofs =
-                core.recovery_login_proofs(|pos, word| self.accounts.word_proof(&id, pos, word))?;
+            if resets_pin || user.recovery_proofs.is_empty() {
+                user.recovery_proofs =
+                    core.recovery_login_proofs(|pos, word| self.accounts.word_proof(&id, pos, word))?;
+            }
+            user.login_envelope = Some(core.security().seal_account_login(&id)?);
             self.accounts.save(user)?;
         }
         Ok(result)

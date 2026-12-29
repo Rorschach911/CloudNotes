@@ -1,0 +1,96 @@
+@media screen and (max-width: 767px) {
+  /* One row for search and creation. The next row keeps view tools aligned. */
+  .cn-database-actions {
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px 2px;
+  }
+
+  .cn-database-actions > :first-child {
+    grid-column: 1 / 4;
+    margin-right: 6px;
+  }
+
+  .cn-database-actions > :first-child input,
+  .cn-database-actions > .cn-popover-anchor > :first-child,
+  .cn-database-actions > .cn-popover-anchor > :first-child .cn-btn,
+  .cn-database-actions > .cn-btn {
+    width: 100%;
+    height: 36px;
+    font-size: 13px;
+  }
+
+  .cn-database-actions .cn-btn {
+    gap: 4px;
+    padding-inline: 3px;
+  }
+
+  .cn-database-actions > .cn-btn {
+    grid-area: 1 / 4;
+  }
+
+  /* The grid stays scrollable without long notes widening an entire column. */
+  .cn-database-grid table {
+    table-layout: fixed;
+  }
+
+  .cn-database-grid th[data-field] {
+    width: clamp(112px, var(--field-width), 150px);
+  }
+
+  .cn-database-grid th[data-field="title"] {
+    width: clamp(165px, 48vw, 210px);
+  }
+
+  .cn-database-grid th[data-field="checkbox"] {
+    width: 94px;
+  }
+
+  .cn-database-grid th:last-child {
+    width: 50px;
+  }
+
+  .cn-database-grid tbody td {
+    height: 44px;
+    padding: 5px 6px;
+    overflow-wrap: anywhere;
+  }
+
+  .cn-database-grid tbody .text-xs,
+  .cn-database-grid tbody .text-\[11px\],
+  .cn-database-grid tfoot select {
+    font-size: 13px;
+  }
+
+  .cn-database-grid tbody .cn-popover-anchor,
+  .cn-database-grid tbody .cn-popover-anchor > div:first-child {
+    max-width: 100%;
+  }
+
+  /* Popovers anchored in a scroller would otherwise be clipped on the sides. */
+  .cn-database .cn-popover-content {
+    position: fixed;
+    inset: auto 10px calc(4rem + env(safe-area-inset-bottom));
+    width: fit-content;
+    min-width: min(260px, calc(100vw - 20px));
+    max-width: calc(100vw - 20px);
+    margin-inline: auto;
+    max-height: 65dvh;
+    overflow: auto;
+    overscroll-behavior: contain;
+    border-radius: var(--cn-radius-lg);
+  }
+
+  .cn-database .cn-popover-content > * {
+    max-width: 100%;
+  }
+
+  .cn-database .cn-popover-content :is(button, input, select) {
+    min-height: 32px;
+  }
+
+  .cn-database input:not([type="checkbox"], .text-xl):focus {
+    font-size: 16px;
+  }
+}

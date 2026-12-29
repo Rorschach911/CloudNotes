@@ -55,6 +55,7 @@ import type {
 } from "@cloudnotes/shared-types";
 import { downloadWebExport, fileBase64, uploadTransfer, webPost } from "./web";
 import { nativeShell, remoteAddress, remoteBlob } from "./connection";
+import { connectedRpc } from "./offline";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
@@ -243,7 +244,8 @@ export function formatAppError(err: unknown): string {
 
 export async function safeInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauriRuntime()) {
-    return webPost<T>("rpc/" + cmd, args);
+    const server = () => webPost<T>("rpc/" + cmd, args);
+    return remoteAddress() ? connectedRpc<T>(cmd, args ?? {}, server) : server();
   }
   return invoke<T>(cmd, args);
 }

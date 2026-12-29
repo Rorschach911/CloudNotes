@@ -13,6 +13,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static LAST_UNLOCK_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
 static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static HIDE_AFTER_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static EXITING_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 
 pub fn is_exit_allowed() -> bool {
     ALLOW_APP_EXIT.load(Ordering::SeqCst)
@@ -272,8 +276,99 @@ pub fn setup_global_shortcuts(app: &AppHandle, core: Arc<AppCoreService>) {
     });
 }
 
+/// AppKit also sends resize events during full-screen transitions. Observe the
+/// actual minimize event instead of querying the window inside every resize.
+#[cfg(target_os = "macos")]
+pub(crate) fn observe_main_window(app: &AppHandle) -> Option<impl FnOnce()> {
+    use block2::RcBlock;
+    use objc2_app_kit::{
+        NSWindow, NSWindowDidExitFullScreenNotification, NSWindowDidMiniaturizeNotification,
+        NSWindowWillExitFullScreenNotification,
+    };
+    use objc2_foundation::{NSNotification, NSNotificationCenter};
+    use std::ptr::NonNull;
+
+    let window = app.get_webview_window("main")?;
+    let ptr = NonNull::new(window.ns_window().ok()?.cast::<NSWindow>())?;
+    let center = NSNotificationCenter::defaultCenter();
+    let handle = app.clone();
+    let minimized = RcBlock::new(move |_: NonNull<NSNotification>| {
+        let app = handle.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let core = app.state::<Arc<AppCoreService>>();
+            if let Some(ev) = core.handle_system_lock_event(SystemLockEvent::Minimize) {
+                apply_lock_side_effects(&app, &core, &ev);
+            }
+        });
+    });
+    let exiting = RcBlock::new(|_: NonNull<NSNotification>| {
+        EXITING_FULLSCREEN.store(true, Ordering::SeqCst);
+    });
+    let exited = RcBlock::new(move |_: NonNull<NSNotification>| {
+        EXITING_FULLSCREEN.store(false, Ordering::SeqCst);
+        if HIDE_AFTER_FULLSCREEN.swap(false, Ordering::SeqCst) {
+            let _ = window.hide();
+        }
+    });
+    // SAFETY: Ready runs on the main thread with a live Tauri NSWindow.
+    // The blocks capture Send + Sync handles. Remove the observer tokens on
+    // the same thread at Exit.
+    unsafe {
+        let tokens = [
+            (NSWindowDidMiniaturizeNotification, minimized),
+            (NSWindowWillExitFullScreenNotification, exiting),
+            (NSWindowDidExitFullScreenNotification, exited),
+        ]
+        .map(|(name, callback)| {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(name),
+                Some(ptr.as_ref()),
+                None,
+                &callback,
+            )
+        });
+        Some(move || {
+            for token in tokens {
+                center.removeObserver(token.as_ref());
+            }
+        })
+    }
+}
+
 #[cfg(desktop)]
-fn show_and_focus_main(app: &AppHandle) {
+pub(crate) fn hide_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        // orderOut on a full-screen NSWindow can leave its Space black. Tao
+        // clears is_fullscreen before AppKit finishes the exit animation.
+        #[cfg(target_os = "macos")]
+        {
+            if HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst) {
+                return;
+            }
+            if EXITING_FULLSCREEN.load(Ordering::SeqCst) {
+                HIDE_AFTER_FULLSCREEN.store(true, Ordering::SeqCst);
+                return;
+            }
+            if window.is_fullscreen().unwrap_or(false) {
+                HIDE_AFTER_FULLSCREEN.store(true, Ordering::SeqCst);
+                if let Err(err) = window.set_fullscreen(false) {
+                    HIDE_AFTER_FULLSCREEN.store(false, Ordering::SeqCst);
+                    tracing::warn!("Failed to leave full screen: {err}");
+                }
+                return;
+            }
+        }
+        let _ = window.hide();
+    }
+}
+
+#[cfg(desktop)]
+pub(crate) fn show_and_focus_main(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        HIDE_AFTER_FULLSCREEN.store(false, Ordering::SeqCst);
+        let _ = app.show();
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -283,13 +378,15 @@ fn show_and_focus_main(app: &AppHandle) {
 
 #[cfg(desktop)]
 fn toggle_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if HIDE_AFTER_FULLSCREEN.load(Ordering::SeqCst) {
+        return show_and_focus_main(app);
+    }
     if let Some(window) = app.get_webview_window("main") {
-        if window.is_visible().unwrap_or(false) {
-            let _ = window.hide();
+        if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+            hide_main_window(app);
         } else {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
+            show_and_focus_main(app);
         }
     }
 }

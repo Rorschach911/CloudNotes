@@ -48,7 +48,7 @@ export function TrashModal() {
 
   const handlePurgeOne = async (pageId: string, title: string) => {
     if (!activeWorkspaceId) return;
-    if (!window.confirm(`彻底删除「${title}」后将无法恢复，确定继续吗？`)) return;
+    if (!window.confirm(`将永久删除「${title}」、其子页面和所有历史版本，确定继续吗？`)) return;
     setBusyId(pageId);
     try {
       await purgeTrash(activeWorkspaceId, [pageId]);
@@ -62,13 +62,13 @@ export function TrashModal() {
 
   const handlePurgeAll = async () => {
     if (!activeWorkspaceId || trash.length === 0) return;
-    if (!window.confirm(`确定彻底清空回收站中的全部 ${trash.length} 项吗？此操作不可撤销。`)) {
+    if (!window.confirm(`确定彻底清空回收站中的全部 ${trash.length} 项及其历史版本吗？此操作不可撤销。`)) {
       return;
     }
     setPurgingAll(true);
     try {
-      const removed = await purgeTrash(activeWorkspaceId, null);
-      pushToast({ title: `已清空回收站（共 ${removed} 项）`, variant: "info" });
+      await purgeTrash(activeWorkspaceId, null);
+      pushToast({ title: `已清空回收站（共 ${trash.length} 项）`, variant: "info" });
     } catch (err) {
       pushToast({ title: "清空失败", description: formatAppError(err), variant: "error" });
     } finally {
@@ -104,6 +104,9 @@ export function TrashModal() {
       }
     >
       <div className="space-y-3">
+        <p className="m-0 text-xs leading-relaxed text-[var(--cn-text-secondary)]">
+          回收站保留 30 天。到期或手动彻底删除后，文档及其历史版本将一并删除。
+        </p>
         <Input
           inputSize="sm"
           value={query}
@@ -115,15 +118,15 @@ export function TrashModal() {
         {filtered.length === 0 ? (
           <EmptyState
             icon={<Trash2 size={20} />}
-            title="回收站为空"
-            description="已删除的页面和文件夹会保留在这里，您可以随时恢复或彻底清除。"
+            title={trash.length ? "未找到匹配的页面" : "回收站为空"}
+            description={trash.length ? "请尝试其他关键词。" : "删除的页面和文件夹会显示在这里。"}
           />
         ) : (
           <div className="divide-y divide-[var(--cn-border)] rounded-xl border border-[var(--cn-border)]">
             {filtered.map((item) => (
               <div
                 key={item.id}
-                className="flex items-center justify-between gap-2 px-3 py-2.5"
+                className="flex flex-col justify-between gap-2 px-3 py-2.5 sm:flex-row sm:items-center"
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 text-sm font-medium text-[var(--cn-text-primary)]">
@@ -138,10 +141,15 @@ export function TrashModal() {
                     <span className="truncate">{item.title || "无标题"}</span>
                   </div>
                   <div className="text-[11px] text-[var(--cn-text-muted)]">
-                    删除于 {formatDateTime(item.deleted_at ?? item.updated_at)}
+                    {item.deleted_at == null ? "删除时间未知" : (
+                      <>
+                        <div>删除于 {formatDateTime(item.deleted_at)}</div>
+                        <div>到期于 {formatDateTime(item.deleted_at + 30 * 86_400_000)}</div>
+                      </>
+                    )}
                   </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-1">
+                <div className="flex shrink-0 items-center justify-end gap-1">
                   <Button
                     variant="secondary"
                     size="sm"

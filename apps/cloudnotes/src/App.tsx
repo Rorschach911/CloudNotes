@@ -18,6 +18,7 @@ import { WorkspaceModals } from "@/features/modals/WorkspaceModals";
 import { DesktopShell } from "@/layouts/desktop/DesktopShell";
 import { WorkbenchProvider } from "@/features/workspace/WorkbenchProvider";
 import { MobileShell } from "@/layouts/mobile/MobileShell";
+import { useMobileNavigation } from "@/layouts/mobile/navigation";
 import { remoteAddress } from "@/lib/connection";
 import { emitPageBlocksSynced, flushAllEditors, refreshSyncedEditors } from "@/lib/editorRegistry";
 import { useGlobalShortcuts, useResponsiveMobile, useThemeSync } from "@/lib/hooks";
@@ -32,6 +33,8 @@ import {
   onWorkspaceSwitched,
 } from "@/lib/ipc";
 import { useSecurityStore } from "@/stores/securityStore";
+import { currentReplica } from "@/lib/offline";
+import { useOfflineSync } from "@/features/connection/useOfflineSync";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -40,6 +43,7 @@ function CloudNotesAppInner() {
   const { pushToast } = useToast();
   const isMobile = useResponsiveMobile();
   useWebLock();
+  useOfflineSync();
   const bootstrapError = useSecurityStore((s) => s.error);
 
   const status = useSecurityStore((s) => s.status);
@@ -68,10 +72,14 @@ function CloudNotesAppInner() {
 
   // Register global keyboard shortcuts only when unlocked
   useGlobalShortcuts(isUnlockedWorkspaceReady);
+  useMobileNavigation(isUnlockedWorkspaceReady, isMobile);
 
-  // Initial security status bootstrap
+  // StrictMode must not race a second server bootstrap against the native open.
+  const bootstrapped = React.useRef(false);
   useEffect(() => {
-    void refreshStatus();
+    if (bootstrapped.current) return;
+    bootstrapped.current = true;
+    if (!currentReplica()) void refreshStatus();
   }, [refreshStatus]);
 
   // Flush mounted editors on window blur / beforeunload

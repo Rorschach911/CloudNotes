@@ -41,6 +41,18 @@ fn decode(clocks: &str) -> serde_json::Result<Versions> {
         .collect())
 }
 
+pub(crate) fn validate_cell_versions(raw: &str) -> AppResult<()> {
+    let max_ms = (cn_core::now_ms() + 86_400_000) as u64;
+    for cell in decode(raw)?.into_values() {
+        for version in cell.seen.values().chain(cell.pending.keys()).chain([&cell.current]) {
+            if !HlcTimestamp::parse(version).is_some_and(|h| h.physical_ms <= max_ms && h.to_wire() == *version) {
+                return Err(AppError::InvalidInput("无效的单元格版本".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn writer(hlc: &str) -> String {
     HlcTimestamp::parse(hlc)
         .map(|stamp| stamp.device_id)

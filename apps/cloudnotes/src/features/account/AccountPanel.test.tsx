@@ -5,11 +5,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { webSessionGeneration, type LoginMethod, type WebUser } from "@/lib/web";
 import { AccountPanel } from "./AccountPanel";
 import { Users } from "./Administration";
+import { HistorySettings } from "./HistorySettings";
 import { LoginKey, saveLoginKey } from "./LoginKey";
 import { LoginMethods, validSelection } from "./LoginMethods";
 import { keyDeadline, keyDurations, localDeadline } from "./keyExpiry";
 import { Authenticator } from "./PersonalAccount";
-import { SecurityAlert, SecurityLog } from "./SecurityAlert";
+import { filterSecurityLog, SecurityAlert, SecurityLog } from "./SecurityAlert";
 import { SecurityPolicy } from "./SecurityPolicy";
 import { SmtpSettings, smtpPayload, type SmtpConfig } from "./SmtpSettings";
 import { loginMethods, WebAccountContext } from "./shared";
@@ -49,6 +50,8 @@ describe("account login settings", () => {
     expect(profile).not.toMatch(/用户管理|封禁策略|邮件服务|主密码/);
     const panel = render(<AccountPanel />, admin);
     expect(panel).toContain("用户管理");
+    expect(panel).toContain("版本留存");
+    expect(profile).not.toContain("版本留存");
     expect(panel).toContain("封禁策略");
     expect(panel).toContain("邮件服务");
   });
@@ -62,7 +65,7 @@ describe("account login settings", () => {
       const html = render(<LoginMethods />, { ...account, login_methods: methods });
       expect(html.match(/checked=""/g)).toHaveLength(methods.length);
       expect(html).toContain("同时通过两项验证");
-      expect(html).toContain("不能代替 PIN");
+      expect(html).toContain("手动锁定或超时后用 PIN 解锁");
     }
     expect(validSelection(account, [])).toBe(false);
     expect(validSelection(account, ["password", "password"])).toBe(false);
@@ -164,6 +167,8 @@ describe("administrator SMTP settings", () => {
     expect(saved).toContain("使用已保存配置");
     expect(saved).toContain("确认恢复环境配置");
     expect(saved).toContain("发送测试邮件");
+    expect(saved.indexOf("邮件发送测试")).toBeLessThan(saved.indexOf("SMTP 主机"));
+    expect(saved).toContain("smtp.example.org:587");
     expect(saved).toContain("超级管理员登录密码");
     expect(saved).toContain("留空保留原密码");
     expect(saved).toContain("主机、端口、TLS 模式或用户名");
@@ -175,7 +180,8 @@ describe("administrator SMTP settings", () => {
     resource.mockReturnValueOnce({ data: { ...settings, source: "none", has_password: false } });
     const empty = render(<SmtpSettings />, admin);
     expect(empty).toContain("保存邮件设置");
-    expect(empty).not.toContain("发送测试邮件");
+    expect(empty).toContain("请先在下方保存 SMTP 配置");
+    expect(empty).toMatch(/<button[^>]*disabled=""[^>]*>[^<]*发送测试邮件/);
   });
 
   it("keeps a password only for the same server and user, or explicitly replaces or clears it", () => {
@@ -215,6 +221,28 @@ describe("administrator SMTP settings", () => {
 });
 
 describe("security events and administrator controls", () => {
+  it("discloses the version limit, scope and permanent pruning before saving", () => {
+    resource.mockReturnValueOnce({ data: { limit: null } });
+    expect(render(<HistorySettings />, admin)).toContain("尚未设置统一上限");
+    resource.mockReturnValueOnce({ data: { limit: 25 } });
+    const html = render(<HistorySettings />, admin);
+    expect(html).toMatch(/min="1"[^>]*max="1000"[^>]*name="limit"[^>]*value="25"/);
+    expect(html).toContain("永久删除");
+    expect(html).toContain('autoComplete="current-password"');
+  });
+
+  it("filters login outcomes independently of security changes and warnings", () => {
+    const success = { id: "a", at: 1790000000000, username: "Alice", ip: "192.0.2.1",
+      device: "Browser", event: "密码登录", alert: false, success: true, login: true };
+    const failure = { ...success, id: "b", success: false, alert: true, event: "验证失败" };
+    const change = { ...success, id: "c", login: false, event: "修改了登录密码" };
+    const records = [success, failure, change];
+    expect(filterSecurityLog(records, " ALIce ", "login", false)).toEqual([success, failure]);
+    expect(filterSecurityLog(records, "browser", "successful", false)).toEqual([success]);
+    expect(filterSecurityLog(records, "192.0.2", "failed", true)).toEqual([failure]);
+    expect(filterSecurityLog(records, "修改", "all", false)).toEqual([change]);
+  });
+
   it("only allows managing ordinary users and loads the actual server limits", () => {
     resource.mockReturnValueOnce({ data: [admin, account, { ...admin, id: "other" }] });
     expect(render(<Users />, admin).match(/>管理</g)).toHaveLength(1);

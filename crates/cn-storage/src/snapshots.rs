@@ -1,3 +1,4 @@
+pub mod offline;
 use std::collections::{BTreeMap, HashSet};
 
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -14,8 +15,7 @@ use crate::pages::load_page_meta_in_conn;
 
 const ZSTD_LEVEL: i32 = 3;
 
-// Preserve the pre-edit state at most once per five minutes. Manual, restore
-// and conflict snapshots are never candidates for automatic pruning.
+// Preserve the pre-edit state at most once per five minutes.
 pub(crate) fn auto_snapshot_if_due(tx: &Transaction<'_>, page: &str, now: i64) -> AppResult<()> {
     let due: bool = tx
         .query_row(
@@ -27,13 +27,6 @@ pub(crate) fn auto_snapshot_if_due(tx: &Transaction<'_>, page: &str, now: i64) -
         .map_err(map_sql_err)?;
     if due {
         create_page_snapshot_in_tx(tx, page, "auto")?;
-        tx.execute(
-            "DELETE FROM page_snapshots WHERE rowid IN
-             (SELECT rowid FROM page_snapshots WHERE page_id=?1 AND snapshot_reason='auto'
-              ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 100)",
-            params![page],
-        )
-        .map_err(map_sql_err)?;
     }
     Ok(())
 }
@@ -81,6 +74,8 @@ pub(crate) fn create_page_snapshot_in_tx(
     )
     .map_err(map_sql_err)?;
 
+    prune(tx, page_id, reason)?;
+
     Ok(PageSnapshotMeta {
         id,
         page_id: page_id.to_string(),
@@ -90,7 +85,54 @@ pub(crate) fn create_page_snapshot_in_tx(
     })
 }
 
+fn prune(tx: &Transaction<'_>, page_id: &str, reason: &str) -> AppResult<()> {
+    // Until a server administrator sets a limit, preserve the original policy:
+    // only automatic snapshots rotate. Rowid breaks ties within a millisecond.
+    let keep: Option<u16> = tx
+        .query_row("SELECT keep FROM temp.snapshot_policy", [], |r| r.get(0))
+        .optional()
+        .map_err(map_sql_err)?;
+    if keep.is_some() || reason == "auto" {
+        tx.execute(
+            "DELETE FROM page_snapshots WHERE rowid IN
+             (SELECT rowid FROM page_snapshots WHERE page_id=?1
+              AND (?2 OR snapshot_reason='auto')
+              ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?3)",
+            params![page_id, keep.is_some(), keep.unwrap_or(100)],
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    Ok(())
+}
+
 impl VaultDb {
+    /// Apply a server-wide cap to this connection. Delegated write connections
+    /// only enforce it for the page they edit, avoiding a vault scan per append.
+    pub fn set_snapshot_limit(&self, keep: u16, prune_existing: bool) -> AppResult<()> {
+        if !(1..=1000).contains(&keep) {
+            return Err(AppError::InvalidInput("历史版本数量需为 1 至 1000。".into()));
+        }
+        self.with_tx(|tx| {
+            tx.execute("DELETE FROM temp.snapshot_policy", []).map_err(map_sql_err)?;
+            tx.execute("INSERT INTO temp.snapshot_policy VALUES (?1)", [keep])
+                .map_err(map_sql_err)?;
+            if prune_existing {
+                tx.execute(
+                    "DELETE FROM page_snapshots WHERE rowid IN (
+                        SELECT rid FROM (
+                            SELECT rowid AS rid, row_number() OVER (
+                                PARTITION BY page_id ORDER BY created_at DESC, rowid DESC
+                            ) AS position FROM page_snapshots
+                        ) WHERE position > ?1
+                    )",
+                    [keep],
+                ).map_err(map_sql_err)?;
+            }
+            Ok(())
+        })
+    }
+
     /// A history copy has its own block and attachment ids. Retain references to
     /// the same encrypted blobs so purging the source cannot orphan the copy.
     pub fn copy_snapshot(

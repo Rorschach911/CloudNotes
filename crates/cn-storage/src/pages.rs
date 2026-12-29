@@ -71,7 +71,8 @@ fn row_to_page_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<PageNode> {
         is_node_locked: row.get::<_, i64>(8)? != 0,
         is_deleted: row.get::<_, i64>(9)? != 0,
         deleted_at: row.get(10)?,
-        updated_at: row.get(11)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -183,7 +184,7 @@ impl VaultDb {
                     r#"
                     SELECT
                         id, parent_id, order_key, node_type, title, icon,
-                        is_favorite, is_template, is_node_locked, is_deleted, deleted_at, updated_at
+                        is_favorite, is_template, is_node_locked, is_deleted, deleted_at, created_at, updated_at
                     FROM pages
                     WHERE is_deleted = 0
                     ORDER BY parent_id NULLS FIRST, order_key ASC
@@ -577,7 +578,7 @@ impl VaultDb {
                     r#"
                     SELECT
                         id, parent_id, order_key, node_type, title, icon,
-                        is_favorite, is_template, is_node_locked, is_deleted, deleted_at, updated_at
+                        is_favorite, is_template, is_node_locked, is_deleted, deleted_at, created_at, updated_at
                     FROM pages
                     WHERE is_deleted = 1
                     ORDER BY deleted_at DESC, updated_at DESC
@@ -599,6 +600,21 @@ impl VaultDb {
     pub fn purge_trash(
         &self,
         page_ids: Option<&[String]>,
+        hlc_clock: &HlcClock,
+    ) -> AppResult<Vec<String>> {
+        self.purge_selected(page_ids, None, hlc_clock)
+    }
+
+    /// Expiry is per page. A newer descendant must get its own full 30 days.
+    pub fn purge_expired_trash(&self, hlc_clock: &HlcClock) -> AppResult<Vec<String>> {
+        let cutoff = now_ms() - 30 * 86_400_000;
+        self.purge_selected(None, Some(cutoff), hlc_clock)
+    }
+
+    fn purge_selected(
+        &self,
+        page_ids: Option<&[String]>,
+        cutoff: Option<i64>,
         hlc_clock: &HlcClock,
     ) -> AppResult<Vec<String>> {
         self.with_tx(|tx| {
@@ -624,10 +640,11 @@ impl VaultDb {
                 }
                 None => {
                     let mut stmt = tx
-                        .prepare("SELECT id FROM pages WHERE is_deleted = 1")
+                        .prepare("SELECT id FROM pages WHERE is_deleted = 1
+                                  AND (?1 IS NULL OR deleted_at <= ?1)")
                         .map_err(map_sql_err)?;
                     let rows = stmt
-                        .query_map([], |r| r.get::<_, String>(0))
+                        .query_map([cutoff], |r| r.get::<_, String>(0))
                         .map_err(map_sql_err)?;
                     for r in rows {
                         target_ids.insert(r.map_err(map_sql_err)?);
@@ -682,6 +699,15 @@ impl VaultDb {
                 tx.execute("DELETE FROM blocks WHERE page_id = ?1", params![pid])
                     .map_err(map_sql_err)?;
 
+                // A zero timestamp marks an incoming permanent deletion.
+                let (deleted_at, previous): (Option<i64>, String) = tx.query_row(
+                    "SELECT deleted_at, hlc FROM pages WHERE id=?1", [pid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).map_err(map_sql_err)?;
+                if deleted_at == Some(0) {
+                    continue;
+                }
+                hlc_clock.observe(&previous);
                 let hlc = hlc_clock.tick();
                 let tombstone = serde_json::json!({
                     "id": pid,
@@ -740,7 +766,7 @@ impl VaultDb {
                     r#"
                     SELECT
                         id, parent_id, order_key, node_type, title, icon,
-                        is_favorite, is_template, is_node_locked, is_deleted, deleted_at, updated_at
+                        is_favorite, is_template, is_node_locked, is_deleted, deleted_at, created_at, updated_at
                     FROM pages
                     WHERE parent_id = ?1 AND is_deleted = 0
                     ORDER BY order_key ASC

@@ -41,9 +41,26 @@ impl Server {
             return Err(invalid("无权限。"));
         }
         match path {
+            "account/offline" => {
+                let core = self.sessions[token].core.as_ref().ok_or(AppError::NotInitialized)?;
+                let security = core.get_security_status();
+                if !security.pin_only || security.lock_state != LockState::Unlocked {
+                    return Err(AppError::ClientLocked { mode: cn_core::LockMode::Deep });
+                }
+                let mut workspaces = core.list_workspaces()?;
+                for ws in &mut workspaces {
+                    ws.local_path.clear();
+                }
+                Ok(json!({
+                    "user": self.info(token)?, "security": security,
+                    "factor": *self.accounts.offline_factor(&user.id)?,
+                    "workspaces": workspaces, "limit": self.backups.snapshot_limit(),
+                }))
+            }
             "account/security" => Ok(self.audit.events(Some(user))),
             "admin/logs" => Ok(self.audit.events(None)),
             "admin/security" => Ok(self.audit.policy()),
+            "admin/history" => Ok(json!({"limit":self.backups.snapshot_limit()})),
             "admin/smtp" => Ok(self.smtp_info()),
             "account/mcp" => Ok(self.grant_info(&user.id)),
             "admin/users" => self
@@ -129,6 +146,7 @@ impl Server {
             && matches!(
                 path,
                 "admin/security"
+                    | "admin/history"
                     | "admin/users/delete"
                     | "admin/smtp"
                     | "account/password"
@@ -155,6 +173,7 @@ impl Server {
             "account/mcp/enable" => "启用了 MCP 授权",
             "account/mcp/revoke" => "撤销了 MCP 授权",
             "admin/security" => "管理员更改了封禁策略",
+            "admin/history" => "管理员更改了文档版本保留数量",
             "admin/users/create" => "管理员创建了用户",
             "admin/users/update" => "管理员修改了账号设置",
             "admin/users/delete" => "管理员删除了用户",
@@ -200,6 +219,7 @@ impl Server {
                 | "admin/users/delete"
                 | "admin/smtp"
                 | "admin/security"
+                | "admin/history"
         ) {
             let limit = self.limits.entry(user.id.clone()).or_default();
             limit.check()?;
@@ -209,6 +229,11 @@ impl Server {
             "activity" => (),
             "account/security/read" => self.audit.read(&user)?,
             "admin/security" => return self.audit.update(&body),
+            "admin/history" => {
+                let limit: u16 = parse(body["limit"].clone())?;
+                self.backups.set_snapshot_limit(limit)?;
+                return Ok(json!({"limit":limit}));
+            }
             "admin/smtp" => return self.save_smtp(&body),
             "account/email/confirm" => return self.confirm_email(token, &body),
             "account/login-methods" => {
@@ -357,6 +382,7 @@ impl Server {
                     target.change_password(&password, true)?
                 }
                 if reset {
+                    target.login_envelope = None;
                     target.login_methods =
                         without(&target, "totp").unwrap_or_else(|_| vec!["password".into()]);
                     target.factor = None

@@ -5,7 +5,8 @@ import { connect, disconnect, nativeShell, preferences, remoteAddress, remoteSes
 import { flushAllEditors } from "@/lib/editorRegistry";
 import { formatAppError, lockClient } from "@/lib/ipc";
 import { installRemoteDownloads } from "@/lib/remoteSave";
-import { logoutWeb } from "@/lib/web";
+import { logoutWeb, SESSION_ENDED } from "@/lib/web";
+import { currentReplica, forgetOffline, lockOffline } from "@/lib/offline";
 import { useSecurityStore } from "@/stores/securityStore";
 import { ConnectionChooser } from "./ConnectionChooser";
 
@@ -61,6 +62,7 @@ export function ConnectionGate({ children }: { children: ReactNode }) {
   if (checking) return <main className="grid h-full place-items-center" role="status">正在准备 CloudNotes…</main>;
   if (ready) return <>{children}</>;
   return <ConnectionChooser servers={servers} initialAddress={servers[0] ?? ""} initialError={error}
+    onOffline={() => setReady(true)}
     onLocal={async (auto) => { await disconnect(); await enter("local", "", false, auto); setReady(true); }}
     onConnect={async (address, remember, auto) => { await enter("server", address, remember, auto); setReady(true); }}
     onTest={async (address) => { await connect(address, false); }}
@@ -69,6 +71,45 @@ export function ConnectionGate({ children }: { children: ReactNode }) {
       savePreferences({ servers: next, auto: null });
       setServers(next);
     }} />;
+}
+
+async function resetConnection() {
+  try { savePreferences({ ...preferences(), auto: null }); }
+  catch { /* Storage unavailable: there is no saved preference to restore. */ }
+  await disconnect();
+  // Reset all caches, editors, open tabs, timers and stale IPC listeners.
+  window.location.reload();
+}
+
+export async function signInAgain() {
+  await flushAllEditors(true);
+  await lockOffline(false);
+  window.dispatchEvent(new Event(SESSION_ENDED));
+}
+
+export async function logoutCurrentSession() {
+  await flushAllEditors(true);
+  const cache = currentReplica();
+  if (cache) {
+    if (cache.pending) throw new Error(`还有 ${cache.pending} 项修改待同步，请先同步。可锁定界面保留本机缓存。`);
+    await forgetOffline();
+    useSecurityStore.getState().handleLockEvent({ lock_state: "deep_locked", reason: "logout", lockout_until: null });
+    try {
+      await logoutWeb();
+    } catch {
+      // The encrypted replica is already gone. Drop the native credential
+      // even if the server is unreachable or has already expired this session.
+      if (remoteSessionId()) await resetConnection();
+    }
+    return;
+  }
+  if (!nativeShell() || remoteAddress()) {
+    await logoutWeb();
+    return;
+  }
+  // Local mode has no server session. Seal the vault before returning to the chooser.
+  await lockClient(true);
+  await resetConnection();
 }
 
 export function SwitchConnection() {
@@ -97,11 +138,8 @@ export function SwitchConnection() {
           await lockClient(true);
         }
       }
-      try { savePreferences({ ...preferences(), auto: null }); }
-      catch { /* Storage unavailable: there is no saved preference to restore. */ }
-      await disconnect();
-      // Reset all caches, editors, open tabs, timers and stale IPC listeners.
-      window.location.reload();
+      await lockOffline(false);
+      await resetConnection();
     } catch (e) {
       setError(formatAppError(e));
       setBusy(false);

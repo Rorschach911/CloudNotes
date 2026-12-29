@@ -188,6 +188,8 @@ class Client:
             raise ClientError("首次设置 PIN 将显示一次性恢复词，请在交互终端运行并关闭输出重定向。")
         if not first and not status["pin_only"]:
             raise ClientError("请先在 CloudNotes 客户端完成旧版保险库的 PIN 迁移。")
+        if not first and status.get("lock_state") == "unlocked":
+            return
         pin = getpass("设置 6 位 PIN：" if first else "6 位 PIN：")
         if not re.fullmatch(r"[0-9]{6}", pin):
             raise ClientError("PIN 必须为 6 位数字。")

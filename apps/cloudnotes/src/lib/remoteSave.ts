@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { message } from "@tauri-apps/plugin-dialog";
 import { remoteAddress, remoteSessionId } from "./connection";
 import { fileBase64, SESSION_ENDED, VAULT_LOCKED } from "./web";
+import { pauseOffline } from "./offline";
 
 export async function saveRemoteBackup(name: string, expectedSize: number) {
   const session = remoteSessionId();
@@ -19,6 +20,7 @@ async function saveAttachment(href: string, name: string, session: string, signa
   const response = await fetch(href, { cache: "no-store", redirect: "error", signal });
   if (!active()) return;
   if (response.status === 401 || response.status === 423) {
+    if (response.status === 401 && pauseOffline("SESSION_EXPIRED")) throw new Error("请重新登录后下载此附件。");
     window.dispatchEvent(new Event(response.status === 401 ? SESSION_ENDED : VAULT_LOCKED));
     return;
   }

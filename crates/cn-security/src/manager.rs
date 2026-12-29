@@ -1,5 +1,6 @@
 //! Core three-state lock machine, defense-in-depth `SecurityGuard`, and in-memory `VaultKeys` ring.
 
+mod account_login;
 mod authenticator;
 
 use std::collections::HashMap;

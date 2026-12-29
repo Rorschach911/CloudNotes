@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import React, { useEffect, useMemo } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
+import { OfflineIndicator } from "@/features/connection/OfflineIndicator";
 import { PaneView } from "@/features/workspace/PaneView";
 import { RightInspector } from "@/layouts/desktop/RightInspector";
 import { Sidebar } from "@/layouts/desktop/Sidebar";
@@ -126,6 +127,7 @@ export function MobileShell() {
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          <OfflineIndicator compact />
           <IconButton
             label="检查器"
             size="md"
@@ -205,8 +207,9 @@ export function MobileShell() {
         </nav>
       )}
 
-      {/* Slide-out Left Navigation Drawer */}
-      {mobileDrawerOpen && (
+      {/* Keep the tree and its scroll position while reading. Changing workspace
+          or locking the app discards the previous workspace's drawer. */}
+      <React.Activity key={activeWorkspaceId} mode={mobileDrawerOpen ? "visible" : "hidden"}>
         <div
           className="fixed inset-0 z-50 flex bg-[var(--cn-bg-overlay)] backdrop-blur-xs"
           onClick={() => setMobileDrawerOpen(false)}
@@ -226,7 +229,7 @@ export function MobileShell() {
             </button>
           </div>
         </div>
-      )}
+      </React.Activity>
 
       {/* Slide-over Right Inspector Sheet */}
       {inspectorOpen && (

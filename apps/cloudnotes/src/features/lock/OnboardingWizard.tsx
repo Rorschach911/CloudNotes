@@ -4,7 +4,7 @@ import { AlertTriangle, ArrowLeft, ArrowRight, Check, Copy, Printer } from "luci
 import React, { useEffect, useRef, useState } from "react";
 import { NewPinFields, readNewPin } from "./PinFields";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
-import { WebLogoutButton } from "./WebSession";
+import { LogoutButton } from "./WebSession";
 import { formatAppError } from "@/lib/ipc";
 import { useSecurityStore } from "@/stores/securityStore";
 
@@ -176,13 +176,13 @@ export function OnboardingWizard() {
             <div className="mb-5 flex items-start gap-2.5 rounded-lg border border-[var(--cn-warning)] bg-[var(--cn-warning-soft)] p-3 text-xs text-[var(--cn-text-primary)]">
               <AlertTriangle size={16} className="mt-0.5 shrink-0 text-[var(--cn-warning)]" />
               <div>
-                每次登录后仍需输入 PIN 才能查看笔记。解锁期间，服务器可读取笔记和附件。
+                正常登录后直接进入笔记，手动锁定或超时后用 PIN 解锁。服务器会保存加密的解锁凭据，可读取笔记和附件。
               </div>
             </div>
           )}
 
           {step === 1 && <SwitchConnection />}
-          {!isTauri && step === 1 && <div className="mb-4"><WebLogoutButton /></div>}
+          {!isTauri && step === 1 && <div className="mb-4"><LogoutButton /></div>}
 
           {/* Progress Stepper */}
           <div className="mb-6 grid grid-cols-3 gap-2">

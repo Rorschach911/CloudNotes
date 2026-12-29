@@ -33,6 +33,49 @@ fn build_test_manager(
 }
 
 #[test]
+fn login_envelopes_are_scoped_to_the_account_pin_and_cooldown() {
+    let dir = tempfile::tempdir().unwrap();
+    let keyring = Arc::new(MemoryKeyringStore::new());
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let mgr = build_test_manager(dir.path(), keyring, clock.clone(), false, false);
+    let (_, status) = mgr
+        .init_security(
+            "MasterPass!123",
+            Some("654321"),
+            PinFormat::Digits6,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+    let previous = mgr.seal_account_login("a").unwrap();
+    mgr.update_security_policy(UpdateSecurityPolicyInput {
+        policy: status.policy,
+        new_pin: Some("123456".into()),
+        clear_pin: None,
+        current_master_password: None,
+    })
+    .unwrap();
+    let current = mgr.seal_account_login("a").unwrap();
+    mgr.lock_client(true, "manual");
+    assert!(mgr.seal_account_login("a").is_err());
+    assert!(mgr.unlock_after_account_login("a", &previous, &[]).is_err());
+    assert!(mgr.unlock_after_account_login("b", &current, &[]).is_err());
+    assert!(mgr.require_unlocked().is_err());
+    for _ in 0..5 {
+        assert!(mgr.unlock_with_pin("987654", &[]).is_err());
+    }
+    assert!(matches!(
+        mgr.unlock_after_account_login("a", &current, &[]),
+        Err(AppError::LockoutCooldown { .. })
+    ));
+    clock.advance_secs(31);
+    mgr.unlock_after_account_login("a", &current, &[]).unwrap();
+    mgr.require_unlocked().unwrap();
+    assert_eq!(mgr.get_security_status().failed_pin_attempts, 5);
+}
+
+#[test]
 fn pin_format_validation_rules() {
     assert!(validate_pin_format("1234", PinFormat::Digits4).is_err());
     assert!(validate_pin_format("123456", PinFormat::Digits4).is_err());

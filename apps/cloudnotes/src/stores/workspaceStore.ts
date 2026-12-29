@@ -62,6 +62,7 @@ interface WorkspaceStoreState {
   createPage: (input: CreatePageInput) => Promise<PageMeta>;
   movePage: (input: MovePageInput) => Promise<PageMeta>;
   updatePageMeta: (input: UpdatePageMetaInput) => Promise<PageMeta>;
+  recordPageTime: (workspaceId: string, pageId: string, updatedAt: number) => void;
   trashPage: (workspaceId: string, pageId: string) => Promise<string[]>;
   restorePage: (workspaceId: string, pageId: string) => Promise<string[]>;
   purgeTrash: (workspaceId: string, pageIds?: string[] | null) => Promise<number>;
@@ -245,12 +246,22 @@ export const useWorkspaceStore = create<WorkspaceStoreState>((set, get) => ({
               is_favorite: meta.is_favorite,
               is_template: meta.is_template,
               is_node_locked: meta.is_node_locked,
-              updated_at: meta.updated_at,
+              updated_at: Math.max(n.updated_at, meta.updated_at),
             }
           : n,
       ),
     }));
     return meta;
+  },
+
+  recordPageTime: (workspaceId, pageId, updatedAt) => {
+    const { activeWorkspaceId, pageTree } = get();
+    if (activeWorkspaceId !== workspaceId) return;
+    const index = pageTree.findIndex((page) => page.id === pageId);
+    if (index < 0 || pageTree[index].updated_at >= updatedAt) return;
+    const next = pageTree.slice();
+    next[index] = { ...next[index], updated_at: updatedAt };
+    set({ pageTree: next });
   },
 
   trashPage: async (workspaceId, pageId) => {

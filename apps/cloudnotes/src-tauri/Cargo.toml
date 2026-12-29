@@ -23,7 +23,7 @@ cn-port.workspace = true
 cn-mcp.workspace = true
 tauri.workspace = true
 tauri-specta.workspace = true
-specta.workspace = true
+specta = { workspace = true, features = ["serde_json1"] }
 specta-typescript.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -52,3 +52,8 @@ windows = { version = "0.62.2", features = ["Media_Ocr", "Graphics_Imaging", "St
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSString", "NSURL"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWindow", "NSResponder"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSString"] }

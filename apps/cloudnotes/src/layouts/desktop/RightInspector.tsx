@@ -1,6 +1,7 @@
 import type { BacklinkItem, BlockRecord, PageSnapshotMeta } from "@cloudnotes/shared-types";
 import { Badge, Button, IconButton, Modal, Tabs, useToast } from "@cloudnotes/ui";
 import { BlockDiff } from "@/features/document/BlockConflictDialog";
+import { PageTimes } from "@/features/workspace/PageTimes";
 import { snapshotChanges } from "@/features/document/blockComparison";
 import {
   Camera,
@@ -349,7 +350,7 @@ function PageInspector({ onClose, className = "" }: RightInspectorProps) {
 
             {activePageNode && (
               <div className="rounded-lg border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-2.5 text-xs text-[var(--cn-text-secondary)]">
-                <div>最后更新：{formatDateTime(activePageNode.updated_at)}</div>
+                <PageTimes page={activePageNode} />
                 <div className="mt-1 font-mono text-[11px] text-[var(--cn-text-muted)]">
                   ID: {activePageNode.id.slice(0, 14)}…
                 </div>

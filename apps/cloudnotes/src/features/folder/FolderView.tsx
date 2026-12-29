@@ -30,6 +30,7 @@ import {
 import { SecureMediaPreviewModal } from "@/features/media/SecureMediaPreviewModal";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
+import { PageTimes } from "@/features/workspace/PageTimes";
 
 export interface FolderViewProps {
   workspaceId: string;
@@ -276,6 +277,8 @@ export function FolderView({ workspaceId, folderId, pane }: FolderViewProps) {
             </Button>
           </div>
         </div>
+
+        {folderNode && <div className="mt-2"><PageTimes page={folderNode} /></div>}
 
         {/* Filter Pills + Grid/List Toggle */}
         <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2">

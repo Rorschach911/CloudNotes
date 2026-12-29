@@ -12,11 +12,273 @@ use cn_service::AppCoreService;
 use cn_storage::{validate_blob_id, CnCryptoBlobCipher};
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
+use zeroize::Zeroizing;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 const MAX_ATTACHMENT: usize = 16 * 1024 * 1024;
 const MAX_EXPORT: u64 = 64 * 1024 * 1024;
+const READ_CHUNK: u64 = 1024 * 1024;
+
+fn offline_workspace(core: &AppCoreService, workspace_id: &str) -> AppResult<()> {
+    validate_blob_id(workspace_id)?;
+    if !core
+        .registry()
+        .read()
+        .get(workspace_id)
+        .is_some_and(|ws| ws.key_mode == cn_core::KeyMode::SharedMaster)
+    {
+        return Err(AppError::WorkspaceLocked {
+            workspace_id: workspace_id.into(),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlobUpload {
+    workspace_id: String,
+    blob_id: String,
+    bytes_base64: String,
+}
+
+fn invalid_attachment() -> AppError {
+    AppError::InvalidInput("附件未上传或内容校验失败，请重试同步。".into())
+}
+
+// An offline page may not exist on the server yet. Stage content by digest
+// before the operation batch. Unreferenced files cannot be downloaded.
+pub fn upload_offline_blob(core: &AppCoreService, args: Value, remaining: u64) -> AppResult<Value> {
+    let request: BlobUpload = super::input(args)?;
+    let ws = &request.workspace_id;
+    let id = &request.blob_id;
+    offline_workspace(core, ws)?;
+    validate_blob_id(id)?;
+    let (db, keys, dir) = core.get_or_open_db(ws)?;
+    let encoded = Zeroizing::new(request.bytes_base64);
+    if encoded.len() > MAX_ATTACHMENT.div_ceil(3) * 4 {
+        return Err(invalid_attachment());
+    }
+    let bytes = Zeroizing::new(
+        BASE64
+            .decode(encoded.as_bytes())
+            .map_err(|_| invalid_attachment())?,
+    );
+    let digest = hex::encode(Sha256::digest(&*bytes));
+    if bytes.len() > MAX_ATTACHMENT
+        || (id != &digest[..32] && id != &format!("th_{}", &digest[..28]))
+    {
+        return Err(invalid_attachment());
+    }
+    let path = cn_storage::blob_file_path(&dir, id)?;
+    let chunks = bytes
+        .len()
+        .div_ceil(cn_crypto::CNBLOB_DEFAULT_CHUNK_SIZE)
+        .max(1);
+    let size = bytes.len() + cn_crypto::CNBLOB_HEADER_SIZE + chunks * cn_crypto::AES_GCM_TAG_LEN;
+    // A retry after a lost acknowledgement consumes no additional space.
+    if !path.exists() && size as u64 > remaining {
+        return Err(AppError::InvalidInput(
+            "存储配额不足，请清空回收站或联系管理员。".into(),
+        ));
+    }
+    let cipher = CnCryptoBlobCipher::new(keys);
+    if path.exists() {
+        let header = cipher.read_file_header(&dir, id)?;
+        header.verify_context(ws, id)?;
+        if header.plain_size != bytes.len() as u64
+            || Zeroizing::new(cipher.decrypt_file_range(&dir, ws, id, 0, header.plain_size)?)
+                != bytes
+        {
+            return Err(invalid_attachment());
+        }
+    }
+    // Record that the caller proved possession of these bytes. Private local
+    // KV entries are excluded from backup, replication and client reads.
+    let marker = format!("local.upload.{id}");
+    let receipt = serde_json::to_string(&(bytes.len(), &digest))?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO workspace_kv(key,value_json,updated_at,hlc)
+             VALUES(?1,?2,?3,'local')",
+            (marker, receipt, cn_core::now_ms()),
+        )
+        .map_err(|e| AppError::StorageError(e.to_string()))?;
+        Ok(())
+    })?;
+    cn_storage::write_encrypted_blob(&dir, ws, id, &bytes, &cipher)?;
+    Ok(Value::Null)
+}
+
+// Staging and metadata submission are separate requests. A lost session
+// must not leave unreferenced ciphertext permanently consuming the quota.
+pub(super) fn expire_uploads(db: &cn_storage::VaultDb, dir: &Path) -> AppResult<()> {
+    let cutoff = cn_core::now_ms() - 24 * 60 * 60 * 1000;
+    db.with_tx(|tx| {
+        let mut stmt = tx
+            .prepare(
+                "SELECT key FROM workspace_kv WHERE key GLOB 'local.upload.*'
+             AND hlc='local' AND updated_at < ?1 LIMIT 128",
+            )
+            .map_err(|e| AppError::StorageError(e.to_string()))?;
+        let keys = stmt
+            .query_map([cutoff], |row| row.get::<_, String>(0))
+            .map_err(|e| AppError::StorageError(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| AppError::StorageError(e.to_string()))?;
+        drop(stmt);
+        for key in keys {
+            let id = &key["local.upload.".len()..];
+            let in_use: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attachments WHERE blob_id=?1 OR thumb_blob_id=?1)",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| AppError::StorageError(e.to_string()))?;
+            if !in_use {
+                if let Ok(path) = cn_storage::blob_file_path(dir, id) {
+                    match fs::remove_file(path) {
+                        Ok(()) => (),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+            tx.execute("DELETE FROM workspace_kv WHERE key=?1", [key])
+                .map_err(|e| AppError::StorageError(e.to_string()))?;
+        }
+        Ok(())
+    })
+}
+
+// Enforce the binding between an incoming operation and its encrypted files.
+// In particular, never accept paths or client-selected IDs for existing data.
+pub(super) fn validate_attachment(
+    core: &AppCoreService,
+    workspace_id: &str,
+    payload: &Value,
+) -> AppResult<()> {
+    offline_workspace(core, workspace_id)?;
+    let (db, keys, dir) = core.get_or_open_db(workspace_id)?;
+    let cipher = CnCryptoBlobCipher::new(keys);
+    let name = payload["original_name"]
+        .as_str()
+        .ok_or_else(invalid_attachment)?;
+    let mime = payload["mime_type"]
+        .as_str()
+        .ok_or_else(invalid_attachment)?;
+    let blob = payload["blob_id"].as_str().ok_or_else(invalid_attachment)?;
+    let hash = payload["sha256_plain"]
+        .as_str()
+        .ok_or_else(invalid_attachment)?;
+    if cn_port::sanitize_filename(name, "attachment.bin") != name
+        || mime.len() > 255
+        || mime.chars().any(char::is_control)
+        || hash.len() != 64
+        || hash.get(..32) != Some(blob)
+    {
+        return Err(invalid_attachment());
+    }
+    // A history copy can refer to a server attachment which is still being
+    // downloaded on this client. Permit reuse only if it is already visible.
+    let verify = |id: &str, thumb: bool| -> AppResult<()> {
+        validate_blob_id(id)?;
+        let header = cipher
+            .read_file_header(&dir, id)
+            .map_err(|_| invalid_attachment())?;
+        header.verify_context(workspace_id, id)?;
+        if !thumb && payload["size_bytes"].as_u64() != Some(header.plain_size) {
+            return Err(invalid_attachment());
+        }
+        if let Some(receipt) = db.get_kv(&format!("local.upload.{id}"))? {
+            let (size, digest): (u64, String) = serde_json::from_str(&receipt)?;
+            if header.plain_size != size
+                || size > MAX_ATTACHMENT as u64
+                || digest.len() != 64
+                || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+                || if thumb {
+                    id != format!("th_{}", &digest[..28])
+                } else {
+                    hash != digest
+                }
+            {
+                return Err(invalid_attachment());
+            }
+        } else {
+            if !db
+                .visible_attachment_blob(id)?
+                .is_some_and(|(resolved, _)| resolved == id)
+            {
+                return Err(invalid_attachment());
+            }
+            if thumb {
+                if !id.starts_with("th_") {
+                    return Err(invalid_attachment());
+                }
+            } else {
+                let matches: bool = db.with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM attachments
+                       WHERE blob_id=?1 AND sha256_plain=?2 AND is_deleted=0)",
+                        (id, hash),
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| AppError::StorageError(e.to_string()))
+                })?;
+                if !matches {
+                    return Err(invalid_attachment());
+                }
+            }
+        }
+        Ok(())
+    };
+    verify(blob, false)?;
+    if !payload["thumb_blob_id"].is_null() {
+        verify(
+            payload["thumb_blob_id"]
+                .as_str()
+                .ok_or_else(invalid_attachment)?,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReadChunk {
+    workspace_id: String,
+    blob_id: String,
+    offset: u64,
+}
+
+pub(super) fn read_chunk(core: &AppCoreService, request: ReadChunk) -> AppResult<Value> {
+    let ws = &request.workspace_id;
+    let id = &request.blob_id;
+    offline_workspace(core, ws)?;
+    validate_blob_id(id)?;
+    let (db, keys, dir) = core.get_or_open_db(ws)?;
+    if !db
+        .visible_attachment_blob(id)?
+        .is_some_and(|(found, _)| found == *id)
+    {
+        // Another device may have deleted this attachment since the last pull.
+        return Ok(Value::Null);
+    }
+    let cipher = CnCryptoBlobCipher::new(keys);
+    let header = cipher.read_file_header(&dir, id)?;
+    header.verify_context(ws, id)?;
+    let start = request.offset;
+    if start > header.plain_size || (start != 0 && start == header.plain_size) {
+        return Err(invalid_attachment());
+    }
+    let end = start.saturating_add(READ_CHUNK).min(header.plain_size);
+    let bytes = Zeroizing::new(cipher.decrypt_file_range(&dir, ws, id, start, end)?);
+    Ok(serde_json::json!({"size":header.plain_size,"bytes_base64":BASE64.encode(&*bytes)}))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,17 +348,8 @@ pub fn blob(core: &AppCoreService, workspace_id: &str, id: &str) -> AppResult<(S
     let (db, keys, dir) = core.get_or_open_db(workspace_id)?;
     // Accept attachment IDs, content IDs and thumbnail IDs, but never return
     // unreferenced files from the vault or previously deleted attachments.
-    let (blob_id, mime): (String, String) = db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT CASE WHEN thumb_blob_id = ?1 THEN thumb_blob_id ELSE blob_id END,
-                    CASE WHEN thumb_blob_id = ?1 THEN 'image/webp' ELSE mime_type END
-               FROM attachments WHERE is_deleted = 0 AND
-                    (id = ?1 OR blob_id = ?1 OR thumb_blob_id = ?1) LIMIT 1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|_| AppError::NotFound("找不到附件".into()))
-    })?;
+    let (blob_id, mime) = db.visible_attachment_blob(id)?
+        .ok_or_else(|| AppError::NotFound("找不到附件".into()))?;
     let cipher = CnCryptoBlobCipher::new(keys);
     let header = cipher.read_file_header(&dir, &blob_id)?;
     header.verify_context(workspace_id, &blob_id)?;

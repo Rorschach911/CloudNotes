@@ -1,14 +1,14 @@
-import { SwitchConnection } from "@/features/connection/ConnectionGate";
+import { logoutCurrentSession, SwitchConnection } from "@/features/connection/ConnectionGate";
 import { Button } from "@cloudnotes/ui";
 import { LogOut } from "lucide-react";
 import React, { useEffect, useState } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { ChangePassword } from "@/features/account/PersonalAccount";
 import { WebAccountContext } from "@/features/account/shared";
-import { flushAllEditors } from "@/lib/editorRegistry";
 import { formatAppError, getSecurityStatus } from "@/lib/ipc";
+import { currentReplica, LOCAL_CACHE_LOCKED, lockOffline, needsLogin, useOffline } from "@/lib/offline";
 import {
-  hasWebSession, logoutWeb, readWebSession, setWebSession, SESSION_ENDED,
+  currentWebUser, hasWebSession, readWebSession, setWebSession, SESSION_ENDED,
   VAULT_LOCKED, VAULT_QUICK_LOCKED, watchWebSession, webPost, type WebSessionUser, type WebUser,
 } from "@/lib/web";
 import { useSecurityStore } from "@/stores/securityStore";
@@ -20,7 +20,7 @@ import { LoginForm } from "./ServerLogin";
 const screen = "cn-auth-screen grid h-full place-items-center overflow-y-auto bg-[var(--cn-bg-app)] p-5";
 
 export function WebSession({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<WebUser | null>();
+  const [user, setUser] = useState<WebUser | null | undefined>(() => currentReplica() ? currentWebUser() : undefined);
   const [error, setError] = useState("");
 
   const open = (session: WebSessionUser | null) => {
@@ -33,6 +33,7 @@ export function WebSession({ children }: { children: React.ReactNode }) {
     let active = true;
     const reset = () => {
       active = false;
+      void lockOffline(false).catch(() => {});
       open(null);
       useSecurityStore.setState({ ...useSecurityStore.getInitialState(), isTauri: false });
       useWorkspaceStore.getState().clearAllDecryptedState();
@@ -43,7 +44,7 @@ export function WebSession({ children }: { children: React.ReactNode }) {
     };
     const stopWatching = watchWebSession();
     window.addEventListener(SESSION_ENDED, reset);
-    void readWebSession()
+    if (!currentReplica()) void readWebSession()
       .then((session) => { if (active) open(session); })
       .catch((err) => {
         if (active) {
@@ -80,7 +81,7 @@ export function WebSession({ children }: { children: React.ReactNode }) {
             </h1>
             <SwitchConnection />
             <ChangePassword />
-            <WebLogoutButton />
+            <LogoutButton />
           </div>
         </main>
       ) : children}
@@ -88,14 +89,15 @@ export function WebSession({ children }: { children: React.ReactNode }) {
   );
 }
 
-export function WebLogoutButton() {
+export function LogoutButton() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const logout = async () => {
+    const cache = currentReplica();
+    if (cache && !cache.pending && !window.confirm("退出登录将移除此设备上的加密缓存。若仅想暂时离开，请选择锁定。确认退出？")) return;
     setBusy(true);
     try {
-      await flushAllEditors();
-      await logoutWeb();
+      await logoutCurrentSession();
     } catch (err) {
       setError(formatAppError(err));
       setBusy(false);
@@ -124,9 +126,22 @@ export function useWebLock() {
         lock_state: quick ? "quick_locked" : "deep_locked", reason: "web_lock", lockout_until: null,
       });
     };
+    const unsubscribe = useSecurityStore.subscribe(({ status }, old) => {
+      if (status?.lock_state === "unlocked" && old.status?.lock_state !== "unlocked") lastInput = Date.now();
+    });
+    const expired = () => {
+      const status = useSecurityStore.getState().status;
+      const timeout = status?.policy.auto_lock_idle_secs ?? 0;
+      if (currentReplica() && timeout && Date.now() - lastInput >= timeout * 1000) {
+        lockLocally();
+        return true;
+      }
+      return false;
+    };
     const verify = async () => {
       const previous = useSecurityStore.getState().status;
-      if (!previous) return;
+      const cache = currentReplica();
+      if (!previous || expired() || (cache && (!cache.online || needsLogin(cache) || useOffline.getState().localUnlock))) return;
       try {
         if (!previous.initialized) {
           if (!await hasWebSession() && active) window.dispatchEvent(new Event(SESSION_ENDED));
@@ -136,6 +151,7 @@ export function useWebLock() {
         if (!active || previous !== useSecurityStore.getState().status) return;
         // A remote lock may escalate to a deep lock. Never unlock a tab from a poll.
         if (status.lock_state !== "unlocked" && previous.lock_state !== status.lock_state) {
+          void lockOffline().catch(() => {});
           useSecurityStore.setState({ status, lastLockReason: "web_lock", onboardingActive: false });
         }
       } catch {
@@ -145,12 +161,14 @@ export function useWebLock() {
     };
     const onLock = (event: Event) => {
       lockLocally(event.type === VAULT_QUICK_LOCKED);
-      void verify();
+      if (event.type !== LOCAL_CACHE_LOCKED) void verify();
     };
     const activity = (event: Event) => {
-      if (!event.isTrusted || document.hidden || useSecurityStore.getState().status?.lock_state !== "unlocked") return;
+      const status = useSecurityStore.getState().status;
+      if (!event.isTrusted || document.hidden || status?.lock_state !== "unlocked" || expired()) return;
       lastInput = Date.now();
-      if (lastInput - lastSent >= 30_000) {
+      const idle = status.policy.auto_lock_idle_secs;
+      if (lastInput - lastSent >= (idle ? Math.min(30_000, idle * 500) : 30_000)) {
         lastSent = lastInput;
         void webPost("activity").catch(() => {});
       }
@@ -158,6 +176,7 @@ export function useWebLock() {
     const events = ["pointerdown", "keydown", "input", "wheel", "touchmove"];
     for (const name of events) window.addEventListener(name, activity, { passive: true, capture: true });
     const timer = window.setInterval(verify, 15_000);
+    window.addEventListener(LOCAL_CACHE_LOCKED, onLock);
     window.addEventListener(VAULT_LOCKED, onLock);
     window.addEventListener(VAULT_QUICK_LOCKED, onLock);
     window.addEventListener("pageshow", verify);
@@ -165,8 +184,10 @@ export function useWebLock() {
     document.addEventListener("visibilitychange", verify);
     return () => {
       active = false;
+      unsubscribe();
       window.clearInterval(timer);
       for (const name of events) window.removeEventListener(name, activity, true);
+      window.removeEventListener(LOCAL_CACHE_LOCKED, onLock);
       window.removeEventListener(VAULT_LOCKED, onLock);
       window.removeEventListener(VAULT_QUICK_LOCKED, onLock);
       window.removeEventListener("pageshow", verify);

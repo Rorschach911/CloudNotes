@@ -121,6 +121,7 @@ struct Record {
 #[derive(PartialEq)]
 enum Outcome {
     Failure,
+    LoginFailure,
     Login,
     Activity,
 }
@@ -165,14 +166,14 @@ impl State {
             let mut previous = self
                 .records
                 .iter()
-                .filter(|r| r.login && r.user_id == user_id)
+                .filter(|r| r.login && r.event.success && r.user_id == user_id)
                 .peekable();
             previous.peek().is_some()
                 && !previous.any(|r| r.event.ip == ip && r.event.device == device)
         };
         self.records.push_front(Record {
             user_id,
-            login,
+            login: login || outcome == Outcome::LoginFailure,
             read: false,
             event: Event {
                 id: random_token::<16>(),
@@ -186,7 +187,7 @@ impl State {
                     event.into()
                 },
                 alert: alert || new_device,
-                success: outcome != Outcome::Failure,
+                success: !matches!(outcome, Outcome::Failure | Outcome::LoginFailure),
             },
         });
         self.records.truncate(MAX_EVENTS);
@@ -275,6 +276,11 @@ impl Audit {
         let limit = next.policy.limit(kind);
         let minutes = next.policy.lock_minutes;
         let retry = next.policy.password_retry_seconds;
+        let outcome = if matches!(kind, Kind::Recovery) {
+            Outcome::Failure
+        } else {
+            Outcome::LoginFailure
+        };
         let attempts = next.attempts(address(h), now);
         attempts.last = now;
         *attempts.count(kind) += 1;
@@ -282,12 +288,12 @@ impl Audit {
             attempts.password_retry_until = 0;
             attempts.until = now + i64::from(minutes) * 60_000;
             let message = format!("{event}，IP 已封禁 {minutes} 分钟");
-            next.append(h, user, &message, true, Outcome::Failure);
+            next.append(h, user, &message, true, outcome);
         } else {
             if password && retry > 0 {
                 attempts.password_retry_until = now + i64::from(retry) * 1000;
             }
-            next.append(h, user, event, true, Outcome::Failure);
+            next.append(h, user, event, true, outcome);
         }
         self.store(next)?;
         self.check_login(h, password)
@@ -354,7 +360,9 @@ impl Audit {
             if record.event.alert && !record.read {
                 unread += 1;
             }
-            events.push(&record.event);
+            let mut event = json!(&record.event);
+            event["login"] = json!(record.login);
+            events.push(event);
         }
         json!({ "events": events, "unread": unread })
     }
@@ -630,6 +638,8 @@ mod tests {
         let failure = &events["events"][0];
         assert_eq!(failure["alert"], true);
         assert_eq!(failure["success"], false);
+        assert_eq!(failure["login"], true);
+        assert_eq!(events["events"][1]["login"], false);
         assert_eq!(failure["device"], "test-device");
         assert_eq!(failure["ip"], "2001:db8::a");
         assert!(failure.get("user_id").is_none());

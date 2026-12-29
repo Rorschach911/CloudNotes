@@ -758,7 +758,7 @@ dependencies = [
 
 [[package]]
 name = "cloudnotes-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -788,9 +788,10 @@ dependencies = [
 
 [[package]]
 name = "cloudnotes-tauri"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
+ "block2",
  "bytes",
  "cn-core",
  "cn-crypto",
@@ -802,6 +803,7 @@ dependencies = [
  "cn-storage",
  "cn-sync",
  "mime_guess",
+ "objc2-app-kit",
  "objc2-foundation",
  "parking_lot",
  "percent-encoding",
@@ -829,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "cn-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -849,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "cn-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -870,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "cn-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cn-core",
  "hex",
@@ -886,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "cn-port"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "cn-core",
@@ -907,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "cn-search"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cn-core",
  "jieba-rs",
@@ -921,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "cn-security"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "cn-core",
@@ -946,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "cn-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "cn-core",
@@ -967,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "cn-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "cn-core",
@@ -989,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "cn-sync"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5024,6 +5026,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a5773a351e1d62c132d5038dc941320d588febbb94c19047d606b2f8c228723"
 dependencies = [
  "rustc_version",
+ "serde_json",
  "specta-macros",
 ]
 

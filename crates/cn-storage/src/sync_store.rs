@@ -304,7 +304,7 @@ fn upsert_sync_cursor_in_tx(
     Ok(())
 }
 
-fn apply_remote_op_in_tx(
+pub(crate) fn apply_remote_op_in_tx(
     tx: &Transaction<'_>,
     op: &SyncOpRecord,
     hlc_clock: &HlcClock,
@@ -339,9 +339,9 @@ fn apply_remote_page_op(
         .map_err(map_sql_err)?;
 
     if op.op_type == "delete" {
-        if let Some((local_hlc, local_deleted)) = existing {
-            // Edit-Wins (DESIGN-02 §5.4 Scenario C): if local active page has newer or concurrent edit, keep visible
-            if !local_deleted && local_hlc > op.hlc {
+        if let Some((local_hlc, _)) = existing {
+            // An older delete must not reset a newer trash deadline or undo a restore.
+            if local_hlc > op.hlc {
                 return Ok(ApplyRemoteOpOutcome {
                     applied: false,
                     conflict: None,
@@ -349,10 +349,15 @@ fn apply_remote_page_op(
                 });
             }
             let payload: Value = serde_json::from_str(&op.payload_json)?;
-            let deleted_at = payload
-                .get("deleted_at")
-                .and_then(|v| v.as_i64())
-                .unwrap_or_else(now_ms);
+            let deleted_at = if payload["purged"] == true {
+                // Expire immediately. The sweep after the pull also handles shared
+                // attachment files and must not send this tombstone back.
+                tx.execute("DELETE FROM page_snapshots WHERE page_id=?1", [&op.entity_id])
+                    .map_err(map_sql_err)?;
+                0
+            } else {
+                payload.get("deleted_at").and_then(Value::as_i64).unwrap_or_else(now_ms)
+            };
             tx.execute(
                 "UPDATE pages SET is_deleted = 1, deleted_at = ?1, updated_at = ?1, hlc = ?2 WHERE id = ?3",
                 params![deleted_at, op.hlc, op.entity_id],
@@ -407,7 +412,7 @@ fn apply_remote_page_op(
             node_lock_meta_json = excluded.node_lock_meta_json,
             is_deleted = excluded.is_deleted,
             deleted_at = excluded.deleted_at,
-            updated_at = excluded.updated_at,
+            updated_at = max(pages.updated_at, excluded.updated_at),
             hlc = excluded.hlc
         "#,
         params![
@@ -469,11 +474,16 @@ fn apply_remote_block_op(
             });
         }
 
+        let modified = serde_json::from_str::<Value>(&op.payload_json)?
+            .get("updated_at")
+            .and_then(Value::as_i64)
+            .unwrap_or(op.created_at);
         tx.execute(
             "UPDATE blocks SET is_deleted = 1, updated_at = ?1, hlc = ?2 WHERE id = ?3",
-            params![now, op.hlc, op.entity_id],
+            params![modified, op.hlc, op.entity_id],
         )
         .map_err(map_sql_err)?;
+        touch_synced_page(tx, &local_block.page_id, modified)?;
         delete_fts_entry(tx, &op.entity_id, ENTITY_BLOCK)?;
         tx.execute(
             "DELETE FROM block_links WHERE source_block_id = ?1",
@@ -626,6 +636,17 @@ fn apply_remote_block_op(
     })
 }
 
+// A block edit has its own sync operation. Preserve the page's metadata HLC
+// and only advance the displayed modification time, even for out-of-order packs.
+fn touch_synced_page(tx: &Transaction<'_>, page_id: &str, modified: i64) -> AppResult<()> {
+    tx.execute(
+        "UPDATE pages SET updated_at = ?1 WHERE id = ?2 AND updated_at < ?1",
+        params![modified, page_id],
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
 fn write_block_row(
     tx: &Transaction<'_>,
     block: &BlockRecord,
@@ -669,6 +690,7 @@ fn write_block_row(
     )
     .map_err(map_sql_err)?;
 
+    touch_synced_page(tx, &block.page_id, block.updated_at)?;
     if block.is_deleted {
         delete_fts_entry(tx, &block.id, ENTITY_BLOCK)?;
         tx.execute(

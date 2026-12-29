@@ -1403,3 +1403,32 @@ async fn test_f_lazy_attachments_and_remote_snapshot_restore() {
         "Media Heavy Page"
     );
 }
+
+#[tokio::test]
+async fn remote_purge_removes_local_history_without_restarting_the_trash_timer() {
+    let ws = "trash";
+    let (meta, keys) = create_test_vault(ws);
+    let remote = Arc::new(MockTransport::new());
+    let device = |id| TestDevice::new(ws, id, &meta, keys.clone(), remote.clone(), false);
+    let a = device("desktop");
+    let b = device("mobile");
+    let page = a.db.create_page(&CreatePageInput {
+        workspace_id: ws.into(), parent_id: None, after_page_id: None,
+        node_type: NodeType::Document, title: "Test".into(),
+        icon: None, template_id: None, is_template: None,
+    }, &a.clock).unwrap();
+    a.sync().await;
+    b.sync().await;
+    b.db.create_page_snapshot(&page.id, "manual").unwrap();
+    a.db.trash_page(&page.id, &a.clock).unwrap();
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(b.db.list_trash().unwrap().len(), 1);
+    assert_eq!(b.db.list_page_snapshots(&page.id).unwrap().len(), 1);
+    a.db.purge_trash(None, &a.clock).unwrap();
+    a.sync().await;
+    b.sync().await;
+    assert!(b.db.list_trash().unwrap().is_empty());
+    assert!(b.db.list_page_snapshots(&page.id).unwrap().is_empty());
+    assert!(!b.db.get_unpushed_ops(None).unwrap().iter().any(|op| op.entity_type == "page"));
+}

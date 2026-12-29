@@ -3,7 +3,7 @@ import { Button } from "@cloudnotes/ui";
 import { useState } from "react";
 import { hint, section, useAction } from "@/features/account/shared";
 import { NewPinFields, PinField, readNewPin } from "@/features/lock/PinFields";
-import { WebLogoutButton } from "@/features/lock/WebSession";
+import { LogoutButton } from "@/features/lock/WebSession";
 import { useSecurityStore } from "@/stores/securityStore";
 
 const deviceSettings = [
@@ -71,7 +71,7 @@ export function PinSettings({ policy }: { policy: SecurityPolicy }) {
       <section className={section}>
         <div className="flex items-center justify-between">
           <h4 className="m-0 text-sm font-semibold">自动锁定</h4>
-          {!local && <WebLogoutButton />}
+          {!local && <LogoutButton />}
         </div>
         <fieldset disabled={busy} className="min-w-0 space-y-3">
           <div className="grid gap-3 sm:grid-cols-2">

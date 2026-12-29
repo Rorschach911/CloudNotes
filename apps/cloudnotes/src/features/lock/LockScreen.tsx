@@ -1,4 +1,6 @@
 import { SwitchConnection } from "@/features/connection/ConnectionGate";
+import { OfflineAccess } from "@/features/connection/OfflineAccess";
+import { useOffline } from "@/lib/offline";
 import type { QuickCaptureTarget } from "@cloudnotes/shared-types";
 import { Badge, Button, Input, useToast } from "@cloudnotes/ui";
 import {
@@ -17,12 +19,13 @@ import { WebAccountContext } from "@/features/account/shared";
 import { NewPinFields, readNewPin } from "./PinFields";
 import { AppearanceMenu } from "./AppearanceMenu";
 import { MathChallenge } from "./MathChallenge";
-import { WebLogoutButton } from "./WebSession";
+import { LogoutButton } from "./WebSession";
 import { useSecurityStore } from "@/stores/securityStore";
 
 export function LockScreen() {
   const { pushToast } = useToast();
   const status = useSecurityStore((s) => s.status);
+  const lockedCache = useOffline(s => s.locked);
   const loading = useSecurityStore((s) => s.loading);
   const storeError = useSecurityStore((s) => s.error);
   const unlockPin = useSecurityStore((s) => s.unlockPin);
@@ -295,6 +298,7 @@ export function LockScreen() {
           <div className="space-y-4">
             <p className="text-center text-xs text-[var(--cn-text-secondary)]">
               输入 6 位数字 PIN 后自动解锁
+              {!isTauri && <span className="mt-1 block">旧版升级或重置登录凭据后，首次登录需验证一次 PIN。</span>}
             </p>
             <div className="flex justify-center gap-1.5 sm:gap-2.5">
               {pinDigits.map((digit, idx) => (
@@ -355,8 +359,9 @@ export function LockScreen() {
             </fieldset>
           </form>
         )}
+        {lockedCache && <OfflineAccess profile={lockedCache} disabled={loading} />}
         <SwitchConnection />
-        {!isTauri && <div className="mt-4 border-t border-[var(--cn-border)] pt-3"><WebLogoutButton /></div>}
+        {!isTauri && <div className="mt-4 border-t border-[var(--cn-border)] pt-3"><LogoutButton /></div>}
       </div>
 
       {/* Blind Quick Capture Box when enabled by security policy */}

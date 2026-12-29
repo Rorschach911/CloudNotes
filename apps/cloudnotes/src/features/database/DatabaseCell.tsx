@@ -157,10 +157,10 @@ export function DatabaseCell({
               e.stopPropagation();
               onOpenRowPage(row.page_id, row.title, row.icon);
             }}
-            className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--cn-text-secondary)] opacity-0 transition-opacity hover:border-[var(--cn-accent)] hover:text-[var(--cn-accent)] group-hover/title:opacity-100"
+            className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] px-1.5 py-1.5 text-[10px] text-[var(--cn-text-secondary)] transition-opacity hover:border-[var(--cn-accent)] hover:text-[var(--cn-accent)] md:py-0.5 md:opacity-0 md:group-hover/title:opacity-100"
           >
-            <FileText size={10} />
-            {!compact && <span>打开</span>}
+            <FileText size={10} className="max-md:size-4" />
+            {!compact && <span className="max-md:sr-only">打开</span>}
           </button>
         )}
       </div>
@@ -198,7 +198,7 @@ export function DatabaseCell({
       <button
         type="button"
         onClick={() => onChangeValue(!checked)}
-        className={`flex h-4 w-4 items-center justify-center rounded border transition-colors ${
+        className={`flex size-5 items-center justify-center rounded border transition-colors md:size-4 ${
           checked
             ? "border-[var(--cn-accent)] bg-[var(--cn-accent)] text-white"
             : "border-[var(--cn-border-strong)] bg-[var(--cn-bg-surface)] hover:border-[var(--cn-accent)]"
@@ -407,7 +407,7 @@ export function DatabaseCell({
           target="_blank"
           rel="noreferrer"
           onClick={(e) => e.stopPropagation()}
-          className="shrink-0 text-[var(--cn-text-muted)] opacity-0 hover:text-[var(--cn-accent)] group-hover/cell:opacity-100"
+          className="shrink-0 text-[var(--cn-text-muted)] hover:text-[var(--cn-accent)] md:opacity-0 md:group-hover/cell:opacity-100"
         >
           <ExternalLink size={11} />
         </a>

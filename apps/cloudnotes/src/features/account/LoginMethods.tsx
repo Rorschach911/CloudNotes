@@ -47,7 +47,7 @@ export function LoginMethods() {
     }}>
       <h3 className="m-0 text-sm font-semibold">登录方式</h3>
       <p className="m-0 text-sm">当前使用{current.map((method) => names[method]).join(" + ")}</p>
-      <p className={hint}>请选择一种或两种。选择两种时，每次登录都必须同时通过两项验证。登录方式不能代替 PIN 码。</p>
+      <p className={hint}>请选择一种或两种。选择两种时，每次登录都必须同时通过两项验证。登录后直接进入笔记，手动锁定或超时后用 PIN 解锁。</p>
       <fieldset className="m-0 space-y-2 border-0 p-0" disabled={busy}>
         <legend className="sr-only">选择登录方式</legend>
         {methods.map((method) => {

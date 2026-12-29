@@ -4,6 +4,7 @@ import { useEffect, useReducer, useRef, useState, type FormEvent } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { hint, useAction, useResource } from "@/features/account/shared";
 import { SwitchConnection } from "@/features/connection/ConnectionGate";
+import { OfflineAccess } from "@/features/connection/OfflineAccess";
 import { remoteAddress } from "@/lib/connection";
 import { parseAppError } from "@/lib/ipc";
 import {
@@ -228,6 +229,7 @@ function SignIn({ username, account, onLogin, navigate }: FormProps & { navigate
   }
 
   return (
+    <>
     <form onSubmit={submit}>
       <fieldset disabled={busy} className="min-w-0 space-y-4">
         {pending
@@ -264,6 +266,8 @@ function SignIn({ username, account, onLogin, navigate }: FormProps & { navigate
             </div>}
       </fieldset>
     </form>
+    {!pending && remoteAddress() && <OfflineAccess disabled={busy} onOpen={onLogin} />}
+    </>
   );
 }
 

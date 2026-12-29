@@ -1,5 +1,7 @@
 //! A native HTTP client for CloudNotes. Server pages never execute in the privileged WebView.
 //! Only this process holds the server cookie. Each connection owns its own session and origin.
+mod offline;
+pub use offline::*;
 use parking_lot::Mutex;
 use reqwest::{header, Client, Response, StatusCode};
 use serde::Serialize;
@@ -30,6 +32,9 @@ struct Endpoint {
     origin: String,
     client: Client,
     session: Mutex<Option<Login>>,
+    cache: Mutex<Option<Arc<offline::Cache>>>,
+    generation: std::sync::atomic::AtomicU64,
+    sealed: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -156,11 +161,13 @@ fn check_api(path: &str, post: bool) -> bool {
                 | "devices"
                 | "account/mcp"
                 | "account/security"
+                | "account/offline"
                 | "admin/users"
                 | "admin/devices"
                 | "admin/backups"
                 | "admin/logs"
                 | "admin/security"
+                | "admin/history"
                 | "admin/smtp"
         )
     }
@@ -186,16 +193,11 @@ fn read_cookie(response: &Response, tls: bool) -> Result<Zeroizing<String>> {
 }
 
 impl Endpoint {
-    async fn probe(address: &str) -> Result<Self> {
-        Self::probe_with_builder(address, Client::builder()).await
-    }
-
-    async fn probe_with_builder(address: &str, builder: reqwest::ClientBuilder) -> Result<Self> {
-        let (origin, private) = origin(address)?;
+    fn client(private: bool, builder: reqwest::ClientBuilder) -> Result<Client> {
         // The native proxy resolver can ignore the OS bypass list. This client
         // is scoped to one validated origin and never follows redirects.
         let builder = if private { builder.no_proxy() } else { builder };
-        let client = builder
+        builder
             .user_agent(format!(
                 "CloudNotes/{} ({})",
                 env!("CARGO_PKG_VERSION"),
@@ -205,7 +207,24 @@ impl Endpoint {
             .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(125))
             .build()
-            .map_err(transport)?;
+            .map_err(transport)
+    }
+
+    fn close_cache(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Some(cache) = self.cache.lock().take() {
+            cache.close();
+        }
+    }
+
+    async fn probe(address: &str) -> Result<Self> {
+        Self::probe_with_builder(address, Client::builder()).await
+    }
+
+    async fn probe_with_builder(address: &str, builder: reqwest::ClientBuilder) -> Result<Self> {
+        let (origin, private) = origin(address)?;
+        let client = Self::client(private, builder)?;
         // Compatibility with already deployed containers: the old health endpoint
         // returns {}. Verify the CloudNotes challenge format before asking for credentials.
         let probe = client
@@ -236,6 +255,9 @@ impl Endpoint {
             origin,
             client,
             session: Mutex::new(None),
+            cache: Mutex::new(None),
+            generation: Default::default(),
+            sealed: Default::default(),
         })
     }
 
@@ -267,6 +289,22 @@ impl Endpoint {
     async fn request(&self, path: &str, body: Option<String>, id: Option<&str>) -> Result<Reply> {
         if !check_api(path, body.is_some()) || body.as_ref().is_some_and(|b| b.len() > MAX_BODY) {
             return Err("请求路径或大小无效。".into());
+        }
+        if self.sealed.load(std::sync::atomic::Ordering::Acquire)
+            && !public_post(path)
+            && !matches!(
+                path,
+                "captcha"
+                    | "session"
+                    | "logout"
+                    | "rpc/get_security_status"
+                    | "rpc/lock_client"
+                    | "rpc/unlock_with_pin"
+                    | "rpc/recover_pin"
+                    | "rpc/migrate_pin_security"
+            )
+        {
+            return Err("LOCKED".into());
         }
         let url = format!("{}/api/{path}", self.origin);
         let request = match body {
@@ -309,6 +347,9 @@ impl Endpoint {
                     .as_str()
                     .filter(|id| valid_id(id))
                     .ok_or(MISMATCH)?;
+                self.close_cache();
+                self.sealed
+                    .store(false, std::sync::atomic::Ordering::Release);
                 *self.session.lock() = Some(Login {
                     token,
                     id: id.into(),
@@ -324,6 +365,20 @@ impl Endpoint {
                 *session = None;
             }
         }
+        if status.is_success()
+            && matches!(
+                path,
+                "rpc/unlock_with_pin" | "rpc/recover_pin" | "rpc/migrate_pin_security"
+            )
+        {
+            self.sealed
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        if status.is_success() && matches!(path, "logout" | "rpc/lock_client") {
+            self.sealed
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.close_cache();
+        }
         Ok(Reply {
             status: status.as_u16(),
             body,
@@ -332,6 +387,12 @@ impl Endpoint {
 }
 
 impl RemoteState {
+    fn replace(&self, next: Option<Arc<Endpoint>>) {
+        if let Some(old) = std::mem::replace(&mut *self.0.lock(), next) {
+            old.close_cache();
+        }
+    }
+
     fn current(&self) -> Result<Arc<Endpoint>> {
         self.0.lock().clone().ok_or_else(|| EXPIRED.into())
     }
@@ -359,14 +420,14 @@ pub async fn remote_connect(
     let endpoint = Endpoint::probe(&address).await?;
     let origin = endpoint.origin.clone();
     if activate {
-        *state.0.lock() = Some(Arc::new(endpoint));
+        state.replace(Some(Arc::new(endpoint)));
     }
     Ok(origin)
 }
 
 #[tauri::command]
 pub fn remote_disconnect(state: State<'_, RemoteState>) {
-    state.0.lock().take();
+    state.replace(None);
 }
 
 #[tauri::command]
@@ -378,16 +439,39 @@ pub async fn remote_request(
     session: Option<String>,
 ) -> Result<Reply> {
     let endpoint = state.current()?;
-    if endpoint.origin != address {
+    if endpoint.origin != address || path == "account/offline" {
         return Err(EXPIRED.into());
     }
+    if path == "activity" {
+        if let Some(cache) = endpoint.cache.lock().as_ref() {
+            cache.activity(session.as_deref());
+        }
+    }
     let reply = endpoint.request(&path, body, session.as_deref()).await?;
+    if reply.status == 200
+        && matches!(
+            path.as_str(),
+            "rpc/create_workspace"
+                | "rpc/update_workspace"
+                | "rpc/import_transfer"
+                | "rpc/unlock_independent_workspace"
+                | "rpc/update_security_policy"
+                | "rpc/switch_workspace"
+        )
+    {
+        if let Some(cache) = endpoint.cache.lock().as_ref() {
+            cache.invalidate_manifest();
+        }
+    }
     state.unchanged(&endpoint)?;
     Ok(reply)
 }
 
 async fn download(state: &RemoteState, session: &str, path: &str) -> Result<Response> {
     let endpoint = state.current()?;
+    if endpoint.sealed.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("LOCKED".into());
+    }
     let request = endpoint
         .client
         .get(format!("{}/api/{path}", endpoint.origin));
@@ -418,6 +502,9 @@ pub async fn serve_blob(
     state: &RemoteState,
     req: http::Request<Vec<u8>>,
 ) -> http::Response<Vec<u8>> {
+    if let Some(response) = offline::serve_blob_cached(state, &req) {
+        return response;
+    }
     let result = async {
         let parts: Vec<_> = req
             .uri()
@@ -544,6 +631,7 @@ mod tests {
             "account/security",
             "admin/logs",
             "admin/security",
+            "admin/history",
             "admin/smtp",
         ] {
             assert!(check_api(path, false));
@@ -552,6 +640,7 @@ mod tests {
         for path in [
             "account/security/read",
             "admin/security",
+            "admin/history",
             "admin/smtp",
             "admin/smtp/test",
         ] {

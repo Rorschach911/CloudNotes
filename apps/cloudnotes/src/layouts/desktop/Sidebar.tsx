@@ -23,6 +23,8 @@ import {
 } from "lucide-react";
 import React, { useMemo, useState } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
+import { LogoutButton } from "@/features/lock/WebSession";
+import { OfflineIndicator } from "@/features/connection/OfflineIndicator";
 import { createDatabase, formatAppError, isTauriRuntime } from "@/lib/ipc";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
@@ -748,6 +750,7 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
 
       {/* Footer: Trash + Encryption Indicator */}
       <div className="shrink-0 border-t border-[var(--cn-border)] p-2">
+        <OfflineIndicator />
         <button
           type="button"
           onClick={() => setTrashOpen(true)}
@@ -763,9 +766,12 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
           )}
         </button>
 
-        <div className="mt-1 flex items-center gap-1.5 px-2 text-[11px] text-[var(--cn-text-muted)]">
-          <ShieldCheck size={12} className="text-[var(--cn-success)]" />
-          <span>{isTauriRuntime() ? "SQLCipher 全库端到端加密" : "SQLCipher 服务器加密存储"}</span>
+        <div className="mt-1 flex flex-wrap items-center justify-end gap-1.5">
+          <div className="mr-auto flex items-center gap-1.5 pl-2 text-[11px] text-[var(--cn-text-muted)]">
+            <ShieldCheck size={12} className="text-[var(--cn-success)]" />
+            <span>{isTauriRuntime() ? "SQLCipher 全库端到端加密" : "SQLCipher 服务器加密存储"}</span>
+          </div>
+          <LogoutButton />
         </div>
       </div>
     </aside>

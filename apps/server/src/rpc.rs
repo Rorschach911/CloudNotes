@@ -6,7 +6,7 @@ mod files;
 #[cfg(test)]
 mod tests;
 
-pub use files::{blob, import_transfer};
+pub use files::{blob, import_transfer, upload_offline_blob};
 
 use cn_core::{
     AppError, AppResult, CreateWorkspaceInput, LockMode, LockState, SearchQuery,
@@ -60,6 +60,30 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
         return Err(AppError::InvalidInput("需要 JSON 对象".into()));
     }
     match cmd {
+        "offline_sync" => {
+            params!(args; workspace_id:String, request:cn_storage::replica::ReplicaRequest);
+            if !core.registry().read().get(&workspace_id)
+                .is_some_and(|w| w.key_mode == cn_core::KeyMode::SharedMaster)
+            {
+                return Err(AppError::WorkspaceLocked { workspace_id });
+            }
+            let (db, _, dir) = core.get_or_open_db(&workspace_id)?;
+            files::expire_uploads(&db, &dir)?;
+            for op in &request.ops {
+                if op.entity_type == "attachment" && op.op_type == "upsert" {
+                    let payload = serde_json::from_str(&op.payload_json)?;
+                    files::validate_attachment(core, &workspace_id, &payload)?;
+                }
+            }
+            encode(db.replica_exchange(&request, core.hlc_clock())?)
+        }
+        "offline_history" => {
+            params!(args; workspace_id:String, request:cn_storage::snapshots::offline::HistoryRequest);
+            if !core.registry().read().get(&workspace_id).is_some_and(|w|w.key_mode==cn_core::KeyMode::SharedMaster) {
+                return Err(AppError::WorkspaceLocked {workspace_id});
+            }
+            encode(core.get_or_open_db(&workspace_id)?.0.history_exchange(&request)?)
+        }
         "get_security_status" => {
             params!(args;);
             encode(core.get_security_status())
@@ -245,6 +269,7 @@ pub fn dispatch(core: &AppCoreService, cmd: &str, args: Value) -> AppResult<Valu
             )?)
         }
         "ingest_attachment_bytes" => files::upload(core, input(args)?),
+        "offline_blob_read" => files::read_chunk(core, input(args)?),
         "update_canvas_position" => {
             params!(args; workspace_id: String, page_id: String, x: u32, y: u32);
             encode(core.update_canvas_position(&workspace_id, &page_id, x, y)?)

@@ -6,6 +6,7 @@ import {
 import { useState } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { AppearanceMenu } from "@/features/lock/AppearanceMenu";
+import { OfflineAccess } from "./OfflineAccess";
 import "./connection.css";
 
 interface ConnectionChooserProps {
@@ -16,12 +17,13 @@ interface ConnectionChooserProps {
   onConnect: (address: string, remember: boolean, auto: boolean) => Promise<void>;
   onTest: (address: string) => Promise<void>;
   onRemove: (address: string) => void;
+  onOffline?: () => void;
 }
 
 type Action = "local" | "test" | "connect";
 
 export function ConnectionChooser({
-  servers, initialAddress, initialError, onLocal, onConnect, onTest, onRemove,
+  servers, initialAddress, initialError, onLocal, onConnect, onTest, onRemove, onOffline,
 }: ConnectionChooserProps) {
   const [remote, setRemote] = useState(Boolean(initialError && initialAddress));
   const [address, setAddress] = useState(initialAddress);
@@ -113,7 +115,7 @@ export function ConnectionChooser({
                 <span className="cn-connection-symbol"><Cloud size={22} /></span>
                 <span className="flex-1">
                   <strong>连接服务器</strong>
-                  <span className="cn-connection-note">在线访问服务器上的笔记，需保持联网</span>
+                  <span className="cn-connection-note">首次联网登录，普通空间可加密缓存到本机</span>
                 </span>
                 <ChevronRight size={18} />
               </button>
@@ -191,6 +193,7 @@ export function ConnectionChooser({
             )}
           </form>
         )}
+        {onOffline && <OfflineAccess disabled={busy} onOpen={onOffline} />}
       </section>
     </main>
   );

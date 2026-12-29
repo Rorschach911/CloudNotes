@@ -49,7 +49,14 @@ class ClientTests(unittest.TestCase):
                 conn.request.assert_called_once()
                 conn.close.assert_called_once()
 
-    def test_first_use_displays_the_kit_once_and_later_sessions_require_pin(self):
+    def test_verified_login_does_not_prompt_for_pin_again(self):
+        self.client.api.return_value = {**LOCKED, **UNLOCKED}
+        with patch.object(cli, "getpass") as prompt:
+            self.client.unlock()
+            prompt.assert_not_called()
+        self.client.api.assert_called_once_with("rpc/get_security_status", {})
+
+    def test_first_use_displays_the_kit_once_and_locked_sessions_require_pin(self):
         words = [f"word{i:02}" for i in range(1, 25)]
         self.client.api.side_effect = [
             {"initialized": False}, {"recovery_words": words, "status": UNLOCKED}, LOCKED, UNLOCKED,

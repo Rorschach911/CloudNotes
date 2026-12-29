@@ -23,6 +23,15 @@ use crate::state::AppCoreService;
 pub fn build_specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
         // [Public] Security & Quick Capture
+        offline_open,
+        offline_sync,
+        offline_status,
+        offline_rpc,
+        offline_set_pin,
+        offline_list,
+        offline_unlock,
+        offline_lock,
+        offline_forget,
         remote_connect,
         remote_disconnect,
         remote_request,
@@ -222,7 +231,10 @@ pub fn run() {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                     let Some(core) = backups.upgrade() else { break };
-                    let _ = tauri::async_runtime::spawn_blocking(move || core.run_due_backups()).await;
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        core.sweep_trash_if_due();
+                        core.run_due_backups();
+                    }).await;
                 }
             });
 
@@ -241,13 +253,14 @@ pub fn run() {
                     let core = window.app_handle().state::<Arc<AppCoreService>>();
                     if core.get_background_config().close_to_tray {
                         api.prevent_close();
-                        let _ = window.hide();
+                        desktop_native::hide_main_window(window.app_handle());
                         if let Some(ev) = core.handle_system_lock_event(SystemLockEvent::Minimize) {
                             desktop_native::apply_lock_side_effects(window.app_handle(), &core, &ev);
                         }
                     }
                 }
             }
+            #[cfg(not(target_os = "macos"))]
             WindowEvent::Resized(_) => {
                 if window.label() == "main" && window.is_minimized().unwrap_or(false) {
                     let core = window.app_handle().state::<Arc<AppCoreService>>();
@@ -261,8 +274,18 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building CloudNotes Tauri application");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    #[cfg(target_os = "macos")]
+    let mut stop_observing = None;
+    app.run(move |app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        RunEvent::Ready => stop_observing = desktop_native::observe_main_window(app_handle),
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => desktop_native::show_and_focus_main(app_handle),
+        RunEvent::Exit => {
+            #[cfg(target_os = "macos")]
+            if let Some(stop) = stop_observing.take() {
+                stop();
+            }
             if let Some(mcp) = app_handle.try_state::<Arc<McpServerHandle>>() {
                 mcp.stop();
             }
@@ -270,6 +293,7 @@ pub fn run() {
                 core.close_all_dbs_and_wipe_temps();
             }
         }
+        _ => {}
     });
 }
 

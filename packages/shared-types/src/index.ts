@@ -142,6 +142,7 @@ export interface PageNode {
   is_node_locked: boolean;
   is_deleted: boolean;
   deleted_at: number | null;
+  created_at: number;
   updated_at: number;
 }
 
@@ -149,7 +150,6 @@ export interface PageMeta extends PageNode {
   cover_json: string | null;
   page_props: PageProps;
   node_lock_meta_json: string | null;
-  created_at: number;
   hlc: string;
 }
 
@@ -266,6 +266,7 @@ export interface ApplyBlockMutationsResult {
   page_id: string;
   latest_hlc: string;
   applied_count: number;
+  updated_at?: number;
   updated_block_ids: string[];
   block_hlcs: Record<string, string>;
 }

@@ -96,6 +96,9 @@ pub struct User {
     pub key_expires_at: Option<i64>,
     #[serde(default)]
     pub recovery_proofs: Vec<[u8; 32]>,
+    /// Stored only in accounts.enc, bound to this account and PIN generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_envelope: Option<cn_crypto::WrappedKey>,
     pub disabled: bool,
     pub must_change: bool,
     pub quota_mb: u64,
@@ -145,6 +148,9 @@ impl User {
         }
         self.password = hash_secret_argon2(new, None)?.0;
         self.must_change = temporary;
+        if temporary {
+            self.login_envelope = None;
+        }
         self.password_expires_at = None;
         Ok(())
     }
@@ -165,6 +171,12 @@ pub struct Accounts {
     pub users: Vec<User>,
 }
 impl Accounts {
+    /// Device caches never receive a vault key. A new server installation or
+    /// a newly created account with the same name cannot reopen an old cache.
+    pub fn offline_factor(&self, user_id: &str) -> AppResult<Zeroizing<[u8; 32]>> {
+        hkdf_sha256_32(&*self.key, Some(user_id.as_bytes()), b"cloudnotes-offline-access-v1")
+    }
+
     pub fn open(root: &Path, key: [u8; 32], bootstrap: Option<&str>) -> AppResult<Self> {
         let mut accounts = Self {
             root: root.into(),
@@ -209,6 +221,7 @@ impl Accounts {
                 key_hash: None,
                 key_expires_at: None,
                 recovery_proofs: vec![],
+                login_envelope: None,
                 disabled: false,
                 must_change: weak,
                 quota_mb: 0,
@@ -318,6 +331,7 @@ impl Accounts {
             key_hash: None,
             key_expires_at: None,
             recovery_proofs: vec![],
+            login_envelope: None,
             disabled: false,
             password: hash_secret_argon2(password, None)?.0,
             must_change: true,

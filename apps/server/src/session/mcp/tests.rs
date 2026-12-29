@@ -17,6 +17,7 @@ fn excludes_locked_or_deleted_subtrees_and_unresolvable_ancestors() {
         is_node_locked: id == "lock",
         is_deleted: id == "trash",
         deleted_at: None,
+        created_at: 0,
         updated_at: 0,
     };
     let tree = [
@@ -186,7 +187,7 @@ async fn server_grant_outlives_all_clients_and_restart_until_revoked() {
     }
     assert!(s.sessions.is_empty());
     let owner = signin(&mut s, "admin");
-    assert!(s.sessions[&owner].core.is_none());
+    s.require_unlocked(&owner).unwrap();
     s.write(&owner, "account/mcp/revoke", json!({})).unwrap();
     drop(s);
     let mut s = Server::open(tmp.path(), KEY, None, false).unwrap();

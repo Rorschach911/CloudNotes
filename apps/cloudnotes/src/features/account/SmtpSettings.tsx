@@ -162,7 +162,25 @@ function SmtpPanel() {
         {current && !config.loading && (
           <div className="space-y-3" key={revision}>
             <Badge variant={current.source === "none" ? "warning" : "success"}>{sources[current.source]}</Badge>
+            <form aria-label="邮件发送测试" className="space-y-3 rounded-lg border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-3"
+              onSubmit={submit("test")}>
+              <h4 className="m-0 text-sm font-semibold">邮件发送测试</h4>
+              {current.source === "none" ? (
+                <p className={hint}>请先在下方保存 SMTP 配置，再发送测试邮件。</p>
+              ) : (
+                <>
+                  <p className={hint + " break-all"}>使用已生效的 {current.host}:{current.port} 和发件邮箱 {current.from}。如有改动，请先保存。</p>
+                  <fieldset className="m-0 min-w-0 space-y-3 border-0 p-0" disabled={busy}>
+                    <Input label="收件邮箱" name="to" type="email" defaultValue={user.email ?? ""} autoComplete="off" required />
+                    <AdminPassword />
+                  </fieldset>
+                </>
+              )}
+              <Button type="submit" disabled={blocked || current.source === "none"} loading={busy && action === "test"}>发送测试邮件</Button>
+              {action === "test" && notice}
+            </form>
             <form aria-label="保存邮件设置" className="space-y-3" onSubmit={submit("save")}>
+              <h4 className="m-0 text-sm font-semibold">发件设置</h4>
               <fieldset className="m-0 min-w-0 space-y-3 border-0 p-0" disabled={busy}>
                 <SmtpFields current={current} />
                 <AdminPassword />
@@ -184,16 +202,6 @@ function SmtpPanel() {
           </div>
         )}
       </section>
-      {current && current.source !== "none" && !config.loading && (
-        <form key={revision} aria-label="测试邮件" className={section} onSubmit={submit("test")}>
-          <h3 className="m-0 text-sm font-semibold">测试邮件</h3>
-          <p className={hint + " break-all"}>使用当前生效的 {current.host} 和发件邮箱 {current.from}。有改动时请先保存。</p>
-          <Input label="收件邮箱" name="to" type="email" defaultValue={user.email ?? ""} autoComplete="off" required />
-          <AdminPassword />
-          <Button type="submit" disabled={blocked} loading={busy && action === "test"}>发送测试邮件</Button>
-          {action === "test" && notice}
-        </form>
-      )}
     </>
   );
 }

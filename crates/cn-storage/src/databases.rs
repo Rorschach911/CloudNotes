@@ -15,7 +15,7 @@ use crate::fractional::{generate_n_keys, key_between};
 pub(crate) mod sync;
 mod cells;
 mod versions;
-pub(crate) use versions::cell_conflicts_json;
+pub(crate) use versions::{cell_conflicts_json, validate_cell_versions};
 pub use sync::collect_database_snapshot;
 use sync::Part::{Database, Field, Item, View};
 

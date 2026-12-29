@@ -69,6 +69,7 @@ import { useUiStore } from "@/stores/uiStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
 import { BlockConflictDialog } from "./BlockConflictDialog";
 import { useWorkbench } from "@/features/workspace/WorkbenchProvider";
+import { PageTimes } from "@/features/workspace/PageTimes";
 import { DocumentSession, readDraft, type Conflict, type SavedDraft } from "./documentSession";
 
 export interface DocumentViewProps {
@@ -192,6 +193,7 @@ function DocumentPane({
         }
         deferredReload.current = null;
         setPageMeta(res.page);
+        useWorkspaceStore.getState().recordPageTime(workspaceId, pageId, res.page.updated_at);
         if (!titleDirty.current) setTitleDraft(res.page.title);
         setBlocks(res.blocks);
         setEditorVersion(v => v + 1);
@@ -203,7 +205,7 @@ function DocumentPane({
         }
       }
     },
-    [session, pageId, syncTabMeta],
+    [session, workspaceId, pageId, syncTabMeta],
   );
 
   useEffect(() => {
@@ -258,6 +260,9 @@ function DocumentPane({
   const handleMutations = useCallback(
     async (mutations: BlockMutation[]) => {
       const res = await session.save(mutations);
+      if (res.updated_at !== undefined) {
+        useWorkspaceStore.getState().recordPageTime(workspaceId, pageId, res.updated_at);
+      }
       if (!isTauriRuntime()) {
         emitPageBlocksSynced({
           workspace_id: workspaceId, page_id: pageId, hlc: res.latest_hlc,
@@ -1209,6 +1214,13 @@ function DocumentPane({
                 )}
               />
             )}
+          </div>
+
+          <div className="mb-4">
+            <PageTimes page={{
+              created_at: pageMeta.created_at,
+              updated_at: Math.max(pageMeta.updated_at, pageTree.find(node => node.id === pageId)?.updated_at ?? 0),
+            }} />
           </div>
 
           {/* Database Row Properties Panel (shown automatically when this page is a row of a Multi-View Database) */}

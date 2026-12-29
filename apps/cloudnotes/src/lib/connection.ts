@@ -11,6 +11,8 @@ export function nativeShell() {
 }
 export const remoteAddress = () => origin;
 export const remoteSessionId = () => session;
+// offline_unlock restores the same endpoint in the native client.
+export function restoreRemoteAddress(address: string) { origin = address; }
 export function bindRemoteSession(id: string | null) { session = origin ? id : null; }
 
 export function preferences(): Preferences {

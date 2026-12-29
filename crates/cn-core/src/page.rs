@@ -69,6 +69,7 @@ pub struct PageNode {
     pub is_node_locked: bool,
     pub is_deleted: bool,
     pub deleted_at: Option<i64>,
+    pub created_at: i64,
     pub updated_at: i64,
 }
 

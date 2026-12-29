@@ -4,7 +4,7 @@
 
 已安装正式版的设备请保留现有应用和数据。只下载文件名以 `-android-aarch64-release.apk` 结尾的正式包，直接在原设备上打开。系统提示更新时确认安装。若提示签名冲突或要另装一个应用，请取消，核对来源和版本，切勿为升级而卸载旧版或清除数据。
 
-正式包沿用 `app.cloudnotes.desktop` 和原签名证书，每次发布都提高版本码。例如已安装版本码 1001 或 1002 的设备可更新至同签名的 1003。应用版本名称可以相同。详情参见 [Android 应用更新规则](https://developer.android.com/google/play/app-updates)。
+正式包沿用 `app.cloudnotes.desktop` 和原签名证书，每次发布都提高版本码。例如已安装版本码 1002 或 1003 的设备可更新至同签名的 0.2.0（版本码 2000）。应用版本名称可以相同。详情参见 [Android 应用更新规则](https://developer.android.com/google/play/app-updates)。
 
 ## 屏幕可用范围
 
@@ -61,7 +61,7 @@ pnpm android:apk --mode release --targets aarch64  # 先按下文配置正式签
 
 1. 在 GitHub 为 `android-release` 环境限制可部署分支为 `main`，配置人工审批。将上述签名材料以 Secrets 注入，使用 Base64 形式的 keystore。
 2. 将正式签名证书的 SHA-256 指纹写入环境变量 `ANDROID_SIGNER_SHA256`，将上一正式包的版本码写入 `ANDROID_PREVIOUS_VERSION_CODE`（首次为 0）。应从可信的既有安装包或离线密钥库核对指纹。
-3. 从 `main` 手动运行工作流，选择 `release`。工作流会在安装构建工具前一次列出所有缺失的签名配置名称。版本码留空时，取 Tauri 配置中的 `bundle.android.versionCode` 与上一正式版本码加一两者中的较大值。版本码必须大于上一正式包，必要时可在工作流中手动填写或在本地指定 `--version-code 1003`。构建时校验包名、证书和实际版本。正式发布后更新环境中的上一版本码。
+3. 从 `main` 手动运行工作流，选择 `release`。工作流会在安装构建工具前一次列出所有缺失的签名配置名称。版本码留空时，取 Tauri 配置中的 `bundle.android.versionCode` 与上一正式版本码加一两者中的较大值。版本码必须大于上一正式包，必要时可在工作流中手动填写或在本地指定 `--version-code 2000`。构建时校验包名、证书和实际版本。正式发布后更新环境中的上一版本码。
 4. 在测试机安装上一正式包，新建带附件的笔记并导出备份。使用 `adb install -r <新包路径>` 原地升级，重启后核对解锁、附件和同步状态。签名不符时应停止并核对密钥，避免卸载。
 
 ## 分享与速记

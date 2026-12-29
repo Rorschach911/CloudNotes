@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "@cloudnotes/ui/tokens.css";
+@import "./features/database/mobile.css";
 
 html,
 body,
@@ -17,6 +18,12 @@ body,
 
 * {
   box-sizing: border-box;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  html, body {
+    overscroll-behavior-x: none;
+  }
 }
 
 /* Custom thin scrollbars */

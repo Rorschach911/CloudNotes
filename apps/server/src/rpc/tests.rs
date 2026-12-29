@@ -337,3 +337,89 @@ fn encrypted_web_round_trip() {
     dispatch(&reopened, "unlock_with_pin", json!({"pin":"396125"})).unwrap();
     assert_eq!(blob(&reopened, ws, blob_id).unwrap().1, b"sample");
 }
+
+#[test]
+fn offline_blobs_verify_content_visibility_and_cleanup() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let core = AppCoreService::open_web(dir.path().into(), [3; 32]).unwrap();
+    let rpc = |cmd: &str, args| dispatch(&core, cmd, args).unwrap();
+    let init = rpc("init_pin_security", json!({"input":{"pin":"682951"}}));
+    let ws = init["default_workspace_id"].as_str().unwrap();
+    let page = rpc(
+        "create_page",
+        json!({"input":{"workspace_id":ws,"title":"Offline","node_type":"document"}}),
+    );
+    let (db, _, root) = core.get_or_open_db(ws).unwrap();
+    let bytes = vec![91u8; 1024 * 1024 + 13];
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let id = &digest[..32];
+    let upload = |blob_id: &str, remaining| {
+        upload_offline_blob(
+            &core,
+            json!({"input":{"workspace_id":ws,"blob_id":blob_id,"bytes_base64":BASE64.encode(&bytes)}}),
+            remaining,
+        )
+    };
+    let request = |offset: usize| json!({"input":{"workspace_id":ws,"blob_id":id,"offset":offset}});
+    let mut payload = json!({"blob_id":id,"sha256_plain":digest,"size_bytes":bytes.len(),
+                              "mime_type":"audio/mpeg","original_name":"note.mp3"});
+    assert!(upload("../unsafe", u64::MAX).is_err());
+    assert!(upload("abcd", u64::MAX).is_err());
+    assert!(upload(id, bytes.len() as u64).is_err());
+    assert!(files::validate_attachment(&core, ws, &payload).is_err());
+    upload(id, u64::MAX).unwrap();
+    let path = cn_storage::blob_file_path(&root, id).unwrap();
+    let ciphertext = std::fs::read(&path).unwrap();
+    assert!(!ciphertext.windows(64).any(|window| window == &bytes[..64]));
+    upload(id, 0).unwrap();
+    assert_eq!(ciphertext, std::fs::read(&path).unwrap());
+    files::validate_attachment(&core, ws, &payload).unwrap();
+    payload["size_bytes"] = json!(17);
+    assert!(files::validate_attachment(&core, ws, &payload).is_err());
+    assert!(rpc("offline_blob_read", request(0)).is_null());
+    let expire = || {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE workspace_kv SET updated_at=0 WHERE key GLOB 'local.upload.*'",
+                [],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        files::expire_uploads(&db, &root).unwrap();
+    };
+    expire();
+    assert!(!path.exists());
+    upload(id, u64::MAX).unwrap();
+    rpc(
+        "ingest_attachment_bytes",
+        json!({"input":{"workspace_id":ws,"page_id":page["id"],"original_name":"note.mp3",
+                        "mime_type":"audio/mpeg","bytes_base64":BASE64.encode(&bytes)}}),
+    );
+    expire();
+    assert!(path.exists());
+    payload["size_bytes"] = json!(bytes.len());
+    files::validate_attachment(&core, ws, &payload).unwrap();
+    for start in [0, 1024 * 1024] {
+        let value = rpc("offline_blob_read", request(start));
+        assert_eq!(value["size"], json!(bytes.len()));
+        let chunk = BASE64
+            .decode(value["bytes_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(chunk, &bytes[start..(start + 1024 * 1024).min(bytes.len())]);
+    }
+    assert!(dispatch(&core, "offline_blob_read", request(bytes.len() + 1)).is_err());
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE pages SET is_node_locked=1 WHERE id=?1",
+            [page["id"].as_str().unwrap()],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert!(rpc("offline_blob_read", request(0)).is_null());
+    assert!(blob(&core, ws, id).is_err());
+}

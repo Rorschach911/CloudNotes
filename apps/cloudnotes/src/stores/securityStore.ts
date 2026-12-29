@@ -8,7 +8,9 @@ import type {
 } from "@cloudnotes/shared-types";
 import { create } from "zustand";
 import { flushAllEditors } from "@/lib/editorRegistry";
-import { webSessionGeneration } from "@/lib/web";
+import { setWebSession, webSessionGeneration } from "@/lib/web";
+import { restoreRemoteAddress } from "@/lib/connection";
+import { currentReplica, lockOffline, openOffline, unlockOffline } from "@/lib/offline";
 import {
   formatAppError,
   getSecurityStatus,
@@ -56,9 +58,13 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
   isTauri: isTauriRuntime(),
 
   refreshStatus: async () => {
+    const generation = webSessionGeneration();
     set({ loading: true, error: null, isTauri: isTauriRuntime() });
     try {
       const status = await getSecurityStatus();
+      if (generation !== webSessionGeneration()) return null;
+      await prepareOffline(status);
+      if (generation !== webSessionGeneration()) return null;
       set({
         status,
         loading: false,
@@ -67,6 +73,7 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
       });
       return status;
     } catch (err) {
+      if (generation !== webSessionGeneration()) return null;
       set({
         loading: false,
         initializedOnce: true,
@@ -80,6 +87,7 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
     set({ loading: true, error: null, onboardingActive: true });
     try {
       const res = await initPinSecurity(input);
+      await prepareOffline(res.status, input.pin);
       set({
         status: res.status,
         loading: false,
@@ -100,6 +108,13 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
   lock: async (deep = false) => {
     // Always flush pending debounced editor mutations before locking!
     await flushAllEditors();
+    const cache = currentReplica();
+    if (cache) {
+      // The local lock must take effect even when the server request stalls.
+      get().handleLockEvent({ lock_state: "deep_locked", reason: "local_lock", lockout_until: null });
+      if (cache.online && !cache.error) void lockClient(deep).catch(() => {});
+      return;
+    }
     set({ loading: true, error: null });
     try {
       const status = await lockClient(deep);
@@ -120,9 +135,9 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
   },
 
   unlockPin: (pin) => verifyPinAction(() => unlockWithPin(pin)),
-  migratePin: (input, verification) => verifyPinAction(() => migratePinSecurity(input, verification)),
-  recoverPin: (input) => verifyPinAction(() => ipcRecoverPin(input)),
-  changePin: (currentPin, newPin) => verifyPinAction(() => ipcChangePin(currentPin, newPin)),
+  migratePin: (input, verification) => verifyPinAction(() => migratePinSecurity(input, verification), input.pin),
+  recoverPin: (input) => verifyPinAction(() => ipcRecoverPin(input), input.pin),
+  changePin: (currentPin, newPin) => verifyPinAction(() => ipcChangePin(currentPin, newPin), newPin),
 
   updatePolicy: async (input) => {
     set({ error: null });
@@ -138,6 +153,9 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
 
   handleLockEvent: (event) => {
     const prev = get().status;
+    if (event.lock_state !== "unlocked") {
+      void lockOffline().catch(err => set({ error: formatAppError(err) }));
+    }
     if (prev) {
       set({
         status: {
@@ -160,12 +178,34 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
   clearError: () => set({ error: null }),
 }));
 
-async function verifyPinAction(action: () => Promise<SecurityStatus>) {
+async function prepareOffline(status: SecurityStatus, pin?: string) {
+  if (status.initialized && status.pin_only && status.lock_state === "unlocked") {
+    await openOffline(pin);
+  }
+}
+
+export async function resumeOffline(id: string, pin: string) {
+  const { user, security, status } = await unlockOffline(id, pin);
+  const active = security.active_workspace_id;
+  if ((!active || !status.ready.includes(active)) && status.ready.length) {
+    security.active_workspace_id = status.ready[0];
+  }
+  restoreRemoteAddress(status.address);
+  setWebSession(user);
+  useSecurityStore.setState({
+    status: security, isTauri: false, loading: false, error: null, initializedOnce: true, onboardingActive: false,
+  });
+  return user;
+}
+
+async function verifyPinAction(action: () => Promise<SecurityStatus>, pin?: string) {
   const { setState, getState } = useSecurityStore;
   const generation = webSessionGeneration();
   setState({ loading: true, error: null });
   try {
     const status = await action();
+    if (generation !== webSessionGeneration()) throw new Error("登录会话已切换。");
+    await prepareOffline(status, pin);
     if (generation !== webSessionGeneration()) throw new Error("登录会话已切换。");
     setState({ status, loading: false, error: null });
     return status;
@@ -177,6 +217,7 @@ async function verifyPinAction(action: () => Promise<SecurityStatus>) {
     const latest = await getSecurityStatus().catch(() => null);
     if (generation !== webSessionGeneration()) throw err;
     if (previous === getState().status && latest && latest.lock_state !== "unlocked") {
+      await lockOffline();
       setState({ status: latest });
     }
     setState({ loading: false, error: formatAppError(err) });

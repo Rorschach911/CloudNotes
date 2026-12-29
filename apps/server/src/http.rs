@@ -28,6 +28,7 @@ pub fn router(state: Shared, dist: PathBuf) -> Router {
         .route("/api/devices/revoke", post(write))
         .route("/api/account/mcp", get(read))
         .route("/api/account/security", get(read))
+        .route("/api/account/offline", get(read))
         .route("/api/account/email/start", post(send_mail))
         .route("/api/admin/smtp/test", post(send_mail))
         .route("/api/account/{*action}", post(write))

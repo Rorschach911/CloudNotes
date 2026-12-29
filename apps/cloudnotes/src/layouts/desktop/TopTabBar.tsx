@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import React, { useMemo, useState } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
+import { OfflineIndicator } from "@/features/connection/OfflineIndicator";
 import { formatAppError, isTauriRuntime } from "@/lib/ipc";
 import { useSecurityStore } from "@/stores/securityStore";
 import { useTabsStore, type TabEntry } from "@/stores/tabsStore";
@@ -146,7 +147,7 @@ export function TopTabBar() {
       />
 
       <div className="flex h-10 items-center gap-1 px-2">
-        {!sidebarOpen && <CloudNotesLogo size={30} alt="CloudNotes" />}
+        {!sidebarOpen && <><CloudNotesLogo size={30} alt="CloudNotes" /><OfflineIndicator compact /></>}
         <IconButton
           label={sidebarOpen ? "收起侧边栏 (Ctrl+B)" : "展开侧边栏 (Ctrl+B)"}
           size="sm"

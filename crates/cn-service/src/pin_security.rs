@@ -13,6 +13,15 @@ fn internal_credential() -> String {
 }
 
 impl AppCoreService {
+    /// Host-only entry point. Never dispatch this from an RPC or IPC command.
+    pub fn unlock_after_account_login(&self, account: &str, envelope: &WrappedKey) -> AppResult<()> {
+        self.security.unlock_after_account_login(account, envelope, &self.load_all_vault_metas())?;
+        let master = self.security.get_cached_master_password()?;
+        let _ = self.load_recovery_words_with_password(&master);
+        self.after_unlock();
+        Ok(())
+    }
+
     pub fn init_pin_security(&self, input: InitPinInput) -> AppResult<InitMasterSecurityResult> {
         self.initialize_security(
             InitMasterSecurityInput {

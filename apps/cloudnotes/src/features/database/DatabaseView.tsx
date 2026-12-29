@@ -616,21 +616,21 @@ function DatabaseViewContent({
     <div
       className={
         inline
-          ? "rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-3.5 shadow-sm"
-          : "flex h-full flex-col overflow-hidden bg-[var(--cn-bg-app)]"
+          ? "cn-database rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] p-2 shadow-sm md:p-3.5"
+          : "cn-database flex h-full flex-col overflow-hidden bg-[var(--cn-bg-app)]"
       }
     >
-      <div ref={printRef} {...refresh.events} className={inline ? "space-y-3" : "flex-1 overflow-y-auto px-6 py-6 sm:px-10"}>
-        <div className={inline ? "" : "mx-auto max-w-6xl space-y-4"}>
+      <div ref={printRef} {...refresh.events} className={inline ? "" : "flex-1 overflow-y-auto px-3 py-3 md:px-10 md:py-6"}>
+        <div className={inline ? "space-y-2 md:space-y-0" : "mx-auto max-w-6xl space-y-2.5 md:space-y-4"}>
           {/* Database Header */}
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 md:flex-wrap md:gap-2">
             <Popover
               trigger={
                 <button
                   type="button"
                   title="更换多维表图标"
                   className={`flex items-center justify-center rounded-lg hover:bg-[var(--cn-bg-hover)] ${
-                    inline ? "h-8 w-8 text-xl" : "h-10 w-10 text-3xl"
+                    inline ? "h-8 w-8 text-xl" : "h-8 w-8 text-xl md:h-10 md:w-10 md:text-3xl"
                   }`}
                 >
                   {data.database.icon || "🗂️"}
@@ -660,7 +660,7 @@ function DatabaseViewContent({
               }}
               placeholder="输入多维表标题..."
               className={`min-w-0 flex-1 border-0 bg-transparent font-bold tracking-tight text-[var(--cn-text-primary)] outline-none placeholder:text-[var(--cn-text-muted)] ${
-                inline ? "text-base" : "text-2xl sm:text-3xl"
+                inline ? "text-base" : "text-xl md:text-3xl"
               }`}
             />
 
@@ -697,7 +697,7 @@ function DatabaseViewContent({
                     loading={exportingFormat !== null}
                     leftIcon={<Download size={13} />}
                   >
-                    导出
+                    <span className="max-md:sr-only">导出</span>
                   </Button>
                 }
                 content={(close) => (
@@ -738,8 +738,8 @@ function DatabaseViewContent({
               value={descDraft}
               onChange={(e) => { descriptionDirty.current = e.target.value; setDescDraft(e.target.value); }}
               onBlur={() => void commitDescription()}
-              placeholder={isTauriRuntime() ? "添加多维表描述（支持全库 SQLCipher 端到端加密）..." : "添加多维表描述…"}
-              className="w-full border-0 bg-transparent text-xs text-[var(--cn-text-muted)] outline-none"
+              placeholder="添加多维表描述…"
+              className="w-full border-0 bg-transparent text-[13px] text-[var(--cn-text-muted)] outline-none md:text-xs"
             />
           )}
 
@@ -767,13 +767,13 @@ function DatabaseViewContent({
           {/* View Tabs + Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--cn-border)] pb-2">
             {/* Views */}
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="flex items-center gap-1 max-md:w-full max-md:overflow-x-auto max-md:whitespace-nowrap md:flex-wrap">
               {data.views.map((v) => {
                 const active = v.id === activeView?.id;
                 return (
                   <div
                     key={v.id}
-                    className={`group flex items-center gap-1 rounded-md px-2.5 py-1 text-xs transition-colors ${
+                    className={`group flex min-h-9 shrink-0 items-center gap-1 rounded-md px-2.5 py-1 text-[13px] transition-colors md:min-h-0 md:text-xs ${
                       active
                         ? "bg-[var(--cn-accent-soft)] font-medium text-[var(--cn-accent)]"
                         : "text-[var(--cn-text-secondary)] hover:bg-[var(--cn-bg-hover)]"
@@ -782,7 +782,8 @@ function DatabaseViewContent({
                     <button
                       type="button"
                       onClick={() => setActiveViewId(v.id)}
-                      className="flex items-center gap-1.5"
+                      aria-pressed={active}
+                      className="flex items-center gap-1.5 max-md:min-h-7"
                     >
                       <ViewIcon type={v.view_type} />
                       <span>{v.name}</span>
@@ -792,7 +793,7 @@ function DatabaseViewContent({
                         type="button"
                         title="删除视图"
                         onClick={() => void handleDeleteView(v)}
-                        className="ml-0.5 rounded p-0.5 opacity-0 hover:bg-[var(--cn-bg-hover)] group-hover:opacity-100"
+                        className={`ml-0.5 rounded p-1.5 hover:bg-[var(--cn-bg-hover)] md:p-0.5 md:opacity-0 md:group-hover:opacity-100 ${active ? "" : "max-md:hidden"}`}
                       >
                         <X size={11} />
                       </button>
@@ -831,7 +832,7 @@ function DatabaseViewContent({
             </div>
 
             {/* Right Actions: Search, Filter, Sort, Fields, New Row */}
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="cn-database-actions flex flex-wrap items-center gap-1.5">
               <div className="relative">
                 <Search
                   size={12}
@@ -1089,7 +1090,7 @@ function DatabaseViewContent({
                 placement="bottom-end"
                 trigger={
                   <Button variant="ghost" size="sm" leftIcon={<Eye size={12} />}>
-                    字段 ({visibleFields.length}/{data.fields.length})
+                    字段<span className="max-md:sr-only"> ({visibleFields.length}/{data.fields.length})</span>
                   </Button>
                 }
                 content={(close) => {
@@ -1205,15 +1206,16 @@ function DatabaseViewContent({
             <Timeline fields={data.fields} rows={filteredRows} config={viewConfig} update={saveViewConfig} open={handleOpenRowPage} />
           )}
           {currentViewType === "table" && (
-            <div className="overflow-x-auto rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)]">
-              <table className="w-full border-collapse text-left text-xs">
+            <div className="cn-database-grid overflow-x-auto rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-surface)]">
+              <table className="w-full border-collapse text-left text-[13px] md:text-xs">
                 <thead>
                   <tr className="border-b border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] text-[var(--cn-text-secondary)]">
                     {visibleFields.map((field) => (
                       <th
                         key={field.id}
-                        style={{ minWidth: Math.max(96, field.width || 140) }}
-                        className="border-r border-[var(--cn-border)] px-2.5 py-2 font-medium last:border-r-0"
+                        data-field={field.field_type}
+                        style={{ "--field-width": `${Math.max(96, field.width || 140)}px` } as React.CSSProperties}
+                        className="border-r border-[var(--cn-border)] px-2.5 py-2 font-medium last:border-r-0 md:min-w-[var(--field-width)]"
                       >
                         <div className="flex items-center gap-1.5">
                           <span className="text-[11px] opacity-70">
@@ -1223,7 +1225,7 @@ function DatabaseViewContent({
                         </div>
                       </th>
                     ))}
-                    <th className="w-10 px-2 py-2 text-center text-[var(--cn-text-muted)]">操作</th>
+                    <th className="w-10 px-2 py-2 text-center whitespace-nowrap text-[var(--cn-text-muted)]">操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1233,7 +1235,7 @@ function DatabaseViewContent({
                         colSpan={visibleFields.length + 1}
                         className="px-4 py-8 text-center text-xs text-[var(--cn-text-muted)]"
                       >
-                        暂无匹配记录，点击右上角「新建记录」添加一行。
+                        暂无匹配记录，点击「新建记录」添加一行。
                       </td>
                     </tr>
                   ) : (
@@ -1269,7 +1271,7 @@ function DatabaseViewContent({
                               type="button"
                               title="删除记录"
                               onClick={() => void handleDeleteRow(row)}
-                              className="rounded p-1 text-[var(--cn-text-muted)] opacity-0 transition-opacity hover:bg-[var(--cn-danger-soft)] hover:text-[var(--cn-danger)] group-hover:opacity-100"
+                              className="rounded p-2.5 text-[var(--cn-text-muted)] transition-opacity hover:bg-[var(--cn-danger-soft)] hover:text-[var(--cn-danger)] md:p-1 md:opacity-0 md:group-hover:opacity-100"
                             >
                               <Trash2 size={12} />
                             </button>
@@ -1476,7 +1478,7 @@ function DatabaseViewContent({
           {/* =============================================================== */}
           {currentViewType === "calendar" && (
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Button
                     variant="secondary"
@@ -1579,7 +1581,7 @@ function DatabaseViewContent({
                         return (
                           <div
                             key={idx}
-                            className={`group min-h-[88px] border-r border-b border-[var(--cn-border)] p-1.5 ${
+                            className={`group min-h-16 border-r border-b border-[var(--cn-border)] p-0.5 md:min-h-[88px] md:p-1.5 ${
                               inMonth ? "" : "bg-[var(--cn-bg-subtle)] opacity-40"
                             }`}
                           >
@@ -1601,7 +1603,7 @@ function DatabaseViewContent({
                                     onClick={() =>
                                       void handleCreateRow({ [calendarDateField.id]: dateStr })
                                     }
-                                    className="rounded p-0.5 text-[var(--cn-text-muted)] opacity-0 hover:bg-[var(--cn-bg-hover)] hover:text-[var(--cn-accent)] group-hover:opacity-100"
+                                    className="rounded p-0.5 text-[var(--cn-text-muted)] hover:bg-[var(--cn-bg-hover)] hover:text-[var(--cn-accent)] md:opacity-0 md:group-hover:opacity-100"
                                   >
                                     <Plus size={11} />
                                   </button>
@@ -1616,7 +1618,7 @@ function DatabaseViewContent({
                                       }
                                       className="flex w-full items-center gap-1 truncate rounded bg-[var(--cn-accent-soft)] px-1.5 py-0.5 text-left text-[11px] font-medium text-[var(--cn-accent)] hover:opacity-85"
                                     >
-                                      <span>{row.icon || "📄"}</span>
+                                      <span className="max-md:hidden">{row.icon || "📄"}</span>
                                       <span className="truncate">{row.title}</span>
                                     </button>
                                   ))}
@@ -1709,16 +1711,16 @@ function DatabaseViewContent({
                   <div
                     key={row.id}
                     onClick={() => handleOpenRowPage(row.page_id, row.title, row.icon)}
-                    className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-[var(--cn-bg-subtle)]"
+                    className="flex cursor-pointer justify-between gap-1 px-3.5 py-2.5 hover:bg-[var(--cn-bg-subtle)] max-md:flex-col md:items-center md:gap-3"
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       <span className="text-base">{row.icon || "📄"}</span>
-                      <span className="truncate text-xs font-medium text-[var(--cn-text-primary)]">
+                      <span className="truncate text-sm font-medium text-[var(--cn-text-primary)] md:text-xs">
                         {row.title}
                       </span>
                     </div>
                     <div
-                      className="flex shrink-0 items-center gap-2"
+                      className="flex shrink-0 flex-wrap items-center gap-2 md:flex-nowrap"
                       onClick={(e) => e.stopPropagation()}
                     >
                       {inlineFields.map((f) => (

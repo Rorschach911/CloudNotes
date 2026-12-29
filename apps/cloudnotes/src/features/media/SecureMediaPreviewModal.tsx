@@ -20,6 +20,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { detectMediaCategory, formatBytes, formatDateTime } from "@/lib/format";
 import { formatAppError, isTauriRuntime, openAttachmentExternal, resolveBlobUrl } from "@/lib/ipc";
 import { SESSION_ENDED, VAULT_LOCKED } from "@/lib/web";
+import { pauseOffline } from "@/lib/offline";
 
 // Configure PDF.js worker via Vite asset URL (bundled locally, zero CDN requests)
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -56,7 +57,7 @@ export function PdfCanvasReader({ blobUrl }: { blobUrl: string }) {
       try {
         const resp = await fetch(blobUrl);
         if (!resp.ok) {
-          if (!isTauriRuntime() && resp.status === 401) window.dispatchEvent(new Event(SESSION_ENDED));
+          if (!isTauriRuntime() && resp.status === 401 && !pauseOffline("SESSION_EXPIRED")) window.dispatchEvent(new Event(SESSION_ENDED));
           if (!isTauriRuntime() && resp.status === 423) window.dispatchEvent(new Event(VAULT_LOCKED));
           throw new Error(`HTTP ${resp.status} 无法读取加密流`);
         }

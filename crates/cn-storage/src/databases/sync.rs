@@ -124,7 +124,7 @@ impl Part {
 
     // A single encoder for writes, legacy backfill and snapshots. Keep the
     // projection prefixes aligned with the database API's row decoders.
-    fn select(self) -> &'static str {
+    pub(crate) fn select(self) -> &'static str {
         match self {
             Self::Database => "SELECT id, page_id, title, icon, description, is_inline,
                 auto_id_prefix, next_auto_id, created_at, updated_at, hlc, is_deleted FROM databases",
@@ -137,7 +137,7 @@ impl Part {
         }
     }
 
-    fn encode(self, row: &rusqlite::Row<'_>, device: &str) -> AppResult<SyncOpRecord> {
+    pub(crate) fn encode(self, row: &rusqlite::Row<'_>, device: &str) -> AppResult<SyncOpRecord> {
         let payload_json = match self {
             Self::Database => {
                 serde_json::to_string(&super::row_to_db_meta(row).map_err(map_sql_err)?)?
