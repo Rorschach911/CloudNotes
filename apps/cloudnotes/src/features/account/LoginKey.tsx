@@ -3,6 +3,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useState } from "react";
 import { nativeShell } from "@/lib/connection";
 import { formatDateTime } from "@/lib/format";
+import { updateRememberedAccount } from "@/lib/loginMemory";
 import { webPost, type WebUser } from "@/lib/web";
 import { keyDeadline, keyDurations, keyExpired, localDeadline } from "./keyExpiry";
 import { CurrentPassword, hint, loginMethods, onlyLoginMethod, section, useAction, useWebAccount } from "./shared";
@@ -131,7 +132,9 @@ export function LoginKey() {
           void run(async () => {
             if (action === "revoke") {
               if (onlyKey || !user.has_key) return;
-              update(await webPost<WebUser>("account/key/revoke", { password }));
+              const account = await webPost<WebUser>("account/key/revoke", { password });
+              await updateRememberedAccount(account, true);
+              update(account);
             } else {
               const expires_at = keyDeadline(String(data.get("duration")), String(data.get("deadline") ?? ""));
               if (action === "expiry") {
@@ -142,6 +145,7 @@ export function LoginKey() {
                 const { key, ...account } = await webPost<WebUser & { key: string }>(
                   "account/key/create", { password, expires_at },
                 );
+                await updateRememberedAccount(account, true);
                 setSecret(key);
                 update(account);
               }

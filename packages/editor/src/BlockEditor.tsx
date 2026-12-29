@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import type {
   BlockMutation,
   BlockPreview,
@@ -102,8 +103,10 @@ export interface BlockEditorProps {
   pageProps?: Partial<PageProps>;
   readOnly?: boolean;
   isMobile?: boolean;
-  /** Render the built-in MobileEditorToolbar inside BlockEditor when `isMobile` is true (default: true). */
+  /** Render the built-in toolbar when `isMobile` is true (default: true). */
   showMobileToolbar?: boolean;
+  /** Optional host outside the scrolling document, e.g. above the app's bottom navigation. */
+  mobileToolbarContainer?: HTMLElement | null;
   debounceMs?: number;
   shortcuts?: EditorShortcuts;
   onMutations: (mutations: BlockMutation[]) => Promise<void> | void;
@@ -235,6 +238,7 @@ const PageEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(function Page
     readOnly = false,
     isMobile = false,
     showMobileToolbar = true,
+    mobileToolbarContainer,
     debounceMs = 300,
     shortcuts,
     onMutations,
@@ -616,6 +620,10 @@ const PageEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(function Page
     .filter(Boolean)
     .join(" ");
 
+  const mobileToolbar = isMobile && showMobileToolbar && !effectiveReadOnly
+    ? <MobileEditorToolbar editor={editor} onUploadFile={onUploadFile} />
+    : null;
+
   return (
     <EditorRuntimeContext.Provider value={runtimeValue}>
       <div className={shellClasses} data-page-id={pageId} data-workspace-id={workspaceId}>
@@ -653,14 +661,15 @@ const PageEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(function Page
             )}
           </div>
 
-          <div className="cn-bubble-menu-host">
-            {editor && !effectiveReadOnly && (
+          {/* TipTap reparents the menu. Unmount its host when switching to read-only. */}
+          {editor && !effectiveReadOnly && (
+            <div className="cn-bubble-menu-host">
               <FloatingBubbleMenu
                 editor={editor}
                 onConvertSelectionToPageLink={handleConvertSelectionToPageLink}
               />
-            )}
-          </div>
+            </div>
+          )}
 
           <EditorContent editor={editor} />
 
@@ -708,9 +717,9 @@ const PageEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(function Page
           </div>
         </div>
 
-        {isMobile && showMobileToolbar && !effectiveReadOnly && (
-          <MobileEditorToolbar editor={editor} onUploadFile={onUploadFile} />
-        )}
+        {mobileToolbar && mobileToolbarContainer
+          ? createPortal(mobileToolbar, mobileToolbarContainer)
+          : mobileToolbar}
       </div>
     </EditorRuntimeContext.Provider>
   );

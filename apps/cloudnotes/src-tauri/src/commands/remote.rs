@@ -1,6 +1,8 @@
 //! A native HTTP client for CloudNotes. Server pages never execute in the privileged WebView.
 //! Only this process holds the server cookie. Each connection owns its own session and origin.
+mod login_key;
 mod offline;
+pub use login_key::*;
 pub use offline::*;
 use parking_lot::Mutex;
 use reqwest::{header, Client, Response, StatusCode};
@@ -433,15 +435,27 @@ pub fn remote_disconnect(state: State<'_, RemoteState>) {
 #[tauri::command]
 pub async fn remote_request(
     state: State<'_, RemoteState>,
+    core: State<'_, Arc<cn_service::AppCoreService>>,
     address: String,
     path: String,
     body: Option<String>,
     session: Option<String>,
+    saved_key_user: Option<String>,
 ) -> Result<Reply> {
     let endpoint = state.current()?;
     if endpoint.origin != address || path == "account/offline" {
         return Err(EXPIRED.into());
     }
+    let body = match saved_key_user {
+        Some(user) => Some(login_key::login_body(
+            &cn_security::OsKeyringStore::for_data_dir(core.data_dir()),
+            &address,
+            &user,
+            &path,
+            body.as_deref(),
+        )?),
+        None => body,
+    };
     if path == "activity" {
         if let Some(cache) = endpoint.cache.lock().as_ref() {
             cache.activity(session.as_deref());

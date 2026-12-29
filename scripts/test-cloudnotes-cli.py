@@ -1,5 +1,5 @@
 """Exercise terminal login and PIN prompts without a real account or network."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 from io import StringIO
 from pathlib import Path
@@ -11,7 +11,7 @@ spec = importlib.util.spec_from_file_location("cloudnotes_cli", Path(__file__).w
 cli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cli)
 
-ACCOUNT = {"admin": True, "must_change": False}
+ACCOUNT = {"id": "u1", "username": "alice", "admin": True, "must_change": False}
 LOCKED = {"initialized": True, "pin_only": True, "lock_state": "deep_locked"}
 UNLOCKED = {"lock_state": "unlocked"}
 KEY = "cnk1_" + "a" * 64
@@ -24,6 +24,12 @@ class Terminal(StringIO):
 
 class ClientTests(unittest.TestCase):
     def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        home = patch.object(Path, "home", return_value=self.home)
+        home.start()
+        self.addCleanup(home.stop)
         self.client = cli.Client("https://notes.example.org")
         self.client.api = Mock()
 
@@ -133,6 +139,107 @@ class ClientTests(unittest.TestCase):
             call("captcha"), call("login", {"username":"alice","password":"pw","captcha_id":"a","answer":"11"}),
             call("login/verify", {"challenge":"test","key":KEY}),
         ])
+
+    def test_reuses_verified_file_across_runs_for_the_same_server_and_account(self):
+        path = self.home / "login.cnkey"
+        path.write_text(KEY)
+        account = {**ACCOUNT, "email": "alice@example.org", "session_id": "session-secret"}
+        self.client.api.side_effect = [{"challenge": "test", "next_method": "password"}, account]
+        with patch.object(cli, "getpass", return_value="password-secret"):
+            self.client.sign_in("key", path)
+        saved = self.client.login_path.read_text()
+        for private in (KEY, "password-secret", "session-secret", "alice@example.org"):
+            self.assertNotIn(private, saved)
+
+        again = cli.Client("https://NOTES.example.org:443/")
+        again.api = Mock(return_value=account)
+        with patch.object(cli, "getpass") as prompt, redirect_stderr(StringIO()) as notice:
+            again.sign_in("key", None)
+            prompt.assert_not_called()
+        self.assertIn("alice", notice.getvalue())
+        self.assertNotIn(KEY, notice.getvalue())
+        again.api.assert_called_once_with("login", {"key": KEY})
+        for username in ("", "Alice@example.org"):
+            again.api = Mock(side_effect=[{"id": "a", "image": "b"}, {"challenge": "c", "next_method": "key"}, account])
+            with patch("builtins.input", side_effect=[username, "11"]) as question, patch.object(cli, "show_captcha"), \
+                    patch.object(cli, "getpass", side_effect=["password-secret"]), redirect_stderr(StringIO()):
+                again.sign_in("password", None)
+            self.assertIn("alice", question.call_args_list[0].args[0])
+            self.assertEqual(again.api.call_args_list[1].args[1]["username"], username or "alice")
+            again.api.assert_called_with("login/verify", {"challenge": "c", "key": KEY})
+
+    def test_does_not_reuse_a_file_for_other_origins_or_accounts_or_after_a_failed_import(self):
+        path = self.home / "login.cnkey"
+        path.write_text(KEY)
+        self.client.api.side_effect = [{"challenge": "test", "next_method": "totp"}, cli.ClientError("invalid")]
+        with patch.object(cli, "getpass", return_value="123456"), self.assertRaises(cli.ClientError):
+            self.client.sign_in("key", path)
+        self.assertFalse(self.client.login_path.exists())
+        self.client.api = Mock(return_value=ACCOUNT)
+        self.client.sign_in("key", path)
+        pasted = "cnk1_" + "b" * 64
+        other = cli.Client("https://notes.example.org:444")
+        other.api = Mock(return_value=ACCOUNT)
+        with patch.object(cli, "getpass", return_value=pasted):
+            other.sign_in("key", None)
+        other.api.assert_called_once_with("login", {"key": pasted})
+        self.assertNotIn(pasted, other.login_path.read_text())
+        self.client.api = Mock(side_effect=[{"id": "a", "image": "b"}, {**ACCOUNT, "username": "bob", "id": "u2"}])
+        with patch("builtins.input", side_effect=["bob", "11"]), patch.object(cli, "show_captcha"), \
+                patch.object(cli, "getpass", side_effect=["pw", pasted]):
+            self.client.sign_in("password+key", None)
+        self.assertEqual(self.client.api.call_args.args[1]["key"], pasted)
+        saved = self.client.login_path.read_text()
+        self.assertIn("bob", saved)
+        self.assertNotIn("login.cnkey", saved)
+
+    def test_changed_or_missing_key_file_falls_back_to_paste_and_can_be_replaced_and_forgotten(self):
+        path = self.home / "login.cnkey"
+        replacement = self.home / "new.cnkey"
+        replacement.write_text("cnk1_" + "b" * 64)
+        self.client.api.return_value = ACCOUNT
+        for missing in (True, False):
+            path.write_text(KEY)
+            self.client.sign_in("key", path)
+            if missing:
+                path.unlink()
+            else:
+                path.write_text(replacement.read_text())
+            with patch.object(cli, "getpass", return_value=KEY) as prompt, redirect_stderr(StringIO()):
+                self.client.sign_in("key", None)
+            prompt.assert_called_once()
+            self.client.api.assert_called_with("login", {"key": KEY})
+        self.client.sign_in("key", path)
+        self.client.sign_in("key", replacement)
+        self.assertIn("new.cnkey", self.client.login_path.read_text())
+        with patch.object(cli.sys, "argv", ["cli", "https://notes.example.org", "forget"]), \
+                patch.object(cli.Client, "api") as api, redirect_stdout(StringIO()):
+            cli.main()
+            api.assert_not_called()
+        self.assertFalse(self.client.login_path.exists())
+        self.assertTrue(replacement.is_file())
+
+    def test_recovery_keeps_a_valid_file_but_cannot_transfer_it_to_a_new_account(self):
+        path = self.home / "login.cnkey"
+        path.write_text(KEY)
+        challenge = {"positions": [1, 3, 24], "challenge": "test"}
+        other = {**ACCOUNT, "id": "u2"}
+        self.client.api.side_effect = [ACCOUNT, challenge, ACCOUNT, other, challenge, other]
+        self.client.sign_in("key", path)
+        with patch("builtins.input", return_value=""), patch.object(cli, "getpass", return_value="word"):
+            self.client.sign_in("words", None)
+            self.client.api.assert_any_call("login/recovery/start", {"username": "alice"})
+            with self.assertRaisesRegex(cli.ClientError, "账号不符"), redirect_stderr(StringIO()):
+                self.client.sign_in("key", None)
+            self.client.sign_in("words", None)
+            self.assertNotIn("login.cnkey", self.client.login_path.read_text())
+
+    def test_unavailable_login_storage_does_not_block_login(self):
+        with patch.object(Path, "home", return_value=self.home / "missing" / "home"), redirect_stderr(StringIO()):
+            client = cli.Client("https://notes.example.org")
+            client.api = Mock(return_value=ACCOUNT)
+            with patch.object(cli, "getpass", return_value=KEY):
+                self.assertEqual(client.sign_in("key", None), (ACCOUNT, None))
 
     def test_recovery_requests_only_three_distinct_ordered_positions(self):
         for positions in ([1, 1, 3], [1, 2, 3, 4], [1, 2, 25], [3, 2, 1]):

@@ -55,12 +55,14 @@ export async function disconnect() {
 
 // Always load the bundled UI. Only the Rust client can attach the in-memory
 // HttpOnly cookie, and only to the selected CloudNotes origin.
-export async function serverFetch(path: string, init: RequestInit): Promise<Response> {
+export async function serverFetch(path: string, init: RequestInit, savedKeyUser?: string): Promise<Response> {
+  if (savedKeyUser && !origin) throw new Error("服务器连接已切换，请重新登录。");
   if (!origin) return fetch("/api/" + path, init);
   const address = origin;
   const id = session;
   const { status, body } = await invoke<{status: number; body: string}>("remote_request", {
     address, path, body: init.body ?? null, session: id,
+    ...(savedKeyUser && { savedKeyUser }),
   });
   if (origin !== address || session !== id) throw new Error("连接或账号已切换。");
   return new Response(body, { status, headers: { "Content-Type": "application/json" } });

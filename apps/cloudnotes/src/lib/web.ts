@@ -1,4 +1,5 @@
-import { bindRemoteSession, serverFetch } from "./connection";
+import { bindRemoteSession, remoteAddress, serverFetch } from "./connection";
+import { savedKeyProof, type LastLogin } from "./loginMemory";
 import { currentReplica, needsLogin, pauseOffline, useOffline } from "./offline";
 import type { AppError, ExportResult } from "@cloudnotes/shared-types";
 
@@ -82,6 +83,7 @@ type PasswordProof = { password: string; code?: never; key?: never };
 type AuthenticatorProof = { code: string; password?: never; key?: never };
 type KeyProof = { key: string; password?: never; code?: never };
 type LoginCredentials =
+  | ({ username: "" } | { challenge: string }) & { savedKey: LastLogin }
   | ({ username: string; captcha_id: string; answer: string } & (PasswordProof | AuthenticatorProof))
   | ({ username: "" } & KeyProof)
   | ({ challenge: string } & (PasswordProof | AuthenticatorProof | KeyProof))
@@ -93,8 +95,18 @@ export interface LoginChallenge {
 }
 
 export async function loginWeb(credentials: LoginCredentials): Promise<WebSessionUser | LoginChallenge> {
-  const result = await webPost<WebSessionUser | { challenge: string; next_method?: LoginMethod }>(
-    "words" in credentials ? "login/recovery" : "challenge" in credentials ? "login/verify" : "login", credentials,
+  let body: unknown = credentials;
+  let nativeUser: string | undefined;
+  if ("savedKey" in credentials) {
+    const { savedKey, ...step } = credentials;
+    const proof = await savedKeyProof(savedKey);
+    nativeUser = proof.nativeUser;
+    body = nativeUser ? step : { ...step, key: await readLoginKey(proof.key ?? "") };
+    if (remoteAddress() !== savedKey.address) throw new Error("服务器连接已切换，请重新登录。");
+  }
+  const result = await webRequest<WebSessionUser | { challenge: string; next_method?: LoginMethod }>(
+    "words" in credentials ? "login/recovery" : "challenge" in credentials ? "login/verify" : "login",
+    "POST", body, nativeUser,
   );
   if ("challenge" in result) {
     // Older servers only issued a challenge for password followed by Authenticator.
@@ -166,7 +178,7 @@ export async function uploadTransfer(file: File, code: string, isSameServer: () 
   });
 }
 
-async function webRequest<T>(path: string, method: "GET" | "POST", body?: unknown): Promise<T> {
+async function webRequest<T>(path: string, method: "GET" | "POST", body?: unknown, savedKeyUser?: string): Promise<T> {
   const authenticated = method === "GET"
     ? path !== "captcha"
     : !["login", "login/verify", "login/recovery", "login/recovery/start", "password/start", "password/reset"].includes(path);
@@ -184,7 +196,7 @@ async function webRequest<T>(path: string, method: "GET" | "POST", body?: unknow
   }
   const response = await serverFetch(path, {
     ...options, method, headers, body: JSON.stringify(body),
-  });
+  }, savedKeyUser);
   const data = await response.json().catch(() => {
     if (response.ok) throw new Error("服务器返回了无效响应，请检查部署地址。");
     return null;

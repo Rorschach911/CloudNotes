@@ -5,6 +5,7 @@ import base64
 from contextlib import contextmanager
 from datetime import datetime
 from getpass import GetPassWarning, getpass
+from hashlib import sha256
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 from http.cookies import CookieError, SimpleCookie
 from io import BytesIO
@@ -34,6 +35,24 @@ def printable(text):
     return "".join(c if c.isprintable() else "?" for c in str(text))
 
 
+def read_key_file(path):
+    if not path.is_file() or path.stat().st_size > 256:
+        raise ClientError("登录密钥文件无效。")
+    with path.open("rb") as stream:
+        data = stream.read(257)
+    if len(data) > 256 or not re.fullmatch(rb"cnk1_[0-9a-f]{64}", data.strip()):
+        raise ClientError("登录密钥格式无效。")
+    return data.strip().decode("ascii")
+
+
+def fingerprint(*fields):
+    return sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def valid_username(value):
+    return isinstance(value, str) and re.fullmatch(r"[\w.-]{2,40}", value)
+
+
 class Client:
     def __init__(self, url):
         parts = urlsplit(url)
@@ -53,6 +72,49 @@ class Client:
                 raise ClientError("必须使用 HTTPS，只有本机回环地址可使用 HTTP。")
         self.host, self.port = host, parts.port
         self.cookie = self.session = None
+        port = self.port if self.port is not None else (443 if self.https else 80)
+        self.server = fingerprint(parts.scheme, parts.hostname, port)
+
+    @property
+    def login_path(self):
+        return Path.home() / ".cloudnotes-cli-logins" / (self.server + ".json")
+
+    def last_login(self):
+        try:
+            hint = json.loads(self.login_path.read_text(encoding="utf-8"))
+            if isinstance(hint, dict) and valid_username(hint.get("username")):
+                if all(isinstance(hint.get(k), str) and hint[k] for k in ("path", "fingerprint", "owner")):
+                    return hint
+                return {"username": hint["username"]}
+        except (OSError, RuntimeError, ValueError):
+            pass  # Login must work even when preferences are unavailable.
+        return {}
+
+    def remember_login(self, account, key_file):
+        # Only called once every requested factor succeeded. Never serialize the
+        # session or any credential. Bind file identity to the selected server.
+        username, user_id = account.get("username"), account.get("id")
+        if not valid_username(username) or "challenge" in account:
+            return
+        hint = {"username": username}
+        if (key_file and user_id and account.get("has_key") is not False
+                and "key" in (account.get("login_methods") or ["key"])):
+            hint.update(path=key_file["path"], fingerprint=key_file["fingerprint"],
+                        owner=fingerprint(self.server, user_id))
+            if isinstance(account.get("email"), str) and account["email"]:
+                hint["email_hash"] = fingerprint(self.server, account["email"].lower())
+        try:
+            path = self.login_path
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+            try:
+                with tmp:
+                    tmp.write(json.dumps(hint).encode())
+                os.replace(tmp.name, path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+        except (OSError, RuntimeError):
+            print("本机无法保存登录偏好，下次请手动输入。", file=sys.stderr)
 
     @contextmanager
     def request(self, path, data=None):
@@ -106,8 +168,13 @@ class Client:
             return value
 
     def sign_in(self, method, key_file):
+        previous = self.last_login()
+        default = previous.get("username", "")
+        if method != "key":
+            label = "用户名" if method == "words" else "用户名或已验证邮箱"
+            label += f"（回车使用 {default}）" if default else ""
+            username = input(label + "：").strip() or default
         if method == "words":
-            username = input("用户名：").strip()
             challenge = self.api("login/recovery/start", {"username": username})
             positions = challenge["positions"]
             if (not isinstance(positions, list) or len(positions) != 3
@@ -115,13 +182,16 @@ class Client:
                     or sorted(set(positions)) != positions):
                 raise ClientError("恢复词序号无效。")
             words = [getpass(f"第 {pos} 个恢复词：").strip() for pos in positions]
-            return self.api("login/recovery", {
+            account = self.api("login/recovery", {
                 "username": username, "challenge": challenge["challenge"], "words": words,
-            }), None
+            })
+            same_owner = previous.get("owner") == fingerprint(self.server, account.get("id"))
+            self.remember_login(account, previous if same_owner else None)
+            return account, None
 
         credentials = {}
         if method != "key":
-            credentials["username"] = input("用户名或已验证邮箱：").strip()
+            credentials["username"] = username
             if "password" in method:
                 credentials["password"] = getpass("登录密码：")
             while True:
@@ -131,14 +201,31 @@ class Client:
                 if answer:
                     break
             credentials.update(captcha_id=challenge["id"], answer=answer)
+        selected = None
+
         def read_key():
-            if key_file is None:
-                key = getpass("登录密钥：").strip()
-            else:
-                if not key_file.is_file() or key_file.stat().st_size > 256:
-                    raise ClientError("登录密钥文件无效。")
-                with key_file.open("rb") as stream:
-                    key = stream.read(257).decode("ascii").strip()
+            nonlocal selected
+            if key_file is not None:
+                path = key_file.resolve()
+                key = read_key_file(path)
+                selected = {"path": str(path), "fingerprint": fingerprint(self.server, key)}
+                return key
+            name = credentials.get("username", default).lower()
+            saved = previous.get("path")
+            matches = name == default.lower() or fingerprint(self.server, name) == previous.get("email_hash")
+            if saved and matches:
+                try:
+                    path = Path(saved)
+                    if path.is_absolute():
+                        key = read_key_file(path)
+                        if fingerprint(self.server, key) == previous.get("fingerprint"):
+                            selected = previous
+                            print(f"已加载 {default} 的密钥文件。可用 --key-file 更换或用 forget 遗忘。", file=sys.stderr)
+                            return key
+                except (ClientError, OSError, ValueError):
+                    pass
+                print("已记住的密钥文件不可用或已变化，请粘贴密钥或重新指定 --key-file。", file=sys.stderr)
+            key = getpass("登录密钥：").strip()
             if not re.fullmatch(r"cnk1_[0-9a-f]{64}", key):
                 raise ClientError("登录密钥格式无效。")
             return key
@@ -168,6 +255,9 @@ class Client:
             account = self.api("login/verify", verify)
             if "challenge" in account:
                 raise ClientError("服务器重复请求二次验证。")
+        if selected is previous and previous.get("owner") != fingerprint(self.server, account.get("id")):
+            raise ClientError("登录账号与已记住的账号不符，请重新指定 --key-file。")
+        self.remember_login(account, selected)
         return account, credentials.get("password")
 
     def change_password(self, password):
@@ -276,19 +366,24 @@ def show_captcha(uri):
 def main():
     parser = argparse.ArgumentParser(description="交互登录 CloudNotes，操作完成后自动注销。")
     parser.add_argument("url", help="服务根地址，如 https://notes.example.com")
-    parser.add_argument("action", choices=("login", "devices", "password", "backup"), nargs="?", default="devices")
+    parser.add_argument("action", choices=("login", "devices", "password", "backup", "forget"), nargs="?",
+                        default="devices", help="默认查看设备。forget 仅清除本机对该服务器的登录记忆")
     parser.add_argument("--method", default="password",
                         choices=("password", "totp", "key", "password+totp", "password+key", "totp+key", "words"),
                         help="首先使用的登录方式，默认使用密码")
-    parser.add_argument("--key-file", type=Path, help="从 .cnkey 文件导入登录密钥，省略时交互输入")
+    parser.add_argument("--key-file", type=Path, help="指定 .cnkey 文件，省略时优先复用上次验证成功的文件")
     parser.add_argument("--all", action="store_true", help="管理员查看全部账号的登录设备")
     parser.add_argument("--latest", action="store_true", help="下载已有最新备份，不创建新备份")
     parser.add_argument("--output", type=Path, help="已存在的备份下载目录，默认为当前目录")
     args = parser.parse_args()
     if ((args.all and args.action != "devices") or ((args.latest or args.output) and args.action != "backup")
-            or (args.key_file and args.method == "words")):
+            or (args.key_file and (args.method == "words" or args.action == "forget"))):
         parser.error("请检查操作与参数是否匹配。")
     client = Client(args.url)
+    if args.action == "forget":
+        client.login_path.unlink(missing_ok=True)
+        print("已遗忘该服务器的账号和密钥文件路径，原密钥文件保留。")
+        return
     if not sys.stdin.isatty():
         raise ClientError("请在交互终端中登录，密码不接受管道输入。")
     warnings.simplefilter("error", GetPassWarning)

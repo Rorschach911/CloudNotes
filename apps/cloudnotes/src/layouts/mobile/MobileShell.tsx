@@ -23,6 +23,7 @@ import { useUiStore } from "@/stores/uiStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
 
 export function MobileShell() {
+  const shellRef = React.useRef<HTMLDivElement>(null);
   const workspaces = useWorkspaceStore((s) => s.workspaces);
   const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
   const pageTree = useWorkspaceStore((s) => s.pageTree);
@@ -94,8 +95,31 @@ export function MobileShell() {
     };
   }, [setMobileEditing]);
 
+  // Some mobile browsers only shrink the visual viewport for the keyboard.
+  // Native WebViews that already resized need no additional keyboard inset.
+  React.useLayoutEffect(() => {
+    const shell = shellRef.current;
+    const viewport = window.visualViewport;
+    if (!mobileEditing || !shell || !viewport) return;
+    const fitKeyboard = () => {
+      const bottom = viewport.offsetTop + viewport.height;
+      const covered = viewport.scale === 1 && bottom < window.innerHeight;
+      shell.style.maxHeight = covered ? `${bottom}px` : "";
+      shell.style.paddingBottom = covered ? "" : "env(safe-area-inset-bottom)";
+    };
+    fitKeyboard();
+    viewport.addEventListener("resize", fitKeyboard);
+    viewport.addEventListener("scroll", fitKeyboard);
+    return () => {
+      viewport.removeEventListener("resize", fitKeyboard);
+      viewport.removeEventListener("scroll", fitKeyboard);
+      shell.style.maxHeight = "";
+      shell.style.paddingBottom = "";
+    };
+  }, [mobileEditing]);
+
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--cn-bg-app)]">
+    <div ref={shellRef} className="flex h-full w-full flex-col overflow-hidden bg-[var(--cn-bg-app)]">
       {/* Workspace accent bar */}
       <div
         className="h-[2.5px] w-full shrink-0"
@@ -147,7 +171,7 @@ export function MobileShell() {
         </div>
       </header>
 
-      {/* Main Content Area (with built-in MobileEditorToolbar inside BlockEditor) */}
+      {/* Main Content Area */}
       <main className="min-h-0 flex-1 overflow-hidden">
         <PaneView
           workspaceId={activeWorkspaceId}

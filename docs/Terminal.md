@@ -38,6 +38,15 @@ python3 -m venv ~/.cloudnotes-cli
 ~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py https://notes.example.com devices --method password+key
 ```
 
+命令行按服务器分别记住上次成功登录的用户名。下次提示输入账号时，直接回车即可复用。通过 `--key-file` 登录成功后，脚本在 `~/.cloudnotes-cli-logins/` 记录文件路径和校验指纹，不复制密钥内容。下次选择密钥登录或同一账号的第二步需要密钥时，会自动读取该文件。文件移动或被替换后，请重新指定 `--key-file`。手动粘贴的密钥不会保存。
+
+第一条命令复用密钥文件。第二条命令在本机清除该服务器的登录记录，保留原文件，无需连接服务器。
+
+```sh
+~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py https://notes.example.com login --method key
+~/.cloudnotes-cli/bin/python scripts/cloudnotes-cli.py https://notes.example.com forget
+```
+
 无法使用常规登录方式时，追加 `--method words`，按提示输入用户名及指定位置的 3 个恢复词。恢复词登录后，查看设备和管理账号仍需 PIN。主动修改登录密码还需提供当前密码。
 
 管理员可查看全部账号的登录设备。任何用户都可以主动修改自己的账号密码。

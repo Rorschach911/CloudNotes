@@ -41,7 +41,7 @@ New vaults include three editable guides. Start a travel journal, press `/` to a
 - Insert an image inline or attach the original file. Uploaded videos stay as attachments. Supported video links play in the note when the provider and network allow it.
 - Pick a light, reading, dark or Misty Aurora theme, or follow the device appearance.
 
-Open **检查器 → 信息 → 历史版本** to compare or restore document content. The trash keeps deleted pages for 30 days. Permanent deletion removes the page and its history. Locked workspaces catch up on expiry when reopened. Server administrators can [set a per-document limit](docs/Docker.md#版本留存与回收站) of 1–1000 versions under **账号管理 → 版本留存**.
+Open **检查器 → 信息 → 历史版本** to compare or restore document content. Tap the trash icon at the top of a document or choose **文档树 → 更多操作 → 移至回收站** to move the page and its children to the trash. You can restore them for 30 days. Permanent deletion removes the page and its history. Locked workspaces catch up on expiry when reopened. Server administrators can [set a per-document limit](docs/Docker.md#版本留存与回收站) of 1–1000 versions under **账号管理 → 版本留存**.
 
 ## Run your own server
 

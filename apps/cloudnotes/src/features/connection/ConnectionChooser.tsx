@@ -16,11 +16,11 @@ interface ConnectionChooserProps {
   onLocal: (auto: boolean) => Promise<void>;
   onConnect: (address: string, remember: boolean, auto: boolean) => Promise<void>;
   onTest: (address: string) => Promise<void>;
-  onRemove: (address: string) => void;
+  onRemove: (address: string) => void | Promise<void>;
   onOffline?: () => void;
 }
 
-type Action = "local" | "test" | "connect";
+type Action = "local" | "test" | "connect" | "remove";
 
 export function ConnectionChooser({
   servers, initialAddress, initialError, onLocal, onConnect, onTest, onRemove, onOffline,
@@ -46,12 +46,15 @@ export function ConnectionChooser({
     resetNotice();
   }
 
-  async function run(action: Action) {
-    if (busy || (action !== "local" && !url)) return;
+  async function run(action: Action, server = url) {
+    if (busy || (action !== "local" && !server)) return;
     setPending(action);
     resetNotice();
     try {
-      if (action === "local") {
+      if (action === "remove") {
+        await onRemove(server);
+        if (url === server) updateAddress("");
+      } else if (action === "local") {
         await onLocal(auto);
       } else if (action === "connect") {
         await onConnect(url, remember, remember && auto);
@@ -180,10 +183,7 @@ export function ConnectionChooser({
                         <bdi>{server}</bdi>
                       </button>
                       <IconButton variant="danger" size="lg" label={`移除地址 ${server}`}
-                        disabled={busy} onClick={() => {
-                          onRemove(server);
-                          if (url === server) updateAddress("");
-                        }}>
+                        disabled={busy} onClick={() => void run("remove", server)}>
                         <Trash2 size={15} />
                       </IconButton>
                     </li>

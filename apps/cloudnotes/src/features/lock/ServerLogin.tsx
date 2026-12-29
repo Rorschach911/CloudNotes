@@ -7,6 +7,7 @@ import { SwitchConnection } from "@/features/connection/ConnectionGate";
 import { OfflineAccess } from "@/features/connection/OfflineAccess";
 import { remoteAddress } from "@/lib/connection";
 import { parseAppError } from "@/lib/ipc";
+import { canRememberKey, forgetLogin, lastLogin, rememberLogin, watchLogin, type LastLogin } from "@/lib/loginMemory";
 import {
   loginWeb, readLoginKey, resetWebPassword, startPasswordReset, startRecoveryLogin,
   type LoginChallenge, type LoginMethod, type RecoveryChallenge, type WebSessionUser,
@@ -22,12 +23,22 @@ const select = "h-9 w-full rounded-lg border border-[var(--cn-border-strong)] bg
 
 export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initialError: string }) {
   const [page, setPage] = useState<Page>("login");
-  const [username, setUsername] = useState("");
+  const [saved, setSaved] = useState(() => lastLogin());
+  const [revision, resetSignIn] = useReducer((n: number) => n + 1, 0);
+  const [username, setUsername] = useState(saved?.identifier ?? "");
   const [error, setError] = useState(initialError);
   const address = remoteAddress();
+  useEffect(() => watchLogin(address, current => {
+    // A different tab may have logged in. Discard any in-progress proof or challenge.
+    resetSignIn();
+    setSaved(current);
+    setPage("login");
+    setUsername(current?.identifier ?? "");
+    setError("");
+  }), [address]);
   function navigate(next: Page) {
     setError("");
-    if (next !== "login" && username.includes("@")) setUsername("");
+    if (next !== "login" && username.includes("@")) setUsername(username === saved?.identifier ? saved.username : "");
     setPage(next);
   }
   const account = (
@@ -53,7 +64,12 @@ export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initial
           <p className="text-xs text-[var(--cn-danger)]">当前连接未加密，建议改用 HTTPS。</p>}
         {error && <p role="alert" className="text-xs text-[var(--cn-danger)]">{error}</p>}
         {page === "login"
-          ? <SignIn username={username.trim()} account={account} onLogin={onLogin} navigate={navigate} />
+          ? <SignIn key={revision} username={username.trim()} account={account} onLogin={onLogin} navigate={navigate}
+              saved={saved} forget={async (keyOnly) => {
+                await forgetLogin(address, keyOnly, saved?.id);
+                setSaved(lastLogin(address));
+                if (!keyOnly) setUsername("");
+              }} />
           : <Recover page={page} username={username.trim()} account={account} onLogin={onLogin}
               back={() => navigate("login")} />}
       </section>
@@ -66,9 +82,25 @@ function AuthenticatorCode({ autoFocus = false }: { autoFocus?: boolean }) {
     pattern="[0-9]{6}" maxLength={6} required placeholder="输入 6 位数字" />;
 }
 
-function LoginKeyInput({ autoFocus }: { autoFocus: boolean }) {
+function LoginKeyInput({ autoFocus, saved, forget }: {
+  autoFocus: boolean; saved?: LastLogin; forget: () => void;
+}) {
+  const [replace, setReplace] = useState(false);
   const [paste, setPaste] = useState(false);
   const [fileName, setFileName] = useState("");
+  if (saved && !replace) return (
+    <div>
+      <input type="hidden" name="useSavedKey" value="yes" />
+      <div role="status" className="flex items-center gap-2 rounded-lg bg-[var(--cn-bg-elevated)] p-3 text-sm">
+        <FileKey size={18} className="shrink-0 text-[var(--cn-accent)]" aria-hidden />
+        <span className="break-all">已加载 <bdi>{saved.username}</bdi> 的登录密钥</span>
+      </div>
+      <div className="mt-1 flex justify-between">
+        <Button variant="ghost" size="sm" onClick={() => setReplace(true)}>更换密钥</Button>
+        <Button variant="ghost" size="sm" onClick={forget}>忘记本机密钥</Button>
+      </div>
+    </div>
+  );
   return (
     <div>
       {paste
@@ -88,6 +120,14 @@ function LoginKeyInput({ autoFocus }: { autoFocus: boolean }) {
         onClick={() => { setPaste(!paste); setFileName(""); }}>
         {paste ? "改用密钥文件" : "改为粘贴密钥"}
       </button>
+      {saved && <button type="button" className="ml-4 min-h-8 text-xs text-[var(--cn-accent)]"
+        onClick={() => { setReplace(false); setFileName(""); }}>使用本机密钥</button>}
+      {canRememberKey()
+        ? <label className={hint + " flex min-h-8 items-center gap-2"}>
+            <input type="checkbox" name="rememberKey" key={String(paste)} defaultChecked={!paste} />
+            在本机记住密钥，公共设备请勿勾选
+          </label>
+        : <p className={hint}>此浏览器需要 HTTPS 和本机存储权限才能记住密钥。</p>}
     </div>
   );
 }
@@ -123,8 +163,7 @@ function LoginCards({ selected, choose }: { selected: LoginMethod; choose: (meth
   );
 }
 
-function LoginInput({ method, first }: { method: LoginMethod; first?: LoginMethod }) {
-  if (method === "key") return <LoginKeyInput autoFocus={!!first} />;
+function LoginInput({ method, first }: { method: Exclude<LoginMethod, "key">; first?: LoginMethod }) {
   if (method === "password") {
     return <Input label="登录密码" type="password" name="password" autoComplete="current-password"
       required autoFocus={!!first} leftIcon={<LockKeyhole size={15} />} />;
@@ -138,8 +177,7 @@ function LoginInput({ method, first }: { method: LoginMethod; first?: LoginMetho
 }
 
 // Read one credential from the active step. Never carry it into the next request.
-async function readProof(method: LoginMethod, form: FormData) {
-  if (method === "key") return { key: await readLoginKey(form.get("key") ?? "") };
+function readProof(method: Exclude<LoginMethod, "key">, form: FormData) {
   if (method === "password") return { password: String(form.get("password") ?? "") };
   return { code: String(form.get("code") ?? "").trim() };
 }
@@ -169,18 +207,29 @@ function usePasswordRetry() {
   return { seconds: Math.ceil(remaining / 1000), wait, until };
 }
 
-function SignIn({ username, account, onLogin, navigate }: FormProps & { navigate: (page: Page) => void }) {
-  const [method, setMethod] = useState<LoginMethod>("password");
+function SignIn({ username, account, onLogin, navigate, saved, forget }: FormProps & {
+  navigate: (page: Page) => void; saved?: LastLogin; forget: (keyOnly: boolean) => Promise<void>;
+}) {
+  const [method, setMethod] = useState<LoginMethod>(saved?.method ?? "password");
   const [pending, setPending] = useState<LoginChallenge & { expiresAt: number }>();
+  const firstKey = useRef<string | null | undefined>(undefined);
   const [answer, setAnswer] = useState("");
   const { run, busy, notice, clearNotice } = useAction();
   const captcha = useResource<{ id: string; image: string }>("captcha");
   const needsCaptcha = !pending && method !== "key";
   const active = pending?.next_method ?? method;
+  const savedKey = saved?.hasKey && (!username ||
+    [saved.username, saved.identifier, saved.keyEmail].some(value => value?.toLowerCase() === username.toLowerCase())) ? saved : undefined;
   const retry = usePasswordRetry();
   const waiting = active === "password" && retry.seconds > 0;
   const restart = !!pending && active === "password" && retry.until >= pending.expiresAt;
   const submitLabel = restart ? "请返回登录" : pending ? "验证并登录" : "登录";
+
+  useEffect(() => {
+    if (!pending) return;
+    const timer = window.setTimeout(() => { firstKey.current = undefined; }, pending.expiresAt - Date.now());
+    return () => { window.clearTimeout(timer); firstKey.current = undefined; };
+  }, [pending]);
 
   // Replace a two-minute captcha after a long wait without polling while idle.
   const captchaTime = useRef(0);
@@ -196,11 +245,19 @@ function SignIn({ username, account, onLogin, navigate }: FormProps & { navigate
   }
 
   async function authenticate(form: FormData) {
-    const proof = await readProof(active, form);
-    if (pending) return loginWeb({ challenge: pending.challenge, ...proof });
-    if (proof.key !== undefined) return loginWeb({ username: "", key: proof.key });
+    if (active === "key") {
+      const step = pending ? { challenge: pending.challenge } : { username: "" as const };
+      if (form.has("useSavedKey") && savedKey) {
+        return { result: await loginWeb({ ...step, savedKey }), imported: undefined };
+      }
+      const key = await readLoginKey(form.get("key") ?? "");
+      const result = await loginWeb({ ...step, key });
+      return { result, imported: form.has("rememberKey") ? key : null };
+    }
+    const proof = readProof(active, form);
+    if (pending) return { result: await loginWeb({ challenge: pending.challenge, ...proof }), imported: firstKey.current };
     if (!username || !captcha.data || !answer) throw new Error("请填写账号和加法验证码。");
-    return loginWeb({ username, captcha_id: captcha.data.id, answer, ...proof });
+    return { result: await loginWeb({ username, captcha_id: captcha.data.id, answer, ...proof }), imported: undefined };
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -209,11 +266,15 @@ function SignIn({ username, account, onLogin, navigate }: FormProps & { navigate
     const form = new FormData(event.currentTarget);
     void run(async () => {
       try {
-        const result = await authenticate(form);
+        const { result, imported } = await authenticate(form);
         if ("challenge" in result) {
+          firstKey.current = imported;
           setAnswer("");
           setPending({ ...result, expiresAt: Date.now() + 180_000 });
         } else {
+          firstKey.current = undefined;
+          const stored = await rememberLogin(result, method, method === "key" ? "" : username, imported);
+          if (!stored && imported) window.alert("登录成功，但无法保存本机密钥。下次登录时请重新导入。");
           onLogin(result);
         }
       } catch (error) {
@@ -239,7 +300,9 @@ function SignIn({ username, account, onLogin, navigate }: FormProps & { navigate
             </div>
           : <LoginCards selected={method} choose={(value) => { setMethod(value); clearNotice(); }} />}
         {needsCaptcha && account}
-        <LoginInput key={pending ? "verify" : method} method={active} first={pending ? method : undefined} />
+        {active === "key"
+          ? <LoginKeyInput autoFocus={!!pending} saved={savedKey} forget={() => void run(() => forget(true))} />
+          : <LoginInput key={pending ? "verify" : method} method={active} first={pending ? method : undefined} />}
         {needsCaptcha && <>
           <MathChallenge image={captcha.data?.image ?? ""} answer={answer} onAnswer={setAnswer}
             onRefresh={() => { clearNotice(); refresh(); }} disabled={busy || captcha.loading} />
@@ -264,6 +327,8 @@ function SignIn({ username, account, onLogin, navigate }: FormProps & { navigate
               <Button variant="ghost" onClick={() => navigate("reset")}>找回密码</Button>
               <Button variant="ghost" onClick={() => navigate("recovery")}>恢复词登录</Button>
             </div>}
+        {!pending && saved && <Button variant="ghost" size="sm" className="w-full"
+          onClick={() => void run(() => forget(false))}>忘记本机账号{saved.hasKey ? "和密钥" : ""}</Button>}
       </fieldset>
     </form>
     {!pending && remoteAddress() && <OfflineAccess disabled={busy} onOpen={onLogin} />}
@@ -291,6 +356,7 @@ function Recover({ page, username, account, onLogin, back }: FormProps & {
         try {
           const result = await loginWeb({ username, challenge: recovery.challenge, words });
           if ("challenge" in result) throw new Error("恢复词验证未完成，请重新获取序号。");
+          await rememberLogin(result, "password", username);
           onLogin(result);
         } catch (error) {
           setRecovery(undefined);

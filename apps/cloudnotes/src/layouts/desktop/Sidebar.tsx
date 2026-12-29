@@ -25,6 +25,7 @@ import React, { useMemo, useState } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { LogoutButton } from "@/features/lock/WebSession";
 import { OfflineIndicator } from "@/features/connection/OfflineIndicator";
+import { MoveToTrashDialog } from "@/features/modals/MoveToTrashDialog";
 import { createDatabase, formatAppError, isTauriRuntime } from "@/lib/ipc";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
@@ -49,14 +50,12 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
   const loadPageTree = useWorkspaceStore((s) => s.loadPageTree);
   const movePage = useWorkspaceStore((s) => s.movePage);
   const updatePageMeta = useWorkspaceStore((s) => s.updatePageMeta);
-  const trashPage = useWorkspaceStore((s) => s.trashPage);
 
   const tabs = useTabsStore((s) => s.tabs);
   const activeTabId = useTabsStore((s) => s.activeTabId);
   const openPage = useTabsStore((s) => s.openPage);
   const openInSplit = useTabsStore((s) => s.openInSplit);
   const syncTabMeta = useTabsStore((s) => s.syncTabMeta);
-  const removeTabsForPages = useTabsStore((s) => s.removeTabsForPages);
   const resetForWorkspace = useTabsStore((s) => s.resetForWorkspace);
 
   const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
@@ -68,6 +67,8 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [trashPageId, setTrashPageId] = useState<string | null>(null);
+  const trashTarget = trashPageId && pageTree.find(n => n.id === trashPageId && !n.is_deleted);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{
     id: string;
@@ -224,17 +225,6 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
       });
     } catch (err) {
       pushToast({ title: "创建副本失败", description: formatAppError(err), variant: "error" });
-    }
-  };
-
-  const handleTrash = async (node: PageNode) => {
-    if (!activeWorkspaceId) return;
-    try {
-      const affected = await trashPage(activeWorkspaceId, node.id);
-      removeTabsForPages(affected.length > 0 ? affected : [node.id]);
-      pushToast({ title: `已移入回收站：${node.title}`, variant: "info" });
-    } catch (err) {
-      pushToast({ title: "移至回收站失败", description: formatAppError(err), variant: "error" });
     }
   };
 
@@ -399,9 +389,9 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
             <span className="min-w-0 flex-1 truncate">{node.title || "无标题"}</span>
           )}
 
-          {/* Hover actions */}
+          {/* Touch users need visible actions without hovering a row. */}
           <div
-            className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100"
+            className="flex shrink-0 items-center gap-0.5 transition-opacity md:pointer-fine:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
             onClick={(e) => e.stopPropagation()}
           >
             <IconButton
@@ -415,7 +405,7 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
             <Popover
               placement="bottom-end"
               trigger={
-                <IconButton label="更多操作" size="xs">
+                <IconButton label="更多操作" size="xs" className="max-md:min-w-8 max-md:min-h-8">
                   <MoreHorizontal size={13} />
                 </IconButton>
               }
@@ -500,7 +490,7 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
                   <button
                     type="button"
                     onClick={() => {
-                      void handleTrash(node);
+                      setTrashPageId(node.id);
                       close();
                     }}
                     className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-xs text-[var(--cn-danger)] hover:bg-[var(--cn-danger-soft)]"
@@ -747,6 +737,10 @@ export function Sidebar({ onSelectPageAfter, className = "" }: SidebarProps) {
           </div>
         )}
       </div>
+
+      {activeWorkspaceId && trashTarget && (
+        <MoveToTrashDialog workspaceId={activeWorkspaceId} page={trashTarget} onClose={() => setTrashPageId(null)} />
+      )}
 
       {/* Footer: Trash + Encryption Indicator */}
       <div className="shrink-0 border-t border-[var(--cn-border)] p-2">

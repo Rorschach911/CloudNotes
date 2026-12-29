@@ -35,6 +35,7 @@ import {
   Plus,
   Smile,
   Star,
+  Trash2,
   Type,
   Unlock,
 } from "lucide-react";
@@ -64,6 +65,7 @@ import {
 import { DatabaseView } from "@/features/database/DatabaseView";
 import { RowPropertiesHeader } from "@/features/database/RowPropertiesHeader";
 import { PdfCanvasReader, SecureMediaPreviewModal } from "@/features/media/SecureMediaPreviewModal";
+import { MoveToTrashDialog } from "@/features/modals/MoveToTrashDialog";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
@@ -152,7 +154,9 @@ function DocumentPane({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [savingSnapshot, setSavingSnapshot] = useState(false);
+  const [confirmTrash, setConfirmTrash] = useState(false);
   const printRef = useRef<HTMLDivElement>(null);
+  const [mobileToolbarContainer, setMobileToolbarContainer] = useState<HTMLDivElement | null>(null);
   const [exportingFormat, setExportingFormat] = useState<PageExportFormat | null>(null);
 
   // New tag creation inside popover
@@ -717,7 +721,7 @@ function DocumentPane({
                 className="flex h-7 items-center gap-1 rounded px-2 text-xs text-[var(--cn-text-secondary)] hover:bg-[var(--cn-bg-hover)] hover:text-[var(--cn-text-primary)]"
               >
                 <Hash size={13} />
-                <span>标签{assignedTags.length > 0 ? ` (${assignedTags.length})` : ""}</span>
+                <span className="max-[375px]:sr-only">标签{assignedTags.length > 0 ? ` (${assignedTags.length})` : ""}</span>
               </button>
             }
             content={() => (
@@ -790,7 +794,7 @@ function DocumentPane({
                 className="flex h-7 items-center gap-1 rounded px-2 text-xs text-[var(--cn-text-secondary)] hover:bg-[var(--cn-bg-hover)] hover:text-[var(--cn-text-primary)]"
               >
                 <Type size={13} />
-                <span>
+                <span className="max-[420px]:sr-only">
                   {pageProps.font_family === "serif"
                     ? "衬线"
                     : pageProps.font_family === "mono"
@@ -951,9 +955,20 @@ function DocumentPane({
               <Columns2 size={14} />
             </IconButton>
           )}
+          <IconButton
+            label="删除文章（移至回收站）"
+            variant="danger"
+            size={isMobile ? "md" : "sm"}
+            onClick={() => setConfirmTrash(true)}
+          >
+            <Trash2 size={15} />
+          </IconButton>
         </div>
       </div>
 
+      {confirmTrash && (
+        <MoveToTrashDialog workspaceId={workspaceId} page={pageMeta} onClose={() => setConfirmTrash(false)} />
+      )}
       {cacheError && (
         <div role="status" className="px-4 py-1 text-xs text-[var(--cn-text-secondary)]">
           本机离线草稿不可用 · {cacheError}
@@ -1042,7 +1057,7 @@ function DocumentPane({
         )}
 
         <div
-          className={`mx-auto w-full px-5 pb-24 pt-6 sm:px-10 ${fontClass}`}
+          className={`mx-auto w-full px-5 pt-6 sm:px-10 ${isMobile ? "" : "pb-24"} ${fontClass}`}
           style={{
             maxWidth: pageProps.full_width ? "100%" : "var(--cn-editor-max-width)",
           }}
@@ -1267,7 +1282,8 @@ function DocumentPane({
             pageProps={pageProps}
             readOnly={pageProps.read_only_lock || Boolean(draft || conflict)}
             isMobile={isMobile}
-            showMobileToolbar={isMobile}
+            showMobileToolbar={Boolean(mobileToolbarContainer)}
+            mobileToolbarContainer={mobileToolbarContainer}
             onMutations={handleMutations}
             shortcuts={workbench?.preferences.shortcuts}
             onDocumentChange={(doc, base, uncertain) => session.edit(doc, base, uncertain)}
@@ -1296,6 +1312,9 @@ function DocumentPane({
           />
         </div>
       </div>
+
+      {/* Keep the toolbar outside the article scroller and reserve its actual height. */}
+      {isMobile && <div ref={setMobileToolbarContainer} className="shrink-0" />}
 
       {/* Standalone Image Lightbox Modal */}
       <SecureMediaPreviewModal

@@ -1,4 +1,5 @@
 import { remoteAddress } from "@/lib/connection";
+import { indexedStore } from "@/lib/indexedStore";
 import { isTauriRuntime, safeInvoke, type PageDraft } from "@/lib/ipc";
 import { currentReplica } from "@/lib/offline";
 
@@ -9,28 +10,7 @@ interface SealedDraft {
 }
 
 const utf8 = new TextEncoder();
-const storeName = "drafts";
-
-async function withStore<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore, set: (result: T) => void) => void) {
-  const db = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open("cloudnotes.recovery", 1);
-    request.onupgradeneeded = () => request.result.createObjectStore(storeName);
-    request.onblocked = () => reject(new Error("无法打开本机草稿缓存。"));
-    request.onerror = () => reject(request.error);
-    request.onsuccess = () => resolve(request.result);
-  });
-  try {
-    return await new Promise<T>((resolve, reject) => {
-      let value: T;
-      const tx = db.transaction(storeName, mode);
-      tx.oncomplete = () => resolve(value);
-      tx.onabort = () => reject(tx.error ?? new Error("本机草稿事务失败。"));
-      run(tx.objectStore(storeName), result => { value = result; });
-    });
-  } finally {
-    db.close();
-  }
-}
+const withStore = indexedStore("cloudnotes.recovery", "drafts");
 
 /** Never persist a CryptoKey. The server releases only the dedicated
  * workspace cache key after login and unlock. AES-GCM binds each sealed

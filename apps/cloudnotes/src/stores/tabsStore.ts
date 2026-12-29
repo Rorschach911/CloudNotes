@@ -243,11 +243,12 @@ export const useTabsStore = create<TabsStoreState>((set, get) => ({
     set((state) => {
       const nextTabs = state.tabs.filter((t) => !idSet.has(t.pageId));
       const activeStillExists = nextTabs.some((t) => t.id === state.activeTabId);
+      const splitRemoved = state.splitPageId !== null && idSet.has(state.splitPageId);
       return {
         tabs: nextTabs,
         activeTabId: !state.activeTabId || activeStillExists ? state.activeTabId : nextTabs[0]?.id ?? null,
-        splitPageId:
-          state.splitPageId && idSet.has(state.splitPageId) ? null : state.splitPageId,
+        splitPageId: splitRemoved ? null : state.splitPageId,
+        activePane: splitRemoved ? "left" : state.activePane,
         recentPageIds: state.recentPageIds.filter((id) => !idSet.has(id)),
       };
     });

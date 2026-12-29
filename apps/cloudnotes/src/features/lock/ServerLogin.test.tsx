@@ -43,4 +43,18 @@ describe("server login", () => {
     expect(html).toContain("恢复词登录");
     expect(html).not.toMatch(/<select|组合验证|恢复码|name="code"|name="key"/);
   });
+
+  it("prefills the last verified account or offers the stored key without rendering a credential", () => {
+    const saved = { id: "a", username: "alice", identifier: "alice@example.org", method: "password", hasKey: true };
+    vi.stubGlobal("window", { isSecureContext: true, localStorage: { getItem: () => JSON.stringify(saved) } });
+    const render = () => renderToStaticMarkup(<LoginForm onLogin={vi.fn()} initialError="" />);
+    expect(render()).toContain('value="alice@example.org"');
+    saved.method = "key";
+    const html = render();
+    expect(html).toContain("已加载 <bdi>alice</bdi> 的登录密钥");
+    expect(html).toContain("更换密钥");
+    expect(html).toContain("忘记本机密钥");
+    expect(html).not.toContain('name="key"');
+    expect(html).not.toContain('type="file"');
+  });
 });

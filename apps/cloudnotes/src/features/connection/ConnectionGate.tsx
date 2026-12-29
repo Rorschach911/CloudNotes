@@ -4,6 +4,7 @@ import { ArrowLeftRight } from "lucide-react";
 import { connect, disconnect, nativeShell, preferences, remoteAddress, remoteSessionId, savePreferences } from "@/lib/connection";
 import { flushAllEditors } from "@/lib/editorRegistry";
 import { formatAppError, lockClient } from "@/lib/ipc";
+import { forgetLogin } from "@/lib/loginMemory";
 import { installRemoteDownloads } from "@/lib/remoteSave";
 import { logoutWeb, SESSION_ENDED } from "@/lib/web";
 import { currentReplica, forgetOffline, lockOffline } from "@/lib/offline";
@@ -66,7 +67,8 @@ export function ConnectionGate({ children }: { children: ReactNode }) {
     onLocal={async (auto) => { await disconnect(); await enter("local", "", false, auto); setReady(true); }}
     onConnect={async (address, remember, auto) => { await enter("server", address, remember, auto); setReady(true); }}
     onTest={async (address) => { await connect(address, false); }}
-    onRemove={(address) => {
+    onRemove={async (address) => {
+      await forgetLogin(address);
       const next = servers.filter((s) => s !== address);
       savePreferences({ servers: next, auto: null });
       setServers(next);

@@ -6,6 +6,7 @@ import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { ChangePassword } from "@/features/account/PersonalAccount";
 import { WebAccountContext } from "@/features/account/shared";
 import { formatAppError, getSecurityStatus } from "@/lib/ipc";
+import { lastLogin, rememberLogin, updateRememberedAccount } from "@/lib/loginMemory";
 import { currentReplica, LOCAL_CACHE_LOCKED, lockOffline, needsLogin, useOffline } from "@/lib/offline";
 import {
   currentWebUser, hasWebSession, readWebSession, setWebSession, SESSION_ENDED,
@@ -45,7 +46,11 @@ export function WebSession({ children }: { children: React.ReactNode }) {
     const stopWatching = watchWebSession();
     window.addEventListener(SESSION_ENDED, reset);
     if (!currentReplica()) void readWebSession()
-      .then((session) => { if (active) open(session); })
+      .then((session) => {
+        if (!active) return;
+        if (session && lastLogin()?.id !== session.id) void rememberLogin(session, "password", session.username);
+        open(session);
+      })
       .catch((err) => {
         if (active) {
           setError(formatAppError(err));
@@ -58,6 +63,10 @@ export function WebSession({ children }: { children: React.ReactNode }) {
       window.removeEventListener(SESSION_ENDED, reset);
     };
   }, []);
+
+  useEffect(() => {
+    if (user && !useOffline.getState().localUnlock) void updateRememberedAccount(user);
+  }, [user]);
 
   if (user === undefined) {
     return (

@@ -35,6 +35,7 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         remote_connect,
         remote_disconnect,
         remote_request,
+        remote_update_login_key,
         remote_save_file,
         remote_save_backup,
         desktop_updates_enabled,
