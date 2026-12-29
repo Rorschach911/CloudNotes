@@ -16,7 +16,8 @@ concurrency:
 
 jobs:
   test:
-    runs-on: macos-latest
+    # Retry on the other standard macOS runner pool if capacity is exhausted.
+    runs-on: ${{ github.run_attempt == 1 && 'macos-15-intel' || 'macos-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

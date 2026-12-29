@@ -76,7 +76,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Missing updater signing key' }
-          pnpm tauri:build --ci --bundles nsis --config "$PWD/target/desktop.conf.json" -- --locked
+          # PowerShell consumes an unquoted -- before Cargo can see it.
+          pnpm tauri:build --ci --bundles nsis --config "$PWD/target/desktop.conf.json" '--' --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installer = Get-Item target/release/bundle/nsis/*-setup.exe
           $sig = Get-AuthenticodeSignature $installer.FullName
