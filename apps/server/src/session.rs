@@ -1,7 +1,7 @@
 //! The same lock covers registry writes, vault operations and backup snapshots.
 //! Database handles, unlock state and activity timers belong to one login only.
 use crate::{
-    accounts::{invalid, random_token, Accounts, Factor, User, MIB, OWNER},
+    accounts::{invalid, random_token, Accounts, BiometricDevice, Factor, User, MIB, OWNER},
     backup::Backups,
     rpc,
 };
@@ -40,6 +40,7 @@ pub struct Server {
     audit: Audit,
     mail: mail::MailState,
     word_challenges: HashMap<String, auth::WordChallenge>,
+    biometric_challenges: HashMap<String, auth::BiometricChallenge>,
     grants: mcp::Grants,
     pub backups: Backups,
     pub captcha: CaptchaStore,
@@ -134,6 +135,7 @@ impl Server {
             audit: Audit::open(root, &key)?,
             mail: mail::MailState::open(root, &key)?,
             word_challenges: HashMap::new(),
+            biometric_challenges: HashMap::new(),
             grants: mcp::Grants::open(root, &key)?,
             backups: Backups::open(root, key)?,
             secure_cookie,
@@ -147,6 +149,8 @@ impl Server {
     pub fn expire(&mut self) {
         self.mail.expire();
         self.word_challenges
+            .retain(|_, p| p.issued.elapsed() < CHALLENGE_TTL);
+        self.biometric_challenges
             .retain(|_, p| p.issued.elapsed() < CHALLENGE_TTL);
         self.pending
             .retain(|_, v| v.issued.elapsed() < CHALLENGE_TTL);
@@ -246,6 +250,7 @@ impl Server {
         self.pending.retain(|_, p| p.user != user);
         self.word_challenges
             .retain(|_, p| p.user.as_deref() != Some(user));
+        self.biometric_challenges.retain(|_, p| p.user != user);
         self.sessions
             .retain(|k, s| s.user != user || Some(k.as_str()) == keep);
         if let Some(s) = keep.and_then(|k| self.sessions.get_mut(k)) {
@@ -405,6 +410,10 @@ impl Server {
             if resets_pin || user.recovery_proofs.is_empty() {
                 user.recovery_proofs =
                     core.recovery_login_proofs(|pos, word| self.accounts.word_proof(&id, pos, word))?;
+            }
+            if resets_pin {
+                // 使用 24 词恢复或迁移 PIN 后自动吊销已绑定的生物认证设备
+                user.biometric_devices.clear();
             }
             user.login_envelope = Some(core.security().seal_account_login(&id)?);
             self.accounts.save(user)?;

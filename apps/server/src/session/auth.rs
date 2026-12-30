@@ -12,6 +12,32 @@ pub(super) struct WordChallenge {
     positions: Vec<usize>,
 }
 
+/// 生物认证挑战-响应状态（一次性有效，绑定用户、设备、用途与来源 IP）。
+pub(super) struct BiometricChallenge {
+    pub(super) user: String,
+    pub(super) device_id: String,
+    purpose: String,
+    session_id: Option<String>,
+    pub(super) issued: Instant,
+    ip: String,
+}
+
+/// 计算生物认证挑战的 HMAC-SHA256 签名，全程不传输密钥明文。
+fn biometric_mac(
+    secret: &[u8; 32],
+    purpose: &str,
+    user_id: &str,
+    device_id: &str,
+    challenge: &str,
+) -> [u8; 32] {
+    let payload = format!("cloudnotes-bio-v1:{purpose}:{user_id}:{device_id}:{challenge}");
+    cn_crypto::hmac_sha256(secret, payload.as_bytes())
+}
+
+fn valid_device_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn ip(h: &HeaderMap) -> String {
     h.get("x-cn-real-ip")
         .and_then(|v| v.to_str().ok())
@@ -310,6 +336,209 @@ impl Server {
         let user = user.unwrap().clone();
         self.audit.success(h, Kind::KeyOrWords)?;
         self.finish_login(h, &user, "使用恢复词登录", true)
+    }
+
+    /// 发起生物认证登录：校验设备已绑定后下发一次性随机挑战。
+    pub fn start_biometric_login(&mut self, h: &HeaderMap, body: Value) -> AppResult<Value> {
+        self.audit.check(h)?;
+        let device_id = body["device_id"].as_str().unwrap_or_default().trim();
+        if !valid_device_id(device_id) || self.biometric_challenges.len() >= 512 {
+            return Err(invalid("本机生物认证绑定无效或已失效，请使用其他方式登录。"));
+        }
+        let user = self
+            .accounts
+            .users
+            .iter()
+            .find(|u| {
+                !u.disabled
+                    && !u.must_change
+                    && u.biometric_devices.iter().any(|d| d.id == device_id)
+            })
+            .ok_or_else(|| invalid("本机生物认证绑定已失效或被吊销，请使用其他方式登录。"))?;
+        let challenge = random_token::<32>();
+        let user_id = user.id.clone();
+        self.biometric_challenges.insert(
+            challenge.clone(),
+            BiometricChallenge {
+                user: user_id.clone(),
+                device_id: device_id.to_owned(),
+                purpose: "login".into(),
+                session_id: None,
+                issued: Instant::now(),
+                ip: ip(h),
+            },
+        );
+        Ok(json!({ "challenge": challenge, "user_id": user_id }))
+    }
+
+    /// 完成生物认证登录：验签通过后一步签发新会话并直接解锁服务端保险库。
+    pub fn login_biometric(&mut self, h: &HeaderMap, body: Value) -> AppResult<SignIn> {
+        self.audit.check(h)?;
+        let device_id = body["device_id"].as_str().unwrap_or_default().trim();
+        let challenge_id = body["challenge"].as_str().unwrap_or_default().trim();
+        let sig_hex = body["signature"].as_str().unwrap_or_default().trim();
+        let pending = self.biometric_challenges.remove(challenge_id);
+        let sig_bytes: Option<[u8; 32]> = hex::decode(sig_hex)
+            .ok()
+            .and_then(|v| v.try_into().ok());
+
+        let matched_user = pending
+            .as_ref()
+            .and_then(|c| self.accounts.by_id(&c.user).ok())
+            .cloned();
+
+        let valid = if let (Some(c), Some(sig), Some(u)) = (&pending, sig_bytes, &matched_user) {
+            if !u.disabled
+                && !u.must_change
+                && c.purpose == "login"
+                && c.device_id == device_id
+                && c.issued.elapsed() < CHALLENGE_TTL
+                && c.ip == ip(h)
+            {
+                u.biometric_devices
+                    .iter()
+                    .find(|d| d.id == device_id)
+                    .is_some_and(|dev| {
+                        let expected =
+                            biometric_mac(&dev.secret, "login", &u.id, device_id, challenge_id);
+                        bool::from(expected.ct_eq(&sig))
+                    })
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !valid {
+            self.audit.failure(
+                h,
+                Kind::KeyOrWords,
+                matched_user.as_ref(),
+                "生物认证登录失败",
+            )?;
+            return Err(invalid("生物认证验证失败或已失效，请使用密码或其他方式登录。"));
+        }
+
+        let mut user = matched_user.unwrap();
+        if let Some(dev) = user
+            .biometric_devices
+            .iter_mut()
+            .find(|d| d.id == device_id)
+        {
+            dev.last_used_at = Some(now_ms());
+        }
+        self.accounts.save(user.clone())?;
+        self.audit.success(h, Kind::KeyOrWords)?;
+        self.finish_login(h, &user, "生物认证登录", false)
+    }
+
+    /// 发起已登录会话内的生物认证解 PIN 挑战（锁定态也可调用）。
+    pub fn start_biometric_unlock(
+        &mut self,
+        h: &HeaderMap,
+        token: &str,
+        body: Value,
+    ) -> AppResult<Value> {
+        if !self.ready(token, false) {
+            return Err(invalid("会话不可用，请重新登录。"));
+        }
+        let device_id = body["device_id"].as_str().unwrap_or_default().trim();
+        let user = self.user(token)?.clone();
+        if !valid_device_id(device_id)
+            || !user.biometric_devices.iter().any(|d| d.id == device_id)
+        {
+            return Err(invalid("当前设备未绑定生物认证或已被吊销，请使用 PIN 解锁。"));
+        }
+        if self.sessions[token].recovered || user.login_envelope.is_none() {
+            return Err(invalid("请先输入一次 PIN 码解锁以刷新安全信封。"));
+        }
+        if self.biometric_challenges.len() >= 512 {
+            return Err(invalid("请求过多，请稍后重试。"));
+        }
+        let challenge = random_token::<32>();
+        let session_id = self.sessions[token].id.clone();
+        self.biometric_challenges.insert(
+            challenge.clone(),
+            BiometricChallenge {
+                user: user.id.clone(),
+                device_id: device_id.to_owned(),
+                purpose: "unlock".into(),
+                session_id: Some(session_id),
+                issued: Instant::now(),
+                ip: ip(h),
+            },
+        );
+        Ok(json!({ "challenge": challenge, "user_id": user.id }))
+    }
+
+    /// 完成已登录会话内的生物认证解 PIN，直接恢复保险库解锁状态。
+    pub fn unlock_biometric(
+        &mut self,
+        h: &HeaderMap,
+        token: &str,
+        body: Value,
+    ) -> AppResult<Value> {
+        if !self.ready(token, false) {
+            return Err(invalid("会话不可用，请重新登录。"));
+        }
+        let device_id = body["device_id"].as_str().unwrap_or_default().trim();
+        let challenge_id = body["challenge"].as_str().unwrap_or_default().trim();
+        let sig_hex = body["signature"].as_str().unwrap_or_default().trim();
+        let pending = self.biometric_challenges.remove(challenge_id);
+        let sig_bytes: Option<[u8; 32]> = hex::decode(sig_hex)
+            .ok()
+            .and_then(|v| v.try_into().ok());
+
+        let mut user = self.user(token)?.clone();
+        let session_id = self.sessions[token].id.clone();
+        let recovered = self.sessions[token].recovered;
+        let valid = if let (Some(c), Some(sig)) = (&pending, sig_bytes) {
+            c.purpose == "unlock"
+                && c.user == user.id
+                && c.device_id == device_id
+                && c.session_id.as_deref() == Some(session_id.as_str())
+                && c.issued.elapsed() < CHALLENGE_TTL
+                && c.ip == ip(h)
+                && user
+                    .biometric_devices
+                    .iter()
+                    .find(|d| d.id == device_id)
+                    .is_some_and(|dev| {
+                        let expected =
+                            biometric_mac(&dev.secret, "unlock", &user.id, device_id, challenge_id);
+                        bool::from(expected.ct_eq(&sig))
+                    })
+        } else {
+            false
+        };
+
+        if !valid {
+            self.audit.warning(h, &user, "生物认证解锁 PIN 失败")?;
+            return Err(invalid("生物认证解锁失败，请使用 PIN 码解锁。"));
+        }
+        if recovered {
+            return Err(invalid("恢复登录会话需先输入一次 PIN 码解锁。"));
+        }
+        let envelope = user
+            .login_envelope
+            .clone()
+            .ok_or_else(|| invalid("请先输入一次 PIN 码解锁以刷新安全信封。"))?;
+
+        let status = {
+            let core = self.core(token, true)?;
+            core.unlock_after_account_login(&user.id, &envelope)?;
+            core.get_security_status()
+        };
+        if let Some(dev) = user
+            .biometric_devices
+            .iter_mut()
+            .find(|d| d.id == device_id)
+        {
+            dev.last_used_at = Some(now_ms());
+        }
+        self.accounts.save(user)?;
+        Ok(serde_json::to_value(status)?)
     }
 
     pub(crate) fn reset_delivery(
@@ -835,5 +1064,132 @@ mod tests {
         let mut s = Server::open(tmp.path(), KEY, None, true).unwrap();
         assert!(s.accounts.by_id(&id).is_err());
         sign_in(&mut s);
+    }
+
+    #[test]
+    fn biometric_enrollment_login_pin_unlock_and_revocation() {
+        let tmp = tempdir().unwrap();
+        let mut s = Server::open(tmp.path(), KEY, Some(PASSWORD), true).unwrap();
+        let h = HeaderMap::new();
+        let admin = sign_in(&mut s);
+        // 初始化 PIN 安全以生成服务端登录解封信封
+        s.command(&admin, "init_pin_security", json!({"input":{"pin":"135791"}}))
+            .unwrap();
+
+        // 开启双因素登录（密码 + 登录密钥），验证生物认证仍可一步直达
+        let key_resp = s
+            .write(&admin, "account/key/create", json!({"password": PASSWORD}))
+            .unwrap();
+        assert!(key_resp["key"].as_str().is_some());
+        s.write(
+            &admin,
+            "account/login-methods",
+            json!({"password": PASSWORD, "methods": ["password", "key"]}),
+        )
+        .unwrap();
+
+        // 绑定生物认证设备（仅登录后解锁态可绑定）
+        let enrolled = s
+            .write(
+                &admin,
+                "account/biometric/register",
+                json!({"name": "MacBook Pro", "platform": "macos"}),
+            )
+            .unwrap();
+        let device_id = enrolled["id"].as_str().unwrap().to_owned();
+        let secret: [u8; 32] = hex::decode(enrolled["secret"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let list = s.read(&admin, "account/biometric").unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert!(list[0].get("secret").is_none());
+
+        // 退出登录后通过生物认证一步重新登录（无需密码/密钥/验证码）
+        s.logout(&admin);
+        let challenge_resp = s
+            .start_biometric_login(&h, json!({"device_id": device_id}))
+            .unwrap();
+        let challenge = challenge_resp["challenge"].as_str().unwrap().to_owned();
+        let user_id = challenge_resp["user_id"].as_str().unwrap().to_owned();
+        let sig = hex::encode(biometric_mac(
+            &secret, "login", &user_id, &device_id, &challenge,
+        ));
+        let (bio_token, info) = s
+            .login_biometric(
+                &h,
+                json!({"device_id": device_id, "challenge": challenge, "signature": sig}),
+            )
+            .unwrap();
+        let bio_token = bio_token.unwrap();
+        assert_eq!(info["biometric_count"], 1);
+        // 登录后应自动打开服务端保险库
+        let status = s.command(&bio_token, "get_security_status", json!({})).unwrap();
+        assert_eq!(status["lock_state"], "unlocked");
+
+        // 重放同一 challenge 必须被拒绝
+        assert!(s
+            .login_biometric(
+                &h,
+                json!({"device_id": device_id, "challenge": challenge, "signature": sig}),
+            )
+            .is_err());
+
+        // 锁定保险库后，可通过生物认证解除 PIN 锁
+        s.command(&bio_token, "lock_client", json!({"deep": true})).unwrap();
+        let locked = s.command(&bio_token, "get_security_status", json!({})).unwrap();
+        assert_eq!(locked["lock_state"], "deep_locked");
+
+        let unlock_ch = s
+            .start_biometric_unlock(&h, &bio_token, json!({"device_id": device_id}))
+            .unwrap();
+        let u_challenge = unlock_ch["challenge"].as_str().unwrap().to_owned();
+        let u_sig = hex::encode(biometric_mac(
+            &secret,
+            "unlock",
+            &user_id,
+            &device_id,
+            &u_challenge,
+        ));
+        let unlocked = s
+            .unlock_biometric(
+                &h,
+                &bio_token,
+                json!({"device_id": device_id, "challenge": u_challenge, "signature": u_sig}),
+            )
+            .unwrap();
+        assert_eq!(unlocked["lock_state"], "unlocked");
+
+        // 吊销设备后不能再通过该设备生物认证登录
+        let after_revoke = s
+            .write(
+                &bio_token,
+                "account/biometric/revoke",
+                json!({"device_id": device_id}),
+            )
+            .unwrap();
+        assert_eq!(after_revoke.as_array().unwrap().len(), 0);
+        assert!(s
+            .start_biometric_login(&h, json!({"device_id": device_id}))
+            .is_err());
+
+        // 重新绑定后修改密码，应自动清空生物认证设备
+        let enrolled2 = s
+            .write(
+                &bio_token,
+                "account/biometric/register",
+                json!({"name": "iPhone", "platform": "ios"}),
+            )
+            .unwrap();
+        let device2 = enrolled2["id"].as_str().unwrap().to_owned();
+        s.write(
+            &bio_token,
+            "account/password",
+            json!({"password": PASSWORD, "new_password": "OwnerLogin-2027!"}),
+        )
+        .unwrap();
+        assert!(s
+            .start_biometric_login(&h, json!({"device_id": device2}))
+            .is_err());
     }
 }

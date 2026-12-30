@@ -38,6 +38,7 @@ test("iOS emits two isolated extensions and validates each signed App Group", (t
   const host = targets.Notes_iOS;
   assert.deepEqual(host.dependencies, [{ target: "CloudNotesShare", embed: true }, { target: "CloudNotesWidget", embed: true }]);
   assert.ok(host.sources.includes("CloudNotesCapture/QuickCaptureIntent.swift"));
+  assert.match(host.info.properties.NSFaceIDUsageDescription, /面容 ID|触控 ID/);
   for (const [key, suffix] of [["Notes_iOS",""], ["CloudNotesShare",".share"], ["CloudNotesWidget",".widget"]]) {
     const target = targets[key];
     const id = key === "Notes_iOS" ? config.identifier : target.settings.base.PRODUCT_BUNDLE_IDENTIFIER;
@@ -82,6 +83,8 @@ test("mobile initialization is repeatable and keeps cleartext restrictions", (t)
   assert.match(first, /android:allowBackup="false"/);
   assert.match(first, /android:usesCleartextTraffic="false"/);
   assert.ok(existsSync(join(main, "java/app/cloudnotes/mobile/security/CloudNotesCredentials.java")));
+  assert.ok(existsSync(join(main, "java/app/cloudnotes/mobile/security/CloudNotesBiometric.kt")));
+  assert.match(first, /android.permission.USE_BIOMETRIC/);
   prepareIos(root, icons);
   assert.ok(existsSync(join(appIcon, "AppIcon.png")));
   assert.equal(readFileSync(join(appIcon, "Contents.json"), "utf8"), "{}");
@@ -113,6 +116,8 @@ for (const sdk of [36, 37]) {
     assert.match(kt, /enableEdgeToEdge\(\)/);
     assert.equal((kt.match(/override fun onWebViewCreate/g) ?? []).length, 1);
     assert.equal((kt.match(/app\.cloudnotes\.mobile\.layout\.SafeArea\.bind\(this\)/g) ?? []).length, 1);
+    assert.equal((kt.match(/app\.cloudnotes\.mobile\.security\.CloudNotesBiometric\.bind\(this\)/g) ?? []).length, 1);
+    assert.equal((xml.match(/android\.permission\.USE_BIOMETRIC/g) ?? []).length, 1);
     assert.match(xml, /android:name="\.OtherActivity" android:windowSoftInputMode="adjustPan"/);
     const launcher = xml.match(/<activity\b[^>]*android:name="\.MainActivity"[^>]*>/)[0];
     assert.equal((launcher.match(/windowSoftInputMode=/g) ?? []).length, 1);
@@ -140,6 +145,7 @@ for (const sdk of [36, 37]) {
     assert.match(readFileSync(join(main, "res/xml/capture_shortcuts.xml"), "utf8"), /app.cloudnotes.QUICK_CAPTURE/);
     const gradle = readFileSync(join(root, "app/build.gradle.kts"), "utf8");
     assert.equal((gradle.match(/applicationIdSuffix = ".testing"/g) ?? []).length, 1);
+    assert.equal((gradle.match(/androidx\.biometric:biometric:1\.1\.0/g) ?? []).length, 1);
     const bridge = join(main, "java/app/cloudnotes/mobile/network/LocalNetworkPermission.kt");
     assert.equal(existsSync(bridge), sdk === 37);
     if (sdk === 37) {

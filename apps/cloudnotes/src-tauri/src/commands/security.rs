@@ -9,10 +9,17 @@ use tauri::{AppHandle, Emitter, State};
 use zeroize::Zeroizing;
 
 use super::native_login::{NativeLogin, NativeVerification};
+use crate::biometric::{self, BiometricCapability, BiometricOutcome};
 use crate::desktop_native::{
     apply_lock_side_effects, mark_user_active_unlock, sync_window_privacy,
 };
 use crate::state::AppCoreService;
+
+/// 返回当前设备的原生生物认证能力（macOS 触控 ID / iOS 面容与触控 ID / Android 指纹等）。
+#[tauri::command]
+pub fn biometric_capability() -> BiometricCapability {
+    biometric::capability()
+}
 
 #[tauri::command]
 pub fn get_security_status(core: State<'_, Arc<AppCoreService>>) -> AppResult<SecurityStatus> {
@@ -111,6 +118,67 @@ pub fn unlock_with_pin(
         .inspect_err(|e| on_pin_error(&app, &core, e))?;
     notify_unlock(&app, &core, &status, "pin_unlock");
     Ok(status)
+}
+
+#[tauri::command]
+pub async fn unlock_with_biometric(
+    app: AppHandle,
+    core: State<'_, Arc<AppCoreService>>,
+    reason: Option<String>,
+) -> AppResult<SecurityStatus> {
+    let core_arc = Arc::clone(&*core);
+    let cap = biometric::capability();
+    let label = if cap.label.is_empty() {
+        "生物认证".to_string()
+    } else {
+        cap.label
+    };
+    let prompt = reason.unwrap_or_else(|| format!("使用{label}解锁 CloudNotes 加密笔记库"));
+    // 在后台阻塞线程拉起系统生物认证，避免阻塞 macOS/iOS 主线程事件循环
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        mark_user_active_unlock();
+        core_arc.unlock_with_biometric(&prompt)
+    })
+    .await
+    .map_err(|_| AppError::IoError("生物认证线程异常中断。".into()))??;
+    notify_unlock(&app, &core, &status, "biometric_unlock");
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn set_local_biometric(
+    core: State<'_, Arc<AppCoreService>>,
+    enabled: bool,
+) -> AppResult<SecurityStatus> {
+    if enabled {
+        let cap = biometric::capability();
+        if !cap.available {
+            return Err(AppError::InvalidInput(
+                "当前设备不支持或未开启生物认证。".into(),
+            ));
+        }
+        let reason = format!("验证{}以在本机开启生物认证解锁 PIN 码", cap.label);
+        let outcome = tauri::async_runtime::spawn_blocking(move || biometric::authenticate(&reason))
+            .await
+            .map_err(|_| AppError::IoError("生物认证线程异常中断。".into()))?;
+        let domain_state = match outcome {
+            BiometricOutcome::Verified { domain_state } => domain_state,
+            BiometricOutcome::Canceled => {
+                return Err(AppError::InvalidInput("BIOMETRIC_CANCELED".into()))
+            }
+            BiometricOutcome::Invalidated => {
+                return Err(AppError::InvalidInput("系统生物特征记录已变更，请重试。".into()))
+            }
+            BiometricOutcome::Unavailable(msg) | BiometricOutcome::Failed(msg) => {
+                return Err(AppError::InvalidInput(msg))
+            }
+        };
+        biometric::save_local_domain_state(core.data_dir(), domain_state.as_deref())?;
+        core.set_biometric_enabled(true)
+    } else {
+        biometric::clear_local_domain_state(core.data_dir());
+        core.set_biometric_enabled(false)
+    }
 }
 
 #[tauri::command]

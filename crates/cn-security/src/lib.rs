@@ -36,8 +36,9 @@ pub use pin::{
 };
 pub use windows_native::{
     classify_win32_message, get_system_idle_secs, is_biometric_available,
-    register_session_notification, set_window_exclude_from_capture, start_session_monitor,
-    unregister_session_notification, verify_windows_hello, BiometricVerifier,
-    MockBiometricVerifier, NativeBiometricVerifier, SessionMonitorHandle, SystemLockEvent,
-    PBT_APMSUSPEND, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
+    register_native_biometric_verifier, register_session_notification,
+    set_window_exclude_from_capture, start_session_monitor, unregister_session_notification,
+    verify_windows_hello, BiometricVerifier, MockBiometricVerifier, NativeBiometricVerifier,
+    SessionMonitorHandle, SystemLockEvent, PBT_APMSUSPEND, WM_POWERBROADCAST,
+    WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
 };

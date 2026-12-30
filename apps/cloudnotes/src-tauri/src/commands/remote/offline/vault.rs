@@ -49,6 +49,10 @@ struct Header {
     address: String,
     online: WrappedKey,
     pin: Option<Pin>,
+    #[serde(default)]
+    biometric: Option<WrappedKey>,
+    #[serde(default)]
+    bio_domain: Option<String>,
     sealed: Vec<u8>,
 }
 
@@ -132,6 +136,10 @@ fn slot(id: &str) -> String {
     format!("offline-{id}")
 }
 
+fn bio_slot(id: &str) -> String {
+    format!("offline-bio-{id}")
+}
+
 fn read_header(store: &dyn CredentialStore, dir: &Path, id: &str) -> AppResult<(Key, Header)> {
     let secret = store.get_secret(&slot(id))?.ok_or_else(invalid)?;
     let device = Zeroizing::new(secret.as_slice().try_into().map_err(|_| invalid())?);
@@ -182,7 +190,12 @@ pub(super) fn list(base: &Path, store: &dyn CredentialStore) -> AppResult<Value>
         }
         // An unavailable OS credential for one account must not block others.
         if let Ok((_, header)) = read_header(store, &dir, &id) {
-            result.push(json!({"id":id,"address":header.address,"pin":header.pin.is_some()}));
+            result.push(json!({
+                "id": id,
+                "address": header.address,
+                "pin": header.pin.is_some(),
+                "biometric": header.biometric.is_some(),
+            }));
         }
     }
     Ok(Value::Array(result))
@@ -243,6 +256,8 @@ impl Vault {
                     address: address.into(),
                     online,
                     pin: None,
+                    biometric: None,
+                    bio_domain: None,
                     sealed: vec![],
                 },
                 root,
@@ -349,6 +364,97 @@ impl Vault {
     pub fn has_pin(&self) -> bool {
         self.header.pin.is_some()
     }
+    pub fn has_biometric(&self) -> bool {
+        self.header.biometric.is_some()
+    }
+
+    /// 配置或关闭本机离线加密缓存的生物认证解封信封。
+    pub fn configure_biometric(
+        &mut self,
+        store: &dyn CredentialStore,
+        enabled: bool,
+        domain_state: Option<&str>,
+    ) -> AppResult<()> {
+        if enabled {
+            let bio_secret = generate_random_key_32();
+            let wrap_key =
+                hkdf_sha256_32(&*self.device, Some(&*bio_secret), b"cn-offline-bio-v1")?;
+            let envelope = wrap_key_32(&wrap_key, &self.root, self.id.as_bytes())?;
+            store.set_secret(&bio_slot(&self.id), &*bio_secret)?;
+            let prev_bio = self.header.biometric.replace(envelope);
+            let prev_domain = self
+                .header
+                .bio_domain
+                .replace(domain_state.map(str::to_owned).unwrap_or_default())
+                .filter(|s| !s.is_empty());
+            if domain_state.is_none() {
+                self.header.bio_domain = None;
+            }
+            if let Err(err) = self.save() {
+                self.header.biometric = prev_bio;
+                self.header.bio_domain = prev_domain;
+                let _ = store.delete_secret(&bio_slot(&self.id));
+                return Err(err);
+            }
+        } else {
+            let _ = store.delete_secret(&bio_slot(&self.id));
+            self.header.biometric = None;
+            self.header.bio_domain = None;
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// 使用本机生物认证验证后的域状态解封离线加密缓存（替代离线 PIN）。
+    pub fn unlock_biometric(
+        base: &Path,
+        store: &dyn CredentialStore,
+        id: String,
+        current_domain_state: Option<&str>,
+    ) -> AppResult<Self> {
+        let dir = directory(base, &id)?;
+        let (device, mut header) = read_header(store, &dir, &id)?;
+        let envelope = header
+            .biometric
+            .clone()
+            .ok_or_else(|| AppError::InvalidInput("此离线缓存尚未开启生物认证解锁。".into()))?;
+        if !crate::biometric::domain_state_matches(
+            header.bio_domain.as_deref(),
+            current_domain_state,
+        ) {
+            let _ = store.delete_secret(&bio_slot(&id));
+            header.biometric = None;
+            header.bio_domain = None;
+            let _ = write_header(&dir, &id, &device, &header);
+            return Err(AppError::InvalidInput(
+                "检测到系统指纹或面容记录已变更，请先使用离线 PIN 解锁并重新开启生物认证。"
+                    .into(),
+            ));
+        }
+        let bio_bytes = store
+            .get_secret(&bio_slot(&id))?
+            .ok_or_else(|| AppError::InvalidInput("离线生物认证凭据缺失，请改用离线 PIN。".into()))?;
+        let bio_secret: [u8; 32] = bio_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid())?;
+        let wrap_key = hkdf_sha256_32(&*device, Some(&bio_secret), b"cn-offline-bio-v1")?;
+        let root = unwrap_key_32(&wrap_key, &envelope, id.as_bytes()).map_err(|_| invalid())?;
+        if let Some(guard) = header.pin.as_mut() {
+            guard.attempts = 0;
+            guard.until = 0;
+        }
+        let details = details(&root, &header, &id)?;
+        write_header(&dir, &id, &device, &header)?;
+        Ok(Self {
+            id,
+            dir,
+            root,
+            details,
+            device,
+            header,
+        })
+    }
 
     pub fn configure_pin(&mut self, pin: &str) -> AppResult<()> {
         let kdf = if cfg!(test) {
@@ -380,6 +486,7 @@ impl Vault {
     pub fn erase(&self, store: &dyn CredentialStore) -> AppResult<()> {
         check_path(&self.dir)?;
         store.delete_secret(&slot(&self.id))?;
+        let _ = store.delete_secret(&bio_slot(&self.id));
         fs::remove_dir_all(&self.dir)?;
         Ok(())
     }

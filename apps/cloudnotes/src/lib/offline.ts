@@ -8,6 +8,7 @@ export interface OfflineProfile {
   id: string;
   address: string;
   pin: boolean;
+  biometric?: boolean;
 }
 
 export interface OfflineStatus extends OfflineProfile {
@@ -165,6 +166,27 @@ export async function unlockOffline(id: string, pin: string) {
   return unlocked;
 }
 
+export async function unlockOfflineBiometric(id: string) {
+  const request = ++epoch;
+  const unlocked = await invoke<Unlocked>("offline_unlock_biometric", { id });
+  if (request !== epoch || unlocked.status.id !== id || unlocked.status.session !== unlocked.user.session_id) {
+    await invoke("offline_lock", { id });
+    throw new Error("本机账号已切换，请重试。");
+  }
+  useOffline.setState({ localUnlock: true });
+  publish(unlocked.status);
+  schedule(0);
+  return unlocked;
+}
+
+export async function setOfflineBiometric(enabled: boolean) {
+  const current = currentReplica();
+  if (!current) throw new Error("本机缓存已关闭。");
+  const request = epoch;
+  const status = await invoke<OfflineStatus>("offline_set_biometric", { id: current.id, enabled });
+  if (request === epoch) publish(status);
+}
+
 export async function setOfflinePin(pin: string) {
   const current = currentReplica();
   if (!current) throw new Error("本机缓存已关闭。");
@@ -177,9 +199,9 @@ export async function lockOffline(remember = true) {
   const { status, locked } = useOffline.getState();
   const profile = status || locked;
   reset();
-  if (remember && profile?.pin) {
-    const { id, address, pin } = profile;
-    useOffline.setState({ locked: { id, address, pin } });
+  if (remember && (profile?.pin || profile?.biometric)) {
+    const { id, address, pin, biometric } = profile;
+    useOffline.setState({ locked: { id, address, pin, biometric } });
   }
   if (status) await invoke("offline_lock", { id: status.id });
 }

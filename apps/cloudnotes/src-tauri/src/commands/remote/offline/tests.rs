@@ -174,9 +174,26 @@ fn offline_envelopes_bind_account_origin_and_device_and_throttle_restarts() {
     vault.configure_pin(PIN).unwrap();
     assert_eq!(
         vault::list(root, &store).unwrap(),
-        json!([{"id":id,"address":ADDRESS,"pin":true}])
+        json!([{"id":id,"address":ADDRESS,"pin":true,"biometric":false}])
+    );
+    // 验证离线缓存生物认证封装、解锁与指纹变更检测
+    vault
+        .configure_biometric(&store, true, Some("domain-v1"))
+        .unwrap();
+    assert_eq!(
+        vault::list(root, &store).unwrap(),
+        json!([{"id":id,"address":ADDRESS,"pin":true,"biometric":true}])
     );
     drop(vault);
+    let reopened = Vault::unlock_biometric(root, &store, id.clone(), Some("domain-v1")).unwrap();
+    assert!(reopened.has_biometric());
+    drop(reopened);
+    // 系统指纹/面容记录变更后自动作废离线生物认证绑定
+    assert!(Vault::unlock_biometric(root, &store, id.clone(), Some("domain-v2")).is_err());
+    assert_eq!(
+        vault::list(root, &store).unwrap(),
+        json!([{"id":id,"address":ADDRESS,"pin":true,"biometric":false}])
+    );
     assert!(Vault::unlock(root, &MemoryKeyringStore::new(), id.clone(), PIN).is_err());
     for _ in 0..4 {
         assert!(matches!(

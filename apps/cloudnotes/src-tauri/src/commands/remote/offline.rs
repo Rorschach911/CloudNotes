@@ -271,7 +271,7 @@ impl Cache {
         });
         Ok(json!({
             "id":self.id, "address":vault.address(), "session":self.session, "workspaces":d.workspaces,
-            "ready":d.ready, "pending":pending, "pin":vault.has_pin(), "conflicts":conflicts,
+            "ready":d.ready, "pending":pending, "pin":vault.has_pin(), "biometric":vault.has_biometric(), "conflicts":conflicts,
             "changed":changed, "more":error.is_none() && (more || initial || pending>0),
             "online":self.online.load(Ordering::Acquire), "error":error,
         }))
@@ -604,6 +604,117 @@ pub async fn offline_list(core: State<'_, Arc<AppCoreService>>) -> Result<Value>
     let _profiles = PROFILES.lock();
     let (dir, store) = base(&core);
     vault::list(&dir, &store).map_err(readable)
+}
+
+/// 在当前已打开的离线加密缓存上同步开启或关闭生物认证解封。
+pub(super) fn sync_offline_biometric_for_current(
+    endpoint: &Endpoint,
+    core: &AppCoreService,
+    enabled: bool,
+    domain_state: Option<&str>,
+) -> Result<()> {
+    let cache = endpoint.cache.lock().clone();
+    let Some(cache) = cache else {
+        return Ok(());
+    };
+    let _guard = cache.operations.read();
+    cache.check()?;
+    let (_, store) = base(core);
+    let result = cache
+        .vault
+        .lock()
+        .configure_biometric(&store, enabled, domain_state)
+        .map_err(readable);
+    result
+}
+
+#[tauri::command]
+pub async fn offline_set_biometric(
+    state: State<'_, RemoteState>,
+    core: State<'_, Arc<AppCoreService>>,
+    id: String,
+    enabled: bool,
+) -> Result<Value> {
+    let (_, cache) = current(&state, &id)?;
+    let domain_state = if enabled {
+        let cap = crate::biometric::capability();
+        if !cap.available {
+            return Err("当前设备不支持或未开启生物认证。".into());
+        }
+        let reason = format!("验证{}以为离线缓存开启生物认证解锁", cap.label);
+        match tauri::async_runtime::spawn_blocking(move || crate::biometric::authenticate(&reason))
+            .await
+            .map_err(|_| "生物认证线程异常中断。".to_string())?
+        {
+            crate::biometric::BiometricOutcome::Verified { domain_state } => domain_state,
+            crate::biometric::BiometricOutcome::Canceled => return Err("BIOMETRIC_CANCELED".into()),
+            crate::biometric::BiometricOutcome::Invalidated => {
+                return Err("系统生物特征记录已变更，请重试。".into())
+            }
+            crate::biometric::BiometricOutcome::Unavailable(msg)
+            | crate::biometric::BiometricOutcome::Failed(msg) => return Err(msg),
+        }
+    } else {
+        None
+    };
+    let _guard = cache.operations.read();
+    cache.check()?;
+    let (_, store) = base(&core);
+    cache
+        .vault
+        .lock()
+        .configure_biometric(&store, enabled, domain_state.as_deref())
+        .map_err(readable)?;
+    cache.status(&[], false, None)
+}
+
+#[tauri::command]
+pub async fn offline_unlock_biometric(
+    state: State<'_, RemoteState>,
+    core: State<'_, Arc<AppCoreService>>,
+    id: String,
+) -> Result<Value> {
+    let cap = crate::biometric::capability();
+    if !cap.available {
+        return Err("当前设备不支持或未开启生物认证。".into());
+    }
+    let reason = format!("使用{}解锁本地离线加密缓存", cap.label);
+    let domain_state = match tauri::async_runtime::spawn_blocking(move || {
+        crate::biometric::authenticate(&reason)
+    })
+    .await
+    .map_err(|_| "生物认证线程异常中断。".to_string())?
+    {
+        crate::biometric::BiometricOutcome::Verified { domain_state } => domain_state,
+        crate::biometric::BiometricOutcome::Canceled => return Err("BIOMETRIC_CANCELED".into()),
+        crate::biometric::BiometricOutcome::Invalidated => {
+            return Err("检测到系统指纹或面容记录已变更，请改用离线 PIN 解锁。".into())
+        }
+        crate::biometric::BiometricOutcome::Unavailable(msg)
+        | crate::biometric::BiometricOutcome::Failed(msg) => return Err(msg),
+    };
+    let _profiles = PROFILES.lock();
+    let (dir, store) = base(&core);
+    let vault =
+        Vault::unlock_biometric(&dir, &store, id, domain_state.as_deref()).map_err(readable)?;
+    let (address, private) = origin(vault.address())?;
+    if !allowed(&address) {
+        return Err(MISMATCH.into());
+    }
+    let login = vault.login().map_err(readable)?;
+    let mut result = json!({"user":vault.details.user,"security":vault.details.security});
+    let cache = Cache::new(vault, false).map_err(readable)?;
+    result["status"] = cache.status(&[], false, None)?;
+    let endpoint = Endpoint {
+        origin: address,
+        client: Endpoint::client(private, reqwest::Client::builder())?,
+        session: Mutex::new(Some(login)),
+        cache: Mutex::new(Some(cache)),
+        generation: Default::default(),
+        sealed: Default::default(),
+    };
+    state.replace(Some(Arc::new(endpoint)));
+    Ok(result)
 }
 
 #[tauri::command]

@@ -27,6 +27,12 @@ pub fn router(state: Shared, dist: PathBuf) -> Router {
         .route("/api/devices", get(read))
         .route("/api/devices/revoke", post(write))
         .route("/api/account/mcp", get(read))
+        .route("/api/account/biometric", get(read))
+        .route(
+            "/api/account/biometric/unlock/start",
+            post(biometric_unlock),
+        )
+        .route("/api/account/biometric/unlock", post(biometric_unlock))
         .route("/api/account/security", get(read))
         .route("/api/account/offline", get(read))
         .route("/api/account/email/start", post(send_mail))
@@ -57,6 +63,14 @@ pub fn router(state: Shared, dist: PathBuf) -> Router {
         .route(
             "/api/login/recovery",
             post(words).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/login/biometric/start",
+            post(biometric_login).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/login/biometric",
+            post(biometric_login).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/api/password/start",
@@ -230,6 +244,37 @@ async fn words(
         }
         let result = s.login_words(&h, body)?;
         Ok(signed_in(s, result))
+    })
+    .await
+}
+
+async fn biometric_login(
+    State(state): State<Shared>,
+    h: HeaderMap,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    run(state, move |s| {
+        if uri.path().ends_with("/start") {
+            return Ok(Json(s.start_biometric_login(&h, body)?).into_response());
+        }
+        let result = s.login_biometric(&h, body)?;
+        Ok(signed_in(s, result))
+    })
+    .await
+}
+
+async fn biometric_unlock(
+    State(state): State<Shared>,
+    h: HeaderMap,
+    uri: Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    private(state, h.clone(), true, move |s, t| {
+        if uri.path().ends_with("/start") {
+            return Ok(Json(s.start_biometric_unlock(&h, t, body)?).into_response());
+        }
+        Ok(Json(s.unlock_biometric(&h, t, body)?).into_response())
     })
     .await
 }

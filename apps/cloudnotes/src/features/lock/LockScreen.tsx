@@ -6,6 +6,7 @@ import { Badge, Button, Input, useToast } from "@cloudnotes/ui";
 import {
   AlertTriangle,
   Clock,
+  Fingerprint,
   Lock,
   Send,
   ShieldAlert,
@@ -13,6 +14,16 @@ import {
 } from "lucide-react";
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
+import {
+  biometricLabel,
+  getBiometricCapability,
+  getBiometricPrefs,
+  getRemoteBiometric,
+  isBiometricCanceled,
+  type BiometricCapability,
+  type RemoteBiometricInfo,
+} from "@/lib/biometric";
+import { nativeShell, remoteAddress } from "@/lib/connection";
 import { authenticatorStatus, formatAppError, loginChallenge, quickCaptureAppend } from "@/lib/ipc";
 import { validPin, recoveryWords } from "@/lib/password";
 import { WebAccountContext } from "@/features/account/shared";
@@ -29,16 +40,22 @@ export function LockScreen() {
   const loading = useSecurityStore((s) => s.loading);
   const storeError = useSecurityStore((s) => s.error);
   const unlockPin = useSecurityStore((s) => s.unlockPin);
+  const unlockBiometric = useSecurityStore((s) => s.unlockBiometric);
   const migratePin = useSecurityStore((s) => s.migratePin);
   const recoverPin = useSecurityStore((s) => s.recoverPin);
   const clearError = useSecurityStore((s) => s.clearError);
   const isTauri = useSecurityStore((s) => s.isTauri);
-  const username = useContext(WebAccountContext)?.user.username;
+  const account = useContext(WebAccountContext)?.user;
+  const username = account?.username;
   const policy = status?.policy;
   const [recover, setRecover] = useState(false);
   const disabled = status?.pin_only && status.pin_disabled_require_master;
   const mode = disabled || recover ? "recovery" : status?.pin_only ? "pin" : "migrate";
   const [localError, setLocalError] = useState<string | null>(null);
+  const [bioCap, setBioCap] = useState<BiometricCapability | null>(null);
+  const [remoteBio, setRemoteBio] = useState<RemoteBiometricInfo | null>(null);
+  const bioAutoPrompted = useRef(false);
+  const address = remoteAddress();
 
   const pinLen = 6;
   const [pinDigits, setPinDigits] = useState<string[]>(() => Array(pinLen).fill(""));
@@ -99,6 +116,50 @@ export function LockScreen() {
         : status.lockout_until;
     return Math.max(0, untilSec - nowSec);
   }, [status?.lockout_until, nowSec]);
+
+  useEffect(() => {
+    if (!nativeShell()) return;
+    let active = true;
+    void Promise.all([
+      getBiometricCapability(),
+      !isTauri && address ? getRemoteBiometric(address) : Promise.resolve(null),
+    ]).then(([cap, info]) => {
+      if (!active) return;
+      setBioCap(cap);
+      setRemoteBio(cap.available ? info : null);
+    });
+    return () => { active = false; };
+  }, [isTauri, address]);
+
+  const canBiometricUnlock = useMemo(() => {
+    if (mode !== "pin" || lockoutRemaining > 0 || !bioCap?.available) return false;
+    if (isTauri) return Boolean(status?.policy.biometric_enabled);
+    if (!address || !remoteBio || !account) return false;
+    return remoteBio.user_id === account.id && getBiometricPrefs(address).pinUnlock;
+  }, [mode, lockoutRemaining, bioCap, isTauri, status?.policy.biometric_enabled, address, remoteBio, account]);
+
+  const triggerBiometricUnlock = useCallback(async () => {
+    if (!canBiometricUnlock || loading) return;
+    setLocalError(null);
+    clearError();
+    try {
+      await unlockBiometric();
+    } catch (err) {
+      if (isBiometricCanceled(err)) {
+        window.setTimeout(() => digitRefs.current[0]?.focus(), 60);
+        return;
+      }
+      setLocalError(formatAppError(err));
+    }
+  }, [canBiometricUnlock, loading, clearError, unlockBiometric]);
+
+  useEffect(() => {
+    if (!canBiometricUnlock || bioAutoPrompted.current) return;
+    const scope = isTauri ? null : address;
+    if (!getBiometricPrefs(scope).autoPrompt) return;
+    bioAutoPrompted.current = true;
+    void triggerBiometricUnlock();
+  }, [canBiometricUnlock, isTauri, address, triggerBiometricUnlock]);
 
   useEffect(() => {
     if (mode === "pin" && !lockoutRemaining) digitRefs.current[0]?.focus();
@@ -297,7 +358,9 @@ export function LockScreen() {
         {mode === "pin" ? (
           <div className="space-y-4">
             <p className="text-center text-xs text-[var(--cn-text-secondary)]">
-              输入 6 位数字 PIN 后自动解锁
+              {canBiometricUnlock
+                ? `可使用${biometricLabel(bioCap)}或输入 6 位数字 PIN 解锁`
+                : "输入 6 位数字 PIN 后自动解锁"}
               {!isTauri && <span className="mt-1 block">旧版升级或重置登录凭据后，首次登录需验证一次 PIN。</span>}
             </p>
             <div className="flex justify-center gap-1.5 sm:gap-2.5">
@@ -318,6 +381,19 @@ export function LockScreen() {
                 />
               ))}
             </div>
+            {canBiometricUnlock && (
+              <Button
+                type="button"
+                variant="primary"
+                size="lg"
+                className="w-full"
+                loading={loading}
+                leftIcon={<Fingerprint size={18} />}
+                onClick={() => void triggerBiometricUnlock()}
+              >
+                使用{biometricLabel(bioCap)}解锁
+              </Button>
+            )}
             <Button variant="ghost" disabled={loading} className="w-full" onClick={() => switchRecovery(true)}>
               忘记 PIN？使用 24 词恢复套件
             </Button>

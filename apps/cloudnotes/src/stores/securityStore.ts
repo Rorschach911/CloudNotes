@@ -8,9 +8,14 @@ import type {
 } from "@cloudnotes/shared-types";
 import { create } from "zustand";
 import { flushAllEditors } from "@/lib/editorRegistry";
+import {
+  isBiometricCanceled,
+  unlockLocalWithBiometric,
+  unlockRemoteWithBiometric,
+} from "@/lib/biometric";
 import { setWebSession, webSessionGeneration } from "@/lib/web";
 import { restoreRemoteAddress } from "@/lib/connection";
-import { currentReplica, lockOffline, openOffline, unlockOffline } from "@/lib/offline";
+import { currentReplica, lockOffline, openOffline, unlockOffline, unlockOfflineBiometric } from "@/lib/offline";
 import {
   formatAppError,
   getSecurityStatus,
@@ -40,6 +45,7 @@ interface SecurityStoreState {
   completeOnboarding: () => void;
   lock: (deep?: boolean) => Promise<void>;
   unlockPin: (pin: string) => Promise<SecurityStatus>;
+  unlockBiometric: (reason?: string) => Promise<SecurityStatus>;
   migratePin: (input: MigratePinSecurityInput, verification?: NativeVerification) => Promise<SecurityStatus>;
   recoverPin: (input: RecoverPinInput) => Promise<SecurityStatus>;
   changePin: (currentPin: string, newPin: string) => Promise<SecurityStatus>;
@@ -135,6 +141,11 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
   },
 
   unlockPin: (pin) => verifyPinAction(() => unlockWithPin(pin)),
+  unlockBiometric: (reason) => verifyPinAction(
+    () => get().isTauri ? unlockLocalWithBiometric(reason) : unlockRemoteWithBiometric(),
+    undefined,
+    true,
+  ),
   migratePin: (input, verification) => verifyPinAction(() => migratePinSecurity(input, verification), input.pin),
   recoverPin: (input) => verifyPinAction(() => ipcRecoverPin(input), input.pin),
   changePin: (currentPin, newPin) => verifyPinAction(() => ipcChangePin(currentPin, newPin), newPin),
@@ -198,7 +209,21 @@ export async function resumeOffline(id: string, pin: string) {
   return user;
 }
 
-async function verifyPinAction(action: () => Promise<SecurityStatus>, pin?: string) {
+export async function resumeOfflineBiometric(id: string) {
+  const { user, security, status } = await unlockOfflineBiometric(id);
+  const active = security.active_workspace_id;
+  if ((!active || !status.ready.includes(active)) && status.ready.length) {
+    security.active_workspace_id = status.ready[0];
+  }
+  restoreRemoteAddress(status.address);
+  setWebSession(user);
+  useSecurityStore.setState({
+    status: security, isTauri: false, loading: false, error: null, initializedOnce: true, onboardingActive: false,
+  });
+  return user;
+}
+
+async function verifyPinAction(action: () => Promise<SecurityStatus>, pin?: string, silentCancel = false) {
   const { setState, getState } = useSecurityStore;
   const generation = webSessionGeneration();
   setState({ loading: true, error: null });
@@ -211,6 +236,10 @@ async function verifyPinAction(action: () => Promise<SecurityStatus>, pin?: stri
     return status;
   } catch (err) {
     if (generation !== webSessionGeneration()) throw err;
+    if (silentCancel && isBiometricCanceled(err)) {
+      setState({ loading: false, error: null });
+      throw err;
+    }
     // A wrong current PIN during a PIN change can also trigger a deep lock.
     // Refresh counters and cooldowns without adopting a different tab's unlock.
     const previous = getState().status;

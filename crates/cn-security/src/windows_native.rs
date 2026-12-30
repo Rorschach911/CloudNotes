@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use cn_core::{AppError, AppResult};
+use parking_lot::RwLock;
 
 /// System-level triggers that should lock the client according to [`cn_core::SecurityPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,16 +34,30 @@ pub trait BiometricVerifier: Send + Sync {
     fn verify(&self, reason: &str) -> AppResult<bool>;
 }
 
-/// Production platform biometric verifier (Windows Hello on Windows).
+/// 平台原生生物认证实现注册表（由桌面/移动端宿主在启动时注入 Touch ID / Face ID / BiometricPrompt）。
+static PLATFORM_BIOMETRIC: RwLock<Option<Arc<dyn BiometricVerifier>>> = RwLock::new(None);
+
+/// 注册当前运行平台的原生生物认证器（例如 macOS/iOS LAContext 或 Android BiometricPrompt）。
+pub fn register_native_biometric_verifier(verifier: Arc<dyn BiometricVerifier>) {
+    *PLATFORM_BIOMETRIC.write() = Some(verifier);
+}
+
+/// Production platform biometric verifier (优先使用宿主注册的跨平台实现，否则回退 Windows Hello).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeBiometricVerifier;
 
 impl BiometricVerifier for NativeBiometricVerifier {
     fn is_available(&self) -> bool {
+        if let Some(custom) = PLATFORM_BIOMETRIC.read().as_ref() {
+            return custom.is_available();
+        }
         is_biometric_available()
     }
 
     fn verify(&self, reason: &str) -> AppResult<bool> {
+        if let Some(custom) = PLATFORM_BIOMETRIC.read().as_ref() {
+            return custom.verify(reason);
+        }
         verify_windows_hello(reason)
     }
 }

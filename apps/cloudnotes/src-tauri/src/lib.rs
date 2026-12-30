@@ -3,6 +3,7 @@
 //! Registers all IPC commands via `tauri-specta`, custom streaming decryption protocol `cn-blob://`,
 //! desktop native privacy/idle/session/tray/shortcut integrations, and full lifecycle cleanup.
 
+pub mod biometric;
 pub mod commands;
 pub mod desktop_native;
 pub mod protocol;
@@ -28,14 +29,22 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         offline_status,
         offline_rpc,
         offline_set_pin,
+        offline_set_biometric,
         offline_list,
         offline_unlock,
+        offline_unlock_biometric,
         offline_lock,
         offline_forget,
         remote_connect,
         remote_disconnect,
         remote_request,
         remote_update_login_key,
+        biometric_capability,
+        biometric_remote_status,
+        biometric_remote_enroll,
+        biometric_remote_login,
+        biometric_remote_unlock,
+        biometric_remote_forget,
         remote_save_file,
         remote_save_backup,
         desktop_updates_enabled,
@@ -49,6 +58,8 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         migrate_pin_security,
         lock_client,
         unlock_with_pin,
+        unlock_with_biometric,
+        set_local_biometric,
         recover_pin,
         quick_capture_append,
         ios_share_message,
@@ -202,6 +213,10 @@ pub fn run() {
             register_updater(app)?;
 
             let data_dir = resolve_data_dir(app);
+            // 注册平台原生生物认证实现（macOS Touch ID / iOS Face ID & Touch ID / Android BiometricPrompt）
+            cn_security::register_native_biometric_verifier(Arc::new(
+                biometric::HostBiometricVerifier::new(data_dir.clone()),
+            ));
             let core = Arc::new(
                 AppCoreService::open_production(data_dir)
                     .map_err(|e| std::io::Error::other(e.to_string()))?,

@@ -12,6 +12,7 @@ export interface WebUser {
   login_methods?: LoginMethod[];
   has_key?: boolean;
   key_expires_at?: number | null;
+  biometric_count?: number;
   admin: boolean;
   totp: boolean;
   must_change: boolean;

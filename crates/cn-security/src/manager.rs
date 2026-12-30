@@ -988,12 +988,11 @@ impl SecurityManager {
         if pin_only
             && (input.clear_pin.unwrap_or(false)
                 || !input.policy.pin_enabled
-                || input.policy.biometric_enabled
                 || !input.policy.keychain_enabled
                 || input.current_master_password.is_some())
         {
             return Err(AppError::InvalidInput(
-                "PIN 模式不能关闭设备密钥、PIN 或启用其他解锁方式。".into(),
+                "PIN 模式不能关闭设备密钥或 PIN 解锁。".into(),
             ));
         }
         // Prepare new PIN hash outside write lock if requested.
@@ -1111,6 +1110,36 @@ impl SecurityManager {
             guard.meta.wrapped_master_biometric = None;
         }
 
+        guard.meta.updated_at = now;
+        save_security_meta(&self.data_dir, &guard.meta, self.keyring.as_ref())?;
+        Ok(self.build_status_locked(&guard))
+    }
+
+    /// 独立开启或关闭本地保险库的生物认证解锁（仅解锁态可用，自动封装或清除生物认证密钥）。
+    pub fn set_biometric_enabled(&self, enabled: bool) -> AppResult<SecurityStatus> {
+        self.require_unlocked()?;
+        let now = self.clock.now_ms();
+        let mut guard = self.state.write();
+        if !guard.meta.policy.keychain_enabled && enabled {
+            return Err(AppError::InvalidInput(
+                "请先启用系统钥匙串托管后再开启生物认证解锁。".into(),
+            ));
+        }
+        guard.meta.policy.biometric_enabled = enabled;
+        if enabled {
+            let pw = guard
+                .cached_master_password
+                .clone()
+                .ok_or(AppError::ClientLocked {
+                    mode: LockMode::Deep,
+                })?;
+            let device_id = guard.meta.device_id.clone();
+            let device_secret = ensure_device_secret(self.keyring.as_ref())?;
+            guard.meta.wrapped_master_biometric =
+                Some(wrap_master_for_biometric(&device_secret, &device_id, &pw)?);
+        } else {
+            guard.meta.wrapped_master_biometric = None;
+        }
         guard.meta.updated_at = now;
         save_security_meta(&self.data_dir, &guard.meta, self.keyring.as_ref())?;
         Ok(self.build_status_locked(&guard))

@@ -78,6 +78,18 @@ pub enum Permission {
     Export,
 }
 
+/// 绑定到账号的单台设备生物认证凭据（仅保存在加密的 accounts.enc 中）。
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BiometricDevice {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub secret: [u8; 32],
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_used_at: Option<i64>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: String,
@@ -96,6 +108,8 @@ pub struct User {
     pub key_expires_at: Option<i64>,
     #[serde(default)]
     pub recovery_proofs: Vec<[u8; 32]>,
+    #[serde(default)]
+    pub biometric_devices: Vec<BiometricDevice>,
     /// Stored only in accounts.enc, bound to this account and PIN generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_envelope: Option<cn_crypto::WrappedKey>,
@@ -151,6 +165,8 @@ impl User {
         if temporary {
             self.login_envelope = None;
         }
+        // 修改或重置登录密码后自动吊销所有已绑定的生物认证设备
+        self.biometric_devices.clear();
         self.password_expires_at = None;
         Ok(())
     }
@@ -221,6 +237,7 @@ impl Accounts {
                 key_hash: None,
                 key_expires_at: None,
                 recovery_proofs: vec![],
+                biometric_devices: vec![],
                 login_envelope: None,
                 disabled: false,
                 must_change: weak,
@@ -331,6 +348,7 @@ impl Accounts {
             key_hash: None,
             key_expires_at: None,
             recovery_proofs: vec![],
+            biometric_devices: vec![],
             login_envelope: None,
             disabled: false,
             password: hash_secret_argon2(password, None)?.0,
@@ -428,7 +446,7 @@ impl Accounts {
     pub fn info(&self, u: &User) -> AppResult<Value> {
         Ok(
             json!({"id":u.id,"username":u.username,"admin":u.admin(),"disabled":u.disabled,
-            "totp":u.factor.is_some(),"email":u.email,"login_methods":u.methods(),"has_key":u.key_hash.is_some(),"key_expires_at":u.key_expires_at,"must_change":u.must_change,"quota_mb":u.quota_mb,
+            "totp":u.factor.is_some(),"email":u.email,"login_methods":u.methods(),"has_key":u.key_hash.is_some(),"key_expires_at":u.key_expires_at,"biometric_count":u.biometric_devices.len(),"must_change":u.must_change,"quota_mb":u.quota_mb,
             "used_bytes":self.used(&u.id)?}),
         )
     }

@@ -2,6 +2,7 @@ import { Tabs } from "@cloudnotes/ui";
 import { useEffect, useReducer, useState } from "react";
 import { Devices, Users } from "./Administration";
 import { ServerBackups } from "./Backups";
+import { BiometricDevices } from "./BiometricDevices";
 import { HistorySettings } from "./HistorySettings";
 import { LoginKey } from "./LoginKey";
 import { LoginMethods } from "./LoginMethods";
@@ -23,6 +24,7 @@ function LoginSettings() {
   return (
     <>
       <LoginMethods />
+      <BiometricDevices />
       <Authenticator />
       <LoginKey key={user.id} />
     </>

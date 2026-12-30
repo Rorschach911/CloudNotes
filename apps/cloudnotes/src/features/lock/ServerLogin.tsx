@@ -1,12 +1,23 @@
 import { Button, Input } from "@cloudnotes/ui";
-import { ArrowRight, Check, CircleCheck, FileKey, KeyRound, LockKeyhole, Smartphone, UserRound } from "lucide-react";
-import { useEffect, useReducer, useRef, useState, type FormEvent } from "react";
+import { ArrowRight, Check, CircleCheck, FileKey, Fingerprint, KeyRound, LockKeyhole, Smartphone, UserRound } from "lucide-react";
+import { useCallback, useEffect, useReducer, useRef, useState, type FormEvent } from "react";
 import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { hint, useAction, useResource } from "@/features/account/shared";
 import { SwitchConnection } from "@/features/connection/ConnectionGate";
 import { OfflineAccess } from "@/features/connection/OfflineAccess";
-import { remoteAddress } from "@/lib/connection";
-import { parseAppError } from "@/lib/ipc";
+import {
+  biometricLabel,
+  forgetRemoteBiometric,
+  getBiometricCapability,
+  getBiometricPrefs,
+  getRemoteBiometric,
+  isBiometricCanceled,
+  loginWithBiometric,
+  type BiometricCapability,
+  type RemoteBiometricInfo,
+} from "@/lib/biometric";
+import { nativeShell, remoteAddress } from "@/lib/connection";
+import { formatAppError, parseAppError } from "@/lib/ipc";
 import { canRememberKey, forgetLogin, lastLogin, rememberLogin, watchLogin, type LastLogin } from "@/lib/loginMemory";
 import {
   loginWeb, readLoginKey, resetWebPassword, startPasswordReset, startRecoveryLogin,
@@ -28,6 +39,55 @@ export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initial
   const [username, setUsername] = useState(saved?.identifier ?? "");
   const [error, setError] = useState(initialError);
   const address = remoteAddress();
+  const [bioCap, setBioCap] = useState<BiometricCapability | null>(null);
+  const [bioInfo, setBioInfo] = useState<RemoteBiometricInfo | null>(null);
+  const [bioDismissed, setBioDismissed] = useState(false);
+  const [bioBusy, setBioBusy] = useState(false);
+  const [bioCanceled, setBioCanceled] = useState(false);
+  const autoPrompted = useRef(false);
+
+  useEffect(() => {
+    if (!nativeShell() || !address) return;
+    let active = true;
+    void Promise.all([getBiometricCapability(), getRemoteBiometric(address)]).then(([cap, info]) => {
+      if (!active) return;
+      setBioCap(cap);
+      setBioInfo(cap.available ? info : null);
+    });
+    return () => { active = false; };
+  }, [address]);
+
+  const runBiometricLogin = useCallback(async () => {
+    if (!address || bioBusy) return;
+    setBioBusy(true);
+    setBioCanceled(false);
+    setError("");
+    try {
+      const result = await loginWithBiometric(address);
+      await rememberLogin(result, saved?.method ?? "password", result.username);
+      onLogin(result);
+    } catch (err) {
+      if (isBiometricCanceled(err)) {
+        setBioCanceled(true);
+      } else {
+        setError(formatAppError(err));
+        const latest = await getRemoteBiometric(address);
+        setBioInfo(latest);
+        if (!latest) setBioDismissed(true);
+      }
+      setBioBusy(false);
+    }
+  }, [address, bioBusy, onLogin, saved?.method]);
+
+  const showBiometricView = page === "login" && Boolean(bioCap?.available && bioInfo) && !bioDismissed;
+
+  useEffect(() => {
+    if (!showBiometricView || !address || autoPrompted.current) return;
+    if (!getBiometricPrefs(address).autoPrompt) return;
+    autoPrompted.current = true;
+    void runBiometricLogin();
+  }, [showBiometricView, address, runBiometricLogin]);
+
   useEffect(() => watchLogin(address, current => {
     // A different tab may have logged in. Discard any in-progress proof or challenge.
     resetSignIn();
@@ -63,13 +123,87 @@ export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initial
         {(address ? address.startsWith("http:") : !window.isSecureContext) &&
           <p className="text-xs text-[var(--cn-danger)]">当前连接未加密，建议改用 HTTPS。</p>}
         {error && <p role="alert" className="text-xs text-[var(--cn-danger)]">{error}</p>}
-        {page === "login"
-          ? <SignIn key={revision} username={username.trim()} account={account} onLogin={onLogin} navigate={navigate}
-              saved={saved} forget={async (keyOnly) => {
-                await forgetLogin(address, keyOnly, saved?.id);
-                setSaved(lastLogin(address));
-                if (!keyOnly) setUsername("");
-              }} />
+        {showBiometricView && bioInfo ? (
+          <div className="space-y-4">
+            <div className="flex flex-col items-center rounded-xl border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] px-4 py-5 text-center">
+              <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-[var(--cn-accent-soft)] text-[var(--cn-accent)]">
+                <Fingerprint size={30} aria-hidden />
+              </div>
+              <p className="m-0 text-sm font-semibold text-[var(--cn-text-primary)]">
+                <bdi>{bioInfo.username}</bdi>
+              </p>
+              <p className="mt-1 mb-0 text-xs text-[var(--cn-text-secondary)]">
+                {bioCanceled
+                  ? `已暂停${biometricLabel(bioCap)}，可重新验证或关闭后切换账号 / 服务器`
+                  : `已在此设备绑定${biometricLabel(bioCap)}，无需输入密码`}
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="primary"
+              size="lg"
+              className="w-full"
+              loading={bioBusy}
+              leftIcon={<Fingerprint size={18} />}
+              onClick={() => void runBiometricLogin()}
+            >
+              使用{biometricLabel(bioCap)}登录
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              className="w-full"
+              disabled={bioBusy}
+              onClick={() => {
+                setBioDismissed(true);
+                setBioCanceled(false);
+                setError("");
+              }}
+            >
+              关闭生物认证（切换账号或使用密码）
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="w-full text-[var(--cn-text-muted)]"
+              disabled={bioBusy}
+              onClick={() => {
+                void forgetRemoteBiometric(address, false).then(() => {
+                  setBioInfo(null);
+                  setBioDismissed(true);
+                  setError("");
+                });
+              }}
+            >
+              移除本机生物认证绑定
+            </Button>
+            {address && <OfflineAccess disabled={bioBusy} onOpen={onLogin} />}
+          </div>
+        ) : page === "login"
+          ? <>
+              {bioCap?.available && bioInfo && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  className="w-full"
+                  leftIcon={<Fingerprint size={16} />}
+                  onClick={() => {
+                    setBioDismissed(false);
+                    setError("");
+                    void runBiometricLogin();
+                  }}
+                >
+                  使用{biometricLabel(bioCap)}登录 {bioInfo.username}
+                </Button>
+              )}
+              <SignIn key={revision} username={username.trim()} account={account} onLogin={onLogin} navigate={navigate}
+                saved={saved} forget={async (keyOnly) => {
+                  await forgetLogin(address, keyOnly, saved?.id);
+                  setSaved(lastLogin(address));
+                  if (!keyOnly) setUsername("");
+                }} />
+            </>
           : <Recover page={page} username={username.trim()} account={account} onLogin={onLogin}
               back={() => navigate("login")} />}
       </section>

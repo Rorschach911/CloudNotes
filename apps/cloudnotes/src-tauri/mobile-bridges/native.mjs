@@ -159,6 +159,29 @@ if (System.getenv("CLOUDNOTES_TEST_APK") == "1") {
   return xml;
 }
 
+function installBiometric(root, main, xml) {
+  if (!/<uses-permission\b[^>]*android:name="android.permission.USE_BIOMETRIC"/.test(xml)) {
+    xml = xml.replace(/<application\b/, '<uses-permission android:name="android.permission.USE_BIOMETRIC"/>\n    <application');
+  }
+  const gradle = join(root, "app/build.gradle.kts");
+  if (existsSync(gradle)) {
+    const source = readFileSync(gradle, "utf8");
+    if (!source.includes("androidx.biometric:biometric")) {
+      writeFileSync(gradle, source + `\ndependencies {\n    implementation("androidx.biometric:biometric:1.1.0")\n}\n`);
+    }
+  }
+  if (/<activity\b/.test(xml)) {
+    const path = mainActivity(main);
+    const activity = readFileSync(path, "utf8");
+    const hook = "super.onWebViewCreate(webView)";
+    const bind = "app.cloudnotes.mobile.security.CloudNotesBiometric.bind(this)";
+    if (activity.includes(hook) && !activity.includes(bind)) {
+      writeFileSync(path, activity.replace(hook, hook + "\n    " + bind));
+    }
+  }
+  return xml;
+}
+
 export function prepareAndroid(root, icons) {
   const main = join(root, "app/src/main");
   const manifest = join(main, "AndroidManifest.xml");
@@ -172,10 +195,12 @@ export function prepareAndroid(root, icons) {
     : xml.replace(/<application\b/, '<application android:allowBackup="false"');
   xml = installLocalNetwork(root, main, xml);
   xml = installCapture(root, main, xml);
+  xml = installBiometric(root, main, xml);
   writeFileSync(manifest, installSafeArea(main, xml));
   const security = join(main, "java/app/cloudnotes/mobile/security");
   mkdirSync(security, { recursive: true });
   cpSync(join(dirname(script), "android/CloudNotesCredentials.java"), join(security, "CloudNotesCredentials.java"));
+  cpSync(join(dirname(script), "android/CloudNotesBiometric.kt"), join(security, "CloudNotesBiometric.kt"));
   cpSync(join(icons, "android"), join(main, "res"), { recursive: true });
 }
 

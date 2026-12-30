@@ -43,7 +43,12 @@ export function captureSpec(project, config, team, number) {
       [target]: {
         sources: [shared, intent],
         settings: { base: hostSettings },
-        info: { properties: { CNShareGroup: group, CFBundleShortVersionString: appVersion, CFBundleVersion: buildNumber } },
+        info: { properties: {
+          CNShareGroup: group,
+          CFBundleShortVersionString: appVersion,
+          CFBundleVersion: buildNumber,
+          NSFaceIDUsageDescription: "使用面容 ID 或触控 ID 快速登录并解锁你的 CloudNotes 加密笔记库",
+        } },
         entitlements: { properties: permissions },
         dependencies: ["CloudNotesShare", "CloudNotesWidget"].map((target) => ({ target, embed: true })),
       },

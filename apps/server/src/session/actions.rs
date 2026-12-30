@@ -63,6 +63,7 @@ impl Server {
             "admin/history" => Ok(json!({"limit":self.backups.snapshot_limit()})),
             "admin/smtp" => Ok(self.smtp_info()),
             "account/mcp" => Ok(self.grant_info(&user.id)),
+            "account/biometric" => Ok(biometric_devices_json(user)),
             "admin/users" => self
                 .accounts
                 .users
@@ -172,6 +173,8 @@ impl Server {
             "account/totp/disable" => "解除了 Authenticator",
             "account/mcp/enable" => "启用了 MCP 授权",
             "account/mcp/revoke" => "撤销了 MCP 授权",
+            "account/biometric/register" => "绑定了生物认证设备",
+            "account/biometric/revoke" => "吊销了生物认证设备",
             "admin/security" => "管理员更改了封禁策略",
             "admin/history" => "管理员更改了文档版本保留数量",
             "admin/users/create" => "管理员创建了用户",
@@ -289,6 +292,67 @@ impl Server {
             }
             "account/mcp/enable" => return self.enable_mcp(token, body),
             "account/mcp/revoke" => self.grants.revoke(&user.id)?,
+            "account/biometric/register" => {
+                // 仅允许已登录且保险库已解锁的设备绑定生物认证，每账号最多 16 台设备
+                if user.biometric_devices.len() >= 16 {
+                    return Err(invalid("已绑定的生物认证设备已达上限（16 台），请先吊销旧设备。"));
+                }
+                let name = body["name"]
+                    .as_str()
+                    .unwrap_or("CloudNotes 设备")
+                    .trim()
+                    .chars()
+                    .take(80)
+                    .collect::<String>();
+                let name = if name.is_empty() {
+                    "CloudNotes 设备".into()
+                } else {
+                    name
+                };
+                let platform = body["platform"].as_str().unwrap_or("unknown").trim();
+                if !matches!(platform, "macos" | "ios" | "android" | "windows" | "linux") {
+                    return Err(invalid("不支持的设备平台类型。"));
+                }
+                let id = random_token::<16>();
+                let secret = cn_crypto::generate_random_key_32();
+                let created_at = now_ms();
+                let secret_hex = Zeroizing::new(hex::encode(&*secret));
+                user.biometric_devices.push(BiometricDevice {
+                    id: id.clone(),
+                    name: name.clone(),
+                    platform: platform.into(),
+                    secret: *secret,
+                    created_at,
+                    last_used_at: None,
+                });
+                self.accounts.save(user)?;
+                return Ok(json!({
+                    "id": id,
+                    "name": name,
+                    "platform": platform,
+                    "created_at": created_at,
+                    "secret": &*secret_hex,
+                }));
+            }
+            "account/biometric/revoke" => {
+                let all = body["all"].as_bool().unwrap_or(false);
+                if all {
+                    user.biometric_devices.clear();
+                    self.biometric_challenges.retain(|_, c| c.user != user.id);
+                } else {
+                    let device_id = field("device_id")?;
+                    let before = user.biometric_devices.len();
+                    user.biometric_devices.retain(|d| d.id != device_id);
+                    if user.biometric_devices.len() == before {
+                        return Err(invalid("未找到对应的生物认证设备。"));
+                    }
+                    self.biometric_challenges
+                        .retain(|_, c| !(c.user == user.id && c.device_id == device_id));
+                }
+                let devices = biometric_devices_json(&user);
+                self.accounts.save(user)?;
+                return Ok(devices);
+            }
             "account/rename" => {
                 user.username = field("username")?.trim().into();
                 self.accounts.save(user.clone())?;
@@ -370,7 +434,10 @@ impl Server {
                     target.set_quota(quota)?
                 }
                 if let Some(disabled) = req.disabled {
-                    target.disabled = disabled
+                    target.disabled = disabled;
+                    if disabled {
+                        target.biometric_devices.clear();
+                    }
                 }
                 let reset = req.reset_totp.unwrap_or(false);
                 let revoke =
@@ -403,6 +470,23 @@ impl Server {
         }
         Ok(json!({}))
     }
+}
+
+fn biometric_devices_json(user: &User) -> Value {
+    let items: Vec<Value> = user
+        .biometric_devices
+        .iter()
+        .map(|d| {
+            json!({
+                "id": d.id,
+                "name": d.name,
+                "platform": d.platform,
+                "created_at": d.created_at,
+                "last_used_at": d.last_used_at,
+            })
+        })
+        .collect();
+    Value::Array(items)
 }
 
 fn without(user: &User, method: &str) -> AppResult<Vec<String>> {

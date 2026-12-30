@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeftRight } from "lucide-react";
 import { connect, disconnect, nativeShell, preferences, remoteAddress, remoteSessionId, savePreferences } from "@/lib/connection";
+import { forgetRemoteBiometric } from "@/lib/biometric";
 import { flushAllEditors } from "@/lib/editorRegistry";
 import { formatAppError, lockClient } from "@/lib/ipc";
 import { forgetLogin } from "@/lib/loginMemory";
@@ -69,6 +70,7 @@ export function ConnectionGate({ children }: { children: ReactNode }) {
     onTest={async (address) => { await connect(address, false); }}
     onRemove={async (address) => {
       await forgetLogin(address);
+      await forgetRemoteBiometric(address, false).catch(() => {});
       const next = servers.filter((s) => s !== address);
       savePreferences({ servers: next, auto: null });
       setServers(next);

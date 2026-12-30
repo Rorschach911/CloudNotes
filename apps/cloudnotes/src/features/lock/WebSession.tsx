@@ -16,12 +16,13 @@ import { useSecurityStore } from "@/stores/securityStore";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
 import { useTabsStore } from "@/stores/tabsStore";
 import { useUiStore } from "@/stores/uiStore";
+import { BiometricEnrollPrompt } from "./BiometricEnrollPrompt";
 import { LoginForm } from "./ServerLogin";
 
 const screen = "cn-auth-screen grid h-full place-items-center overflow-y-auto bg-[var(--cn-bg-app)] p-5";
 
 export function WebSession({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<WebUser | null | undefined>(() => currentReplica() ? currentWebUser() : undefined);
+  const [user, setUser] = useState<WebSessionUser | null | undefined>(() => currentReplica() ? currentWebUser() : undefined);
   const [error, setError] = useState("");
 
   const open = (session: WebSessionUser | null) => {
@@ -93,7 +94,12 @@ export function WebSession({ children }: { children: React.ReactNode }) {
             <LogoutButton />
           </div>
         </main>
-      ) : children}
+      ) : (
+        <>
+          {children}
+          <BiometricEnrollPrompt user={user} />
+        </>
+      )}
     </WebAccountContext.Provider>
   );
 }

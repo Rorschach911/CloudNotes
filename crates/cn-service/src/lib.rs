@@ -525,6 +525,10 @@ impl AppCoreService {
         Ok(status)
     }
 
+    pub fn set_biometric_enabled(&self, enabled: bool) -> AppResult<SecurityStatus> {
+        self.security.set_biometric_enabled(enabled)
+    }
+
     pub fn unlock_with_recovery_kit(&self, input: UnlockRecoveryInput) -> AppResult<SecurityStatus> {
         let metas = self.load_all_vault_metas();
         let pin_ref = input.new_pin.as_deref();

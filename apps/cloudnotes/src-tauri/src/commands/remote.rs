@@ -1,7 +1,9 @@
 //! A native HTTP client for CloudNotes. Server pages never execute in the privileged WebView.
 //! Only this process holds the server cookie. Each connection owns its own session and origin.
+mod biometric;
 mod login_key;
 mod offline;
+pub use biometric::*;
 pub use login_key::*;
 pub use offline::*;
 use parking_lot::Mutex;
@@ -134,14 +136,17 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn login_api(path: &str) -> bool {
-    matches!(path, "login" | "login/verify" | "login/recovery")
+    matches!(path, "login" | "login/verify" | "login/recovery" | "login/biometric")
 }
 
 fn public_post(path: &str) -> bool {
     login_api(path)
         || matches!(
             path,
-            "login/recovery/start" | "password/start" | "password/reset"
+            "login/recovery/start"
+                | "login/biometric/start"
+                | "password/start"
+                | "password/reset"
         )
 }
 
@@ -162,6 +167,7 @@ fn check_api(path: &str, post: bool) -> bool {
                 | "session"
                 | "devices"
                 | "account/mcp"
+                | "account/biometric"
                 | "account/security"
                 | "account/offline"
                 | "admin/users"
@@ -304,6 +310,8 @@ impl Endpoint {
                     | "rpc/unlock_with_pin"
                     | "rpc/recover_pin"
                     | "rpc/migrate_pin_security"
+                    | "account/biometric/unlock/start"
+                    | "account/biometric/unlock"
             )
         {
             return Err("LOCKED".into());
@@ -370,7 +378,10 @@ impl Endpoint {
         if status.is_success()
             && matches!(
                 path,
-                "rpc/unlock_with_pin" | "rpc/recover_pin" | "rpc/migrate_pin_security"
+                "rpc/unlock_with_pin"
+                    | "rpc/recover_pin"
+                    | "rpc/migrate_pin_security"
+                    | "account/biometric/unlock"
             )
         {
             self.sealed

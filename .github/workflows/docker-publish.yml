@@ -88,14 +88,25 @@ jobs:
           cache-to: type=gha,mode=max,scope=web-${{ matrix.arch }}
       - name: Check login, editing and container replacement
         run: python3 scripts/test-web-image.py cloudnotes:check
-      - name: Verify portable offline installation package locally
+      - name: Package portable Synology NAS offline installation bundle
         run: |
-          python3 scripts/package-server.py cloudnotes:check --output "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/CloudNotes-Server-check-${{ matrix.arch }}"
+          local_tag="cloudnotes-server:sha-${GITHUB_SHA::12}-${{ matrix.arch }}"
+          docker tag cloudnotes:check "$local_tag"
+          python3 scripts/package-server.py "$local_tag" --output "$RUNNER_TEMP/nas-bundle"
+          cd "$RUNNER_TEMP/nas-bundle/CloudNotes-Server-sha-${GITHUB_SHA::12}-${{ matrix.arch }}"
           sha256sum -c SHA256SUMS
           sh init-web.sh cloudnotes.env
           docker compose config --quiet
-          test "$(docker compose config --images)" = cloudnotes:check
+          test "$(docker compose config --images)" = "$local_tag"
+      - name: Upload Synology NAS offline bundle artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CloudNotes-Server-NAS-${{ matrix.arch }}-${{ github.run_number }}
+          path: ${{ runner.temp }}/nas-bundle/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         if: needs.registry.outputs.ready == 'true'
         with:
