@@ -44,6 +44,7 @@ export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initial
   const [bioDismissed, setBioDismissed] = useState(false);
   const [bioBusy, setBioBusy] = useState(false);
   const [bioCanceled, setBioCanceled] = useState(false);
+  const bioInFlight = useRef(false);
   const autoPrompted = useRef(false);
 
   useEffect(() => {
@@ -58,13 +59,18 @@ export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initial
   }, [address]);
 
   const runBiometricLogin = useCallback(async () => {
-    if (!address || bioBusy) return;
+    if (!address || bioInFlight.current) return;
+    bioInFlight.current = true;
     setBioBusy(true);
     setBioCanceled(false);
     setError("");
     try {
       const result = await loginWithBiometric(address);
-      await rememberLogin(result, saved?.method ?? "password", result.username);
+      try {
+        await rememberLogin(result, saved?.method ?? "password", result.username);
+      } catch {
+        // 记住登录信息失败不应阻断已成功的生物认证登录
+      }
       onLogin(result);
     } catch (err) {
       if (isBiometricCanceled(err)) {
@@ -75,9 +81,10 @@ export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initial
         setBioInfo(latest);
         if (!latest) setBioDismissed(true);
       }
+      bioInFlight.current = false;
       setBioBusy(false);
     }
-  }, [address, bioBusy, onLogin, saved?.method]);
+  }, [address, onLogin, saved?.method]);
 
   const showBiometricView = page === "login" && Boolean(bioCap?.available && bioInfo) && !bioDismissed;
 

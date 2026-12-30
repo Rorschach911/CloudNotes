@@ -705,9 +705,10 @@ pub async fn offline_unlock_biometric(
     let mut result = json!({"user":vault.details.user,"security":vault.details.security});
     let cache = Cache::new(vault, false).map_err(readable)?;
     result["status"] = cache.status(&[], false, None)?;
+    let device_id = super::persistent_device_id(core.data_dir());
     let endpoint = Endpoint {
         origin: address,
-        client: Endpoint::client(private, reqwest::Client::builder())?,
+        client: Endpoint::client(private, reqwest::Client::builder(), device_id.as_deref())?,
         session: Mutex::new(Some(login)),
         cache: Mutex::new(Some(cache)),
         generation: Default::default(),
@@ -736,9 +737,10 @@ pub async fn offline_unlock(
     let mut result = json!({"user":vault.details.user,"security":vault.details.security});
     let cache = Cache::new(vault, false).map_err(readable)?;
     result["status"] = cache.status(&[], false, None)?;
+    let device_id = super::persistent_device_id(core.data_dir());
     let endpoint = Endpoint {
         origin: address,
-        client: Endpoint::client(private, reqwest::Client::builder())?,
+        client: Endpoint::client(private, reqwest::Client::builder(), device_id.as_deref())?,
         session: Mutex::new(Some(login)),
         cache: Mutex::new(Some(cache)),
         generation: Default::default(),

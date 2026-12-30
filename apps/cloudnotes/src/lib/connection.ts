@@ -2,9 +2,29 @@ import { invoke } from "@tauri-apps/api/core";
 import { requestAndroidNetwork } from "./androidNetwork";
 
 const KEY = "cloudnotes.connections.v1";
+const DEVICE_KEY = "cloudnotes.deviceId.v1";
 export interface Preferences { servers: string[]; auto: "local" | "server" | null }
 let origin: string | null = null;
 let session: string | null = null;
+
+function browserDeviceId(): string | null {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    const saved = window.localStorage.getItem(DEVICE_KEY);
+    if (saved && /^[a-zA-Z0-9_-]{16,64}$/.test(saved)) return saved;
+    const bytes = new Uint8Array(16);
+    if (globalThis.crypto?.getRandomValues) {
+      globalThis.crypto.getRandomValues(bytes);
+    } else {
+      return null;
+    }
+    const id = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    window.localStorage.setItem(DEVICE_KEY, id);
+    return id;
+  } catch {
+    return null;
+  }
+}
 
 export function nativeShell() {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -57,7 +77,15 @@ export async function disconnect() {
 // HttpOnly cookie, and only to the selected CloudNotes origin.
 export async function serverFetch(path: string, init: RequestInit, savedKeyUser?: string): Promise<Response> {
   if (savedKeyUser && !origin) throw new Error("服务器连接已切换，请重新登录。");
-  if (!origin) return fetch("/api/" + path, init);
+  if (!origin) {
+    const devId = browserDeviceId();
+    if (devId) {
+      const headers = new Headers(init.headers);
+      headers.set("X-CloudNotes-Device", devId);
+      return fetch("/api/" + path, { ...init, headers });
+    }
+    return fetch("/api/" + path, init);
+  }
   const address = origin;
   const id = session;
   const { status, body } = await invoke<{status: number; body: string}>("remote_request", {

@@ -1,4 +1,5 @@
 import { Badge, Button, Input } from "@cloudnotes/ui";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { useState } from "react";
 import { formatDateTime } from "@/lib/format";
 import { webPost, type WebUser } from "@/lib/web";
@@ -6,11 +7,25 @@ import {
   getNewPassword, hint, NewPassword, row, section, usage, useAction, Username, useResource, useWebAccount,
 } from "./shared";
 
+interface DeviceLoginEntry {
+  at: number;
+  ip: string;
+  method: string;
+  device: string;
+}
+
 interface Device {
   id: string;
+  session_id?: string | null;
   device: string;
   current: boolean;
+  online?: boolean;
   last_active: number;
+  last_login?: number;
+  last_ip?: string;
+  last_method?: string;
+  login_count?: number;
+  history?: DeviceLoginEntry[];
   username?: string;
 }
 
@@ -33,31 +48,91 @@ export function Devices() {
 function DeviceList({ path }: { path: string }) {
   const devices = useResource<Device[]>(path);
   const { busy, notice, run } = useAction();
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+
+  function toggle(key: string) {
+    setExpanded((prev) => ({ ...prev, [key]: !prev[key] }));
+  }
+
   return (
     <>
       <div className={row}>
         <h3 className="m-0 text-sm font-semibold">登录设备</h3>
         <Button size="sm" onClick={() => void devices.refresh()} disabled={devices.loading || busy}>刷新列表</Button>
       </div>
+      <p className={hint}>同一设备的多次登录自动合并记录，点击设备可查看过往登录信息（至多保留 180 天）。</p>
       {devices.notice}
       {notice}
-      {devices.data?.map((device) => (
-        <div key={device.id} className={row + " border-t border-[var(--cn-border)] pt-3"}>
-          <div className="min-w-36 flex-1 space-y-1">
-            <div className="break-all text-sm">{device.username && <strong>{device.username} · </strong>}{device.device}</div>
-            <p className={hint}>最近活动 · {formatDateTime(device.last_active)}</p>
+      {devices.data?.map((device) => {
+        const itemKey = `${device.username ?? ""}:${device.id}`;
+        const isOnline = device.online ?? true;
+        const isOpen = Boolean(expanded[itemKey]);
+        const history = device.history ?? [];
+        const total = device.login_count ?? history.length;
+        return (
+          <div key={itemKey} className="border-t border-[var(--cn-border)] pt-3">
+            <div className={row}>
+              <button
+                type="button"
+                aria-expanded={isOpen}
+                onClick={() => toggle(itemKey)}
+                className="flex min-w-36 flex-1 cursor-pointer items-start gap-2 border-0 bg-transparent p-0 text-left"
+              >
+                <span className="mt-0.5 shrink-0 text-[var(--cn-text-muted)]" aria-hidden>
+                  {isOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                </span>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5 break-all text-sm">
+                    {device.username && <strong>{device.username} · </strong>}
+                    <span>{device.device}</span>
+                    {device.current
+                      ? <Badge variant="success" size="sm">当前设备</Badge>
+                      : isOnline
+                        ? <Badge variant="accent" size="sm">在线</Badge>
+                        : <Badge size="sm">已离线</Badge>}
+                  </div>
+                  <p className={hint}>
+                    最近活动 · {formatDateTime(device.last_active)}
+                    {device.last_method ? ` · ${device.last_method}` : ""}
+                    {device.last_ip ? ` · ${device.last_ip}` : ""}
+                    {total > 0 ? ` · 共 ${total} 次登录` : ""}
+                  </p>
+                </div>
+              </button>
+              {!device.current && isOnline && (
+                <Button variant="danger" size="sm" disabled={busy || devices.loading} onClick={() => {
+                  if (!window.confirm("确定退出这台设备的登录会话吗？")) return;
+                  void run(async () => {
+                    await webPost(path + "/revoke", { id: device.session_id || device.id });
+                    await devices.refresh();
+                  }, "已退出该设备。");
+                }}>退出设备</Button>
+              )}
+            </div>
+            {isOpen && (
+              <div className="mt-2.5 ml-5 space-y-1.5 rounded-lg border border-[var(--cn-border)] bg-[var(--cn-bg-elevated)] p-2.5 text-xs">
+                <div className="font-medium text-[var(--cn-text-secondary)]">
+                  过往登录记录（近 180 天，共 {history.length} 条）
+                </div>
+                {history.length === 0 ? (
+                  <p className="m-0 text-[var(--cn-text-muted)]">暂无过往登录明细。</p>
+                ) : (
+                  <ul className="m-0 max-h-60 list-none space-y-1.5 overflow-y-auto p-0">
+                    {history.map((entry, idx) => (
+                      <li key={`${entry.at}-${idx}`}
+                        className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 border-t border-[var(--cn-border)] pt-1.5 first:border-t-0 first:pt-0">
+                        <span className="font-mono text-[var(--cn-text-primary)]">{formatDateTime(entry.at)}</span>
+                        <span className="text-[var(--cn-text-secondary)]">{entry.method}</span>
+                        <span className="font-mono text-[var(--cn-text-muted)]">{entry.ip}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
           </div>
-          {device.current
-            ? <Badge variant="success">当前设备</Badge>
-            : <Button variant="danger" size="sm" disabled={busy || devices.loading} onClick={() => {
-              if (!window.confirm("确定退出这台设备的登录会话吗？")) return;
-              void run(async () => {
-                await webPost(path + "/revoke", { id: device.id });
-                await devices.refresh();
-              }, "已退出该设备。");
-            }}>退出设备</Button>}
-        </div>
-      ))}
+        );
+      })}
     </>
   );
 }

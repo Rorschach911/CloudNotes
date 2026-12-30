@@ -260,14 +260,32 @@ impl Server {
         }
         self.audit.login(h, user, event, recovery)?;
         let (token, mut info) = self.issue(h, &user.id)?;
-        let session = self.sessions.get_mut(token.as_ref().unwrap()).unwrap();
-        session.core = opened;
-        if recovery {
-            // This session still has to unlock with the PIN. Never clear a
-            // temporary-password requirement for other sessions.
-            session.recovered = true;
-            info["must_change"] = json!(false);
-        }
+        let token_str = token.as_ref().unwrap().clone();
+        let (device_id, device_name, login_at) = {
+            let session = self.sessions.get_mut(&token_str).unwrap();
+            session.core = opened;
+            if recovery {
+                // This session still has to unlock with the PIN. Never clear a
+                // temporary-password requirement for other sessions.
+                session.recovered = true;
+                info["must_change"] = json!(false);
+            }
+            (
+                session.device_id.clone(),
+                session.device.clone(),
+                session.last_active,
+            )
+        };
+        // 将本次登录归并记录到该设备的持久化档案中（最长保留 180 天）
+        let client_ip = devices::client_ip_str(h);
+        self.devices.record_login(
+            &user.id,
+            &device_id,
+            &device_name,
+            &client_ip,
+            event,
+            login_at,
+        )?;
         Ok((token, info))
     }
 
@@ -1191,5 +1209,47 @@ mod tests {
         assert!(s
             .start_biometric_login(&h, json!({"device_id": device2}))
             .is_err());
+    }
+
+    #[test]
+    fn repeated_logins_from_same_device_merge_into_one_entry_with_history() {
+        let tmp = tempdir().unwrap();
+        let mut s = Server::open(tmp.path(), KEY, Some(PASSWORD), true).unwrap();
+        let mut dev_headers = HeaderMap::new();
+        dev_headers.insert("user-agent", "CloudNotes/0.2.0 (android)".parse().unwrap());
+        dev_headers.insert("x-cn-real-ip", "192.168.1.50".parse().unwrap());
+        dev_headers.insert(
+            "x-cloudnotes-device",
+            "android_device_0123456789abcdef".parse().unwrap(),
+        );
+
+        let first = s
+            .credentials(&dev_headers, "admin", PASSWORD, None)
+            .unwrap()
+            .0
+            .unwrap();
+        s.command(&first, "init_pin_security", json!({"input":{"pin":"135791"}}))
+            .unwrap();
+
+        // 同一设备更换 IP 再次登录，列表仍只保留 1 条设备记录，且历史记录增至 2 条
+        dev_headers.insert("x-cn-real-ip", "192.168.1.88".parse().unwrap());
+        let second = s
+            .credentials(&dev_headers, "admin", PASSWORD, None)
+            .unwrap()
+            .0
+            .unwrap();
+        assert!(!s.sessions.contains_key(&first));
+
+        let devices = s.read(&second, "devices").unwrap();
+        let list = devices.as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["id"], "android_device_0123456789abcdef");
+        assert_eq!(list[0]["online"], true);
+        assert_eq!(list[0]["current"], true);
+        assert_eq!(list[0]["login_count"], 2);
+        let history = list[0]["history"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["ip"], "192.168.1.88");
+        assert_eq!(history[1]["ip"], "192.168.1.50");
     }
 }

@@ -14,6 +14,9 @@ import androidx.fragment.app.FragmentActivity
 import java.lang.ref.WeakReference
 import java.security.KeyStore
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -33,6 +36,7 @@ object CloudNotesBiometric {
         "${KeyProperties.KEY_ALGORITHM_AES}/${KeyProperties.BLOCK_MODE_GCM}/${KeyProperties.ENCRYPTION_PADDING_NONE}"
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val inFlight = AtomicBoolean(false)
     @Volatile
     private var activityRef: WeakReference<FragmentActivity>? = null
 
@@ -52,74 +56,88 @@ object CloudNotesBiometric {
     fun authenticate(title: String, subtitle: String, negativeText: String): String {
         val activity = activityRef?.get()
             ?: return "unavailable:Android 界面尚未就绪，请重试。"
+        if (activity.isFinishing || activity.isDestroyed) {
+            return "unavailable:Android 界面已关闭，请重试。"
+        }
         if (!isAvailable(activity)) {
             return "unavailable:当前设备未录入或不支持强指纹 / 生物认证。"
         }
-
-        val cipher = try {
-            prepareCipher()
-        } catch (_: KeyPermanentlyInvalidatedException) {
-            deleteGuardKey()
-            return "invalidated"
-        } catch (e: Exception) {
-            return "error:无法初始化硬件生物认证密钥：${e.localizedMessage ?: "未知错误"}"
+        // 防止连续重叠唤起 BiometricPrompt 导致系统回调丢失或界面无响应
+        if (!inFlight.compareAndSet(false, true)) {
+            return "canceled"
         }
 
-        val latch = CountDownLatch(1)
-        var outcome = "canceled"
-
-        mainHandler.post {
-            try {
-                val executor = ContextCompat.getMainExecutor(activity)
-                val prompt = BiometricPrompt(
-                    activity,
-                    executor,
-                    object : BiometricPrompt.AuthenticationCallback() {
-                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                            outcome = "ok"
-                            latch.countDown()
-                        }
-
-                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                            outcome = when (errorCode) {
-                                BiometricPrompt.ERROR_USER_CANCELED,
-                                BiometricPrompt.ERROR_NEGATIVE_BUTTON,
-                                BiometricPrompt.ERROR_CANCELED -> "canceled"
-                                BiometricPrompt.ERROR_LOCKOUT,
-                                BiometricPrompt.ERROR_LOCKOUT_PERMANENT ->
-                                    "error:生物认证尝试次数过多已被系统锁定，请改用密码或 PIN。"
-                                else -> "error:$errString"
-                            }
-                            latch.countDown()
-                        }
-
-                        override fun onAuthenticationFailed() {
-                            // 单次指纹未匹配由系统弹窗提示重试，不立即结束会话
-                        }
-                    }
-                )
-                val info = BiometricPrompt.PromptInfo.Builder()
-                    .setTitle(title)
-                    .setSubtitle(subtitle)
-                    .setNegativeButtonText(negativeText)
-                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-                    .build()
-                prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+        try {
+            val cipher = try {
+                prepareCipher()
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                deleteGuardKey()
+                return "invalidated"
             } catch (e: Exception) {
-                outcome = "error:无法唤起生物认证弹窗：${e.localizedMessage ?: "未知错误"}"
-                latch.countDown()
+                return "error:无法初始化硬件生物认证密钥：${e.localizedMessage ?: "未知错误"}"
             }
-        }
 
-        return try {
-            latch.await()
-            outcome
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            "canceled"
+            val latch = CountDownLatch(1)
+            val outcome = AtomicReference("canceled")
+
+            mainHandler.post {
+                try {
+                    val executor = ContextCompat.getMainExecutor(activity)
+                    val prompt = BiometricPrompt(
+                        activity,
+                        executor,
+                        object : BiometricPrompt.AuthenticationCallback() {
+                            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                                outcome.set("ok")
+                                latch.countDown()
+                            }
+
+                            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                                outcome.set(
+                                    when (errorCode) {
+                                        BiometricPrompt.ERROR_USER_CANCELED,
+                                        BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                                        BiometricPrompt.ERROR_CANCELED -> "canceled"
+                                        BiometricPrompt.ERROR_LOCKOUT,
+                                        BiometricPrompt.ERROR_LOCKOUT_PERMANENT ->
+                                            "error:生物认证尝试次数过多已被系统锁定，请改用密码或 PIN。"
+                                        else -> "error:$errString"
+                                    }
+                                )
+                                latch.countDown()
+                            }
+
+                            override fun onAuthenticationFailed() {
+                                // 单次指纹未匹配由系统弹窗提示重试，不立即结束会话
+                            }
+                        }
+                    )
+                    val info = BiometricPrompt.PromptInfo.Builder()
+                        .setTitle(title)
+                        .setSubtitle(subtitle)
+                        .setNegativeButtonText(negativeText)
+                        .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                        .build()
+                    prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+                } catch (e: Exception) {
+                    outcome.set("error:无法唤起生物认证弹窗：${e.localizedMessage ?: "未知错误"}")
+                    latch.countDown()
+                }
+            }
+
+            return try {
+                // 加入 120 秒兜底超时，防止系统异常销毁弹窗时永久阻塞
+                if (latch.await(120, TimeUnit.SECONDS)) outcome.get() else "canceled"
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                "canceled"
+            }
+        } finally {
+            inFlight.set(false)
         }
     }
 
+    @Synchronized
     private fun prepareCipher(): Cipher {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         var key = keyStore.getKey(KEY_ALIAS, null) as? SecretKey

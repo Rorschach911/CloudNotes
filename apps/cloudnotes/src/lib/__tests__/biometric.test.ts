@@ -4,9 +4,14 @@ import {
   getBiometricCapability,
   getBiometricPrefs,
   isBiometricCanceled,
+  loginWithBiometric,
   resetBiometricCapabilityCache,
   saveBiometricPrefs,
 } from "../biometric";
+import { SESSION_ENDED, watchWebSession } from "../web";
+
+const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 
 function mockStorage() {
   const map = new Map<string, string>();
@@ -58,5 +63,45 @@ describe("biometric helpers and preferences", () => {
     const cap = await getBiometricCapability(true);
     expect(cap.available).toBe(false);
     expect(cap.platform).toBe("web");
+  });
+
+  it("never broadcasts SESSION_ENDED back to the same tab after biometric login", async () => {
+    const channels: Array<{ postMessage: (d: unknown) => void; onmessage: ((e: { data: unknown }) => void) | null }> = [];
+    class FakeBroadcastChannel {
+      onmessage: ((e: { data: unknown }) => void) | null = null;
+      constructor() { channels.push(this); }
+      postMessage(data: unknown) {
+        // 标准 BroadcastChannel 规范：通知同源的其他实例，但不通知自身
+        for (const ch of channels) {
+          if (ch !== this) ch.onmessage?.({ data });
+        }
+      }
+      close() {
+        const idx = channels.indexOf(this);
+        if (idx >= 0) channels.splice(idx, 1);
+      }
+    }
+    const dispatched: string[] = [];
+    const user = { id: "owner", username: "admin", session_id: "sess-bio-1", admin: true, totp: false, must_change: false, quota_mb: 0, used_bytes: 0 };
+    vi.stubGlobal("window", {
+      __TAURI_INTERNALS__: {},
+      BroadcastChannel: FakeBroadcastChannel,
+      dispatchEvent: (ev: Event) => { dispatched.push(ev.type); return true; },
+    });
+    vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(user), { status: 200, headers: { "Content-Type": "application/json" } }),
+    ));
+    invokeMock.mockResolvedValueOnce({ status: 200, body: JSON.stringify(user) });
+
+    const stop = watchWebSession();
+    try {
+      const loggedIn = await loginWithBiometric("https://notes.example.com");
+      expect(loggedIn.session_id).toBe("sess-bio-1");
+      // 关键断言：本页绝不能收到 SESSION_ENDED 而被踢回登录页
+      expect(dispatched).not.toContain(SESSION_ENDED);
+    } finally {
+      stop();
+    }
   });
 });

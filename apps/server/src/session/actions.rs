@@ -72,15 +72,80 @@ impl Server {
                 .collect::<AppResult<Vec<_>>>()
                 .map(Value::Array),
             "devices" | "admin/devices" => {
-                let mut devices = vec![];
+                let now = now_ms();
+                let filter_user = if path == "devices" {
+                    Some(user.id.as_str())
+                } else {
+                    None
+                };
+                // 将 180 天内的持久化设备记录与当前在线会话按 (user_id, device_id) 归并展示
+                let mut merged: std::collections::HashMap<(String, String), Value> =
+                    std::collections::HashMap::new();
+                for rec in self.devices.list(filter_user, now) {
+                    let Ok(owner) = self.accounts.by_id(&rec.user_id) else {
+                        continue;
+                    };
+                    merged.insert(
+                        (rec.user_id.clone(), rec.id.clone()),
+                        json!({
+                            "id": rec.id,
+                            "session_id": Value::Null,
+                            "current": false,
+                            "online": false,
+                            "device": rec.device,
+                            "username": owner.username,
+                            "last_active": rec.last_active,
+                            "last_login": rec.last_login,
+                            "last_ip": rec.last_ip,
+                            "last_method": rec.last_method,
+                            "login_count": rec.login_count,
+                            "history": rec.history,
+                        }),
+                    );
+                }
                 for (key, s) in &self.sessions {
                     if path == "devices" && s.user != user.id {
                         continue;
                     }
-                    devices.push(json!({"id":s.id,"current":key==token,"device":s.device,"last_active":s.last_active,
-                        "username":self.accounts.by_id(&s.user)?.username}));
+                    let username = self.accounts.by_id(&s.user)?.username.clone();
+                    let map_key = (s.user.clone(), s.device_id.clone());
+                    if let Some(item) = merged.get_mut(&map_key) {
+                        let prev_active = item["last_active"].as_i64().unwrap_or(0);
+                        item["session_id"] = json!(s.id);
+                        item["online"] = json!(true);
+                        if key == token {
+                            item["current"] = json!(true);
+                        }
+                        item["device"] = json!(s.device);
+                        item["last_active"] = json!(prev_active.max(s.last_active));
+                    } else {
+                        merged.insert(
+                            map_key,
+                            json!({
+                                "id": s.device_id,
+                                "session_id": s.id,
+                                "current": key == token,
+                                "online": true,
+                                "device": s.device,
+                                "username": username,
+                                "last_active": s.last_active,
+                                "last_login": s.last_active,
+                                "last_ip": "",
+                                "last_method": "",
+                                "login_count": 1,
+                                "history": [],
+                            }),
+                        );
+                    }
                 }
-                devices.sort_by_key(|v| std::cmp::Reverse(v["last_active"].as_i64()));
+                let mut devices: Vec<Value> = merged.into_values().collect();
+                devices.sort_by_key(|v| {
+                    (
+                        std::cmp::Reverse(v["current"].as_bool().unwrap_or(false)),
+                        std::cmp::Reverse(v["online"].as_bool().unwrap_or(false)),
+                        std::cmp::Reverse(v["last_active"].as_i64().unwrap_or(0)),
+                    )
+                });
                 Ok(Value::Array(devices))
             }
             "admin/backups" => Ok(serde_json::to_value(self.backups.status()?)?),
@@ -288,6 +353,7 @@ impl Server {
                 }
                 self.grants.revoke(id)?;
                 self.revoke_others(id, None);
+                self.devices.remove_user(id)?;
                 self.accounts.delete(id)?;
             }
             "account/mcp/enable" => return self.enable_mcp(token, body),
@@ -409,15 +475,21 @@ impl Server {
             }
             "devices/revoke" | "admin/devices/revoke" => {
                 let id = field("id")?;
-                let key = self
+                let keys: Vec<String> = self
                     .sessions
                     .iter()
-                    .find(|(_, s)| {
-                        s.id == id && (path == "admin/devices/revoke" || s.user == user.id)
+                    .filter(|(_, s)| {
+                        (s.id == id || s.device_id == id)
+                            && (path == "admin/devices/revoke" || s.user == user.id)
                     })
                     .map(|(k, _)| k.clone())
-                    .ok_or_else(|| invalid("设备已离线。"))?;
-                self.sessions.remove(&key);
+                    .collect();
+                if keys.is_empty() {
+                    return Err(invalid("设备已离线。"));
+                }
+                for key in keys {
+                    self.sessions.remove(&key);
+                }
             }
             "admin/users/create" => {
                 let req: Create = parse(body)?;

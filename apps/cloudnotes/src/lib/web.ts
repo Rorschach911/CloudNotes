@@ -46,6 +46,11 @@ export function setWebSession(user: WebSessionUser | null) {
   bindRemoteSession(sessionId);
 }
 
+/** 仅通知同源其他标签页会话已变更，绝不向当前页面自身的 BroadcastChannel 投递。 */
+export function notifyOtherTabsSessionEnded() {
+  lifecycleChannel?.postMessage(SESSION_ENDED);
+}
+
 // Only send lifecycle notifications to other tabs. Never broadcast user content or credentials.
 export function watchWebSession(): () => void {
   if (!window.BroadcastChannel) return () => {};

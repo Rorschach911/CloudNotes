@@ -200,11 +200,47 @@ fn read_cookie(response: &Response, tls: bool) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(token.to_owned()))
 }
 
+/// 为本机客户端生成并持久化唯一设备 ID（用于服务端按设备归并登录记录）。
+pub(super) fn persistent_device_id(data_dir: &std::path::Path) -> Option<String> {
+    let path = data_dir.join("client-device-id");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if (16..=64).contains(&trimmed.len())
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let key = cn_crypto::generate_random_key_32();
+    let mut id = String::with_capacity(32);
+    for &b in &key[..16] {
+        id.push(HEX[(b >> 4) as usize] as char);
+        id.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = cn_crypto::write_bytes_atomic(&path, id.as_bytes());
+    Some(id)
+}
+
 impl Endpoint {
-    fn client(private: bool, builder: reqwest::ClientBuilder) -> Result<Client> {
+    fn client(
+        private: bool,
+        builder: reqwest::ClientBuilder,
+        device_id: Option<&str>,
+    ) -> Result<Client> {
         // The native proxy resolver can ignore the OS bypass list. This client
         // is scoped to one validated origin and never follows redirects.
-        let builder = if private { builder.no_proxy() } else { builder };
+        let mut builder = if private { builder.no_proxy() } else { builder };
+        if let Some(id) = device_id {
+            if let Ok(val) = header::HeaderValue::from_str(id) {
+                let mut headers = header::HeaderMap::new();
+                headers.insert("X-CloudNotes-Device", val);
+                builder = builder.default_headers(headers);
+            }
+        }
         builder
             .user_agent(format!(
                 "CloudNotes/{} ({})",
@@ -226,13 +262,22 @@ impl Endpoint {
         }
     }
 
-    async fn probe(address: &str) -> Result<Self> {
-        Self::probe_with_builder(address, Client::builder()).await
+    async fn probe(address: &str, device_id: Option<&str>) -> Result<Self> {
+        Self::probe_with_builder_and_device(address, Client::builder(), device_id).await
     }
 
+    #[cfg(test)]
     async fn probe_with_builder(address: &str, builder: reqwest::ClientBuilder) -> Result<Self> {
+        Self::probe_with_builder_and_device(address, builder, None).await
+    }
+
+    async fn probe_with_builder_and_device(
+        address: &str,
+        builder: reqwest::ClientBuilder,
+        device_id: Option<&str>,
+    ) -> Result<Self> {
         let (origin, private) = origin(address)?;
-        let client = Self::client(private, builder)?;
+        let client = Self::client(private, builder, device_id)?;
         // Compatibility with already deployed containers: the old health endpoint
         // returns {}. Verify the CloudNotes challenge format before asking for credentials.
         let probe = client
@@ -427,10 +472,12 @@ impl RemoteState {
 #[tauri::command]
 pub async fn remote_connect(
     state: State<'_, RemoteState>,
+    core: State<'_, Arc<cn_service::AppCoreService>>,
     address: String,
     activate: bool,
 ) -> Result<String> {
-    let endpoint = Endpoint::probe(&address).await?;
+    let device_id = persistent_device_id(core.data_dir());
+    let endpoint = Endpoint::probe(&address, device_id.as_deref()).await?;
     let origin = endpoint.origin.clone();
     if activate {
         state.replace(Some(Arc::new(endpoint)));

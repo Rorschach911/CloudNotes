@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { SecurityStatus } from "@cloudnotes/shared-types";
 import { nativeShell, remoteAddress, remoteSessionId } from "./connection";
-import { readWebSession, SESSION_ENDED, webGet, webPost, type WebSessionUser } from "./web";
+import { notifyOtherTabsSessionEnded, readWebSession, webGet, webPost, type WebSessionUser } from "./web";
 
 export interface BiometricCapability {
   available: boolean;
@@ -148,11 +148,8 @@ export async function loginWithBiometric(address: string | null = remoteAddress(
   if (!current || current.session_id !== result.session_id) {
     throw new Error("无法保存登录会话，请检查服务器配置后重试。");
   }
-  try {
-    const channel = new BroadcastChannel("cloudnotes-web");
-    channel.postMessage(SESSION_ENDED);
-    channel.close();
-  } catch { /* 忽略 BroadcastChannel 不可用 */ }
+  // 复用 web.ts 中同一个 lifecycleChannel，避免新建同通道实例把 SESSION_ENDED 回投给当前页面导致踢回登录页
+  notifyOtherTabsSessionEnded();
   return current;
 }
 

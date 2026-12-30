@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 mod actions;
 mod audit;
 mod auth;
+mod devices;
 pub(crate) mod mail;
 use audit::{Audit, Kind};
 mod mcp;
@@ -38,6 +39,7 @@ const CHALLENGE_TTL: Duration = Duration::from_secs(180);
 pub struct Server {
     accounts: Accounts,
     audit: Audit,
+    devices: devices::DeviceHistory,
     mail: mail::MailState,
     word_challenges: HashMap<String, auth::WordChallenge>,
     biometric_challenges: HashMap<String, auth::BiometricChallenge>,
@@ -57,6 +59,7 @@ struct Challenge {
 }
 struct Session {
     id: String,
+    device_id: String,
     user: String,
     issued: Instant,
     active: Instant,
@@ -133,6 +136,7 @@ impl Server {
         Ok(Self {
             accounts: Accounts::open(root, key, password)?,
             audit: Audit::open(root, &key)?,
+            devices: devices::DeviceHistory::open(root, &key)?,
             mail: mail::MailState::open(root, &key)?,
             word_challenges: HashMap::new(),
             biometric_challenges: HashMap::new(),
@@ -178,6 +182,12 @@ impl Server {
             }
             true
         });
+        let active: std::collections::HashSet<(String, String)> = self
+            .sessions
+            .values()
+            .map(|s| (s.user.clone(), s.device_id.clone()))
+            .collect();
+        let _ = self.devices.prune(now_ms(), &active);
     }
 
     pub fn token(&self, h: &HeaderMap, require_id: bool) -> Option<String> {
@@ -211,6 +221,12 @@ impl Server {
         if let Some(previous) = self.token(h, false) {
             self.sessions.remove(&previous);
         }
+        let client_dev = devices::client_device_id(h);
+        // 携带持久化设备 ID 时，同账号同一设备重新登录替换旧在线会话，避免产生重复在线条目
+        if let Some(ref cid) = client_dev {
+            self.sessions
+                .retain(|_, s| !(s.user == user && s.device_id == *cid));
+        }
         // Bound in-memory cores without displacing other accounts.
         let devices = self.sessions.iter().filter(|(_, s)| s.user == user);
         if devices.clone().count() >= 24 {
@@ -220,6 +236,7 @@ impl Server {
         }
         let token = random_token::<32>();
         let id = random_token::<16>();
+        let device_id = client_dev.unwrap_or_else(|| id.clone());
         info["session_id"] = json!(id);
         let now = Instant::now();
         let device = h
@@ -233,6 +250,7 @@ impl Server {
             token.clone(),
             Session {
                 id,
+                device_id,
                 user: user.into(),
                 issued: now,
                 active: now,
