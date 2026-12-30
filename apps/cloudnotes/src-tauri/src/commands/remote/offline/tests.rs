@@ -278,7 +278,7 @@ async fn loopback_retry_after_lost_reply_and_logout_guard() {
     let vault = Vault::online(&root, &store, &address, &login, &access, None).unwrap();
     let cache = Cache::new(vault, true).unwrap();
     let endpoint = Endpoint {
-        client: Endpoint::client(true, reqwest::Client::builder()).unwrap(),
+        client: Endpoint::client(true, reqwest::Client::builder(), None).unwrap(),
         origin: address,
         session: Mutex::new(Some(login)),
         cache: Mutex::new(Some(cache.clone())),

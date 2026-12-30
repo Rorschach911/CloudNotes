@@ -734,7 +734,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let error = Endpoint::probe(&address).await.err().unwrap();
+        let error = Endpoint::probe(&address, None).await.err().unwrap();
         assert!(error.contains("HTTP 502"));
         assert!(!error.contains("private"));
         server.await.unwrap();
@@ -860,7 +860,7 @@ mod tests {
                 stream.write_all(output.as_bytes()).await.unwrap();
             }
         });
-        let endpoint = Arc::new(Endpoint::probe(&address).await.unwrap());
+        let endpoint = Arc::new(Endpoint::probe(&address, None).await.unwrap());
         let state = RemoteState(Mutex::new(Some(endpoint.clone())));
         let post = || Some("{}".to_owned());
         endpoint.request("login", post(), None).await.unwrap();
