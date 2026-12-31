@@ -38,6 +38,8 @@ interface SecurityStoreState {
   onboardingActive: boolean;
   error: string | null;
   lastLockReason: string | null;
+  /** 本次会话中是否已成功解锁进入过工作区（用于区分冷启动锁屏与运行中再次锁屏） */
+  hasUnlockedOnce: boolean;
   isTauri: boolean;
 
   refreshStatus: () => Promise<SecurityStatus | null>;
@@ -61,6 +63,7 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
   onboardingActive: false,
   error: null,
   lastLockReason: null,
+  hasUnlockedOnce: false,
   isTauri: isTauriRuntime(),
 
   refreshStatus: async () => {
@@ -76,6 +79,7 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
         loading: false,
         initializedOnce: true,
         onboardingActive: !status.initialized ? true : get().onboardingActive,
+        hasUnlockedOnce: get().hasUnlockedOnce || status.lock_state === "unlocked",
       });
       return status;
     } catch (err) {
@@ -98,6 +102,7 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
         status: res.status,
         loading: false,
         onboardingActive: true,
+        hasUnlockedOnce: get().hasUnlockedOnce || res.status.lock_state === "unlocked",
       });
       return res;
     } catch (err) {
@@ -175,6 +180,7 @@ export const useSecurityStore = create<SecurityStoreState>((set, get) => ({
           lockout_until: event.lockout_until,
         },
         lastLockReason: event.reason,
+        hasUnlockedOnce: get().hasUnlockedOnce || event.lock_state === "unlocked",
         onboardingActive: event.lock_state === "unlocked" && get().onboardingActive,
       });
     }
@@ -204,7 +210,13 @@ export async function resumeOffline(id: string, pin: string) {
   restoreRemoteAddress(status.address);
   setWebSession(user);
   useSecurityStore.setState({
-    status: security, isTauri: false, loading: false, error: null, initializedOnce: true, onboardingActive: false,
+    status: security,
+    isTauri: false,
+    loading: false,
+    error: null,
+    initializedOnce: true,
+    onboardingActive: false,
+    hasUnlockedOnce: security.lock_state === "unlocked",
   });
   return user;
 }
@@ -218,7 +230,13 @@ export async function resumeOfflineBiometric(id: string) {
   restoreRemoteAddress(status.address);
   setWebSession(user);
   useSecurityStore.setState({
-    status: security, isTauri: false, loading: false, error: null, initializedOnce: true, onboardingActive: false,
+    status: security,
+    isTauri: false,
+    loading: false,
+    error: null,
+    initializedOnce: true,
+    onboardingActive: false,
+    hasUnlockedOnce: security.lock_state === "unlocked",
   });
   return user;
 }
@@ -232,7 +250,12 @@ async function verifyPinAction(action: () => Promise<SecurityStatus>, pin?: stri
     if (generation !== webSessionGeneration()) throw new Error("登录会话已切换。");
     await prepareOffline(status, pin);
     if (generation !== webSessionGeneration()) throw new Error("登录会话已切换。");
-    setState({ status, loading: false, error: null });
+    setState({
+      status,
+      loading: false,
+      error: null,
+      hasUnlockedOnce: getState().hasUnlockedOnce || status.lock_state === "unlocked",
+    });
     return status;
   } catch (err) {
     if (generation !== webSessionGeneration()) throw err;
@@ -247,7 +270,10 @@ async function verifyPinAction(action: () => Promise<SecurityStatus>, pin?: stri
     if (generation !== webSessionGeneration()) throw err;
     if (previous === getState().status && latest && latest.lock_state !== "unlocked") {
       await lockOffline();
-      setState({ status: latest });
+      setState({
+        status: latest,
+        lastLockReason: previous?.lock_state === "unlocked" ? "pin_error_lock" : getState().lastLockReason,
+      });
     }
     setState({ loading: false, error: formatAppError(err) });
     throw err;

@@ -19,6 +19,7 @@ import { DesktopShell } from "@/layouts/desktop/DesktopShell";
 import { WorkbenchProvider } from "@/features/workspace/WorkbenchProvider";
 import { MobileShell } from "@/layouts/mobile/MobileShell";
 import { useMobileNavigation } from "@/layouts/mobile/navigation";
+import { installBiometricWindowTracker } from "@/lib/biometric";
 import { remoteAddress } from "@/lib/connection";
 import { emitPageBlocksSynced, flushAllEditors, refreshSyncedEditors } from "@/lib/editorRegistry";
 import { useGlobalShortcuts, useResponsiveMobile, useThemeSync } from "@/lib/hooks";
@@ -299,6 +300,9 @@ function ActiveClient() {
 
 export default function App() {
   useThemeSync();
+  useEffect(() => {
+    installBiometricWindowTracker();
+  }, []);
   return (
     <AppErrorBoundary>
       <ConnectionGate><ActiveClient /></ConnectionGate>

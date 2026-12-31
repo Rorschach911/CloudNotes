@@ -10,6 +10,27 @@ use cn_core::{AppError, AppResult};
 use cn_security::{BiometricVerifier, CredentialStore, OsKeyringStore};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 进程级防重入锁：防止并发竞态下在同一时间叠加拉起多个系统生物认证弹窗。
+static AUTH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct AuthInFlightGuard;
+
+impl AuthInFlightGuard {
+    fn try_acquire() -> Option<Self> {
+        AUTH_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for AuthInFlightGuard {
+    fn drop(&mut self) {
+        AUTH_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
 
 /// 暴露给前端的本机生物认证硬件能力信息。
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -45,8 +66,11 @@ pub fn capability() -> BiometricCapability {
     imp::capability()
 }
 
-/// 发起一次系统原生生物认证弹窗。
+/// 发起一次系统原生生物认证弹窗（内置进程级防重入，避免并发叠加弹窗）。
 pub fn authenticate(reason: &str) -> BiometricOutcome {
+    let Some(_guard) = AuthInFlightGuard::try_acquire() else {
+        return BiometricOutcome::Canceled;
+    };
     imp::authenticate(reason)
 }
 
@@ -458,5 +482,14 @@ mod tests {
         assert!(!domain_state_matches(Some(&s1), Some(&s2)));
         assert!(!domain_state_matches(Some(&s1), None));
         assert!(domain_state_matches(None, Some(&s1)));
+    }
+
+    #[test]
+    fn auth_in_flight_guard_prevents_concurrent_prompts() {
+        let first = AuthInFlightGuard::try_acquire();
+        assert!(first.is_some());
+        assert!(AuthInFlightGuard::try_acquire().is_none());
+        drop(first);
+        assert!(AuthInFlightGuard::try_acquire().is_some());
     }
 }

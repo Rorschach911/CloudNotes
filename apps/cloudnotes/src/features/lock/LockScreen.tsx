@@ -19,6 +19,7 @@ import {
   getBiometricCapability,
   getBiometricPrefs,
   getRemoteBiometric,
+  hasRecentlyReturnedToForeground,
   isBiometricCanceled,
   type BiometricCapability,
   type RemoteBiometricInfo,
@@ -31,6 +32,7 @@ import { NewPinFields, readNewPin } from "./PinFields";
 import { AppearanceMenu } from "./AppearanceMenu";
 import { MathChallenge } from "./MathChallenge";
 import { LogoutButton } from "./WebSession";
+import { useBiometricAutoPrompt } from "./useBiometricAutoPrompt";
 import { useSecurityStore } from "@/stores/securityStore";
 
 export function LockScreen() {
@@ -44,6 +46,8 @@ export function LockScreen() {
   const migratePin = useSecurityStore((s) => s.migratePin);
   const recoverPin = useSecurityStore((s) => s.recoverPin);
   const clearError = useSecurityStore((s) => s.clearError);
+  const lastLockReason = useSecurityStore((s) => s.lastLockReason);
+  const hasUnlockedOnce = useSecurityStore((s) => s.hasUnlockedOnce);
   const isTauri = useSecurityStore((s) => s.isTauri);
   const account = useContext(WebAccountContext)?.user;
   const username = account?.username;
@@ -54,7 +58,6 @@ export function LockScreen() {
   const [localError, setLocalError] = useState<string | null>(null);
   const [bioCap, setBioCap] = useState<BiometricCapability | null>(null);
   const [remoteBio, setRemoteBio] = useState<RemoteBiometricInfo | null>(null);
-  const bioAutoPrompted = useRef(false);
   const address = remoteAddress();
 
   const pinLen = 6;
@@ -153,13 +156,18 @@ export function LockScreen() {
     }
   }, [canBiometricUnlock, loading, clearError, unlockBiometric]);
 
-  useEffect(() => {
-    if (!canBiometricUnlock || bioAutoPrompted.current) return;
-    const scope = isTauri ? null : address;
-    if (!getBiometricPrefs(scope).autoPrompt) return;
-    bioAutoPrompted.current = true;
-    void triggerBiometricUnlock();
-  }, [canBiometricUnlock, isTauri, address, triggerBiometricUnlock]);
+  // 仅在冷启动首次进入锁屏，或用户切回前台时刚撞上服务端锁屏的情况下允许挂载即唤起；
+  // 运行中空闲自动锁屏、手动锁屏、关闭到托盘等场景绝不在锁屏瞬间弹出，需等待用户再次主动切回窗口或手动点击按钮。
+  const allowAutoPromptOnMount =
+    (!hasUnlockedOnce && lastLockReason === null) ||
+    (lastLockReason === "web_lock_return" && hasRecentlyReturnedToForeground());
+
+  const { markPrompted } = useBiometricAutoPrompt({
+    enabled: canBiometricUnlock,
+    scope: isTauri ? null : address,
+    allowOnMount: allowAutoPromptOnMount,
+    onTrigger: triggerBiometricUnlock,
+  });
 
   useEffect(() => {
     if (mode === "pin" && !lockoutRemaining) digitRefs.current[0]?.focus();
@@ -389,7 +397,10 @@ export function LockScreen() {
                 className="w-full"
                 loading={loading}
                 leftIcon={<Fingerprint size={18} />}
-                onClick={() => void triggerBiometricUnlock()}
+                onClick={() => {
+                  markPrompted();
+                  void triggerBiometricUnlock();
+                }}
               >
                 使用{biometricLabel(bioCap)}解锁
               </Button>

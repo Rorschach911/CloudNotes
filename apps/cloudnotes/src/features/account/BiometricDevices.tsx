@@ -174,7 +174,7 @@ export function BiometricDevices() {
                   />
                 </label>
                 <label className="flex cursor-pointer items-center justify-between gap-2">
-                  <span>进入登录页和锁屏页时默认自动弹出生物认证框</span>
+                  <span>主动打开登录或回到锁屏窗口时自动弹出生物认证框</span>
                   <input
                     type="checkbox"
                     className="h-4 w-4 accent-[var(--cn-accent)]"

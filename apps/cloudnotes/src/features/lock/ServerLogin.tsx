@@ -9,7 +9,6 @@ import {
   biometricLabel,
   forgetRemoteBiometric,
   getBiometricCapability,
-  getBiometricPrefs,
   getRemoteBiometric,
   isBiometricCanceled,
   loginWithBiometric,
@@ -25,6 +24,7 @@ import {
 } from "@/lib/web";
 import { AppearanceMenu } from "./AppearanceMenu";
 import { MathChallenge } from "./MathChallenge";
+import { useBiometricAutoPrompt } from "./useBiometricAutoPrompt";
 import "./ServerLogin.css";
 
 type Page = "login" | "reset" | "recovery";
@@ -32,7 +32,16 @@ type OnLogin = (user: WebSessionUser) => void;
 const titles = { login: "登录个人笔记服务器", reset: "找回密码", recovery: "24 词恢复登录" };
 const select = "h-9 w-full rounded-lg border border-[var(--cn-border-strong)] bg-[var(--cn-bg-surface)] px-2 text-sm text-[var(--cn-text-primary)]";
 
-export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initialError: string }) {
+export function LoginForm({
+  onLogin,
+  initialError,
+  allowAutoPromptOnMount = true,
+}: {
+  onLogin: OnLogin;
+  initialError: string;
+  /** 冷启动进入登录页允许在前台聚焦时自动唤起；运行中退出登录或会话过期退回登录页则不立即弹出 */
+  allowAutoPromptOnMount?: boolean;
+}) {
   const [page, setPage] = useState<Page>("login");
   const [saved, setSaved] = useState(() => lastLogin());
   const [revision, resetSignIn] = useReducer((n: number) => n + 1, 0);
@@ -45,7 +54,6 @@ export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initial
   const [bioBusy, setBioBusy] = useState(false);
   const [bioCanceled, setBioCanceled] = useState(false);
   const bioInFlight = useRef(false);
-  const autoPrompted = useRef(false);
 
   useEffect(() => {
     if (!nativeShell() || !address) return;
@@ -88,12 +96,12 @@ export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initial
 
   const showBiometricView = page === "login" && Boolean(bioCap?.available && bioInfo) && !bioDismissed;
 
-  useEffect(() => {
-    if (!showBiometricView || !address || autoPrompted.current) return;
-    if (!getBiometricPrefs(address).autoPrompt) return;
-    autoPrompted.current = true;
-    void runBiometricLogin();
-  }, [showBiometricView, address, runBiometricLogin]);
+  const { markPrompted } = useBiometricAutoPrompt({
+    enabled: showBiometricView && Boolean(address),
+    scope: address,
+    allowOnMount: allowAutoPromptOnMount,
+    onTrigger: runBiometricLogin,
+  });
 
   useEffect(() => watchLogin(address, current => {
     // A different tab may have logged in. Discard any in-progress proof or challenge.
@@ -152,7 +160,10 @@ export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initial
               className="w-full"
               loading={bioBusy}
               leftIcon={<Fingerprint size={18} />}
-              onClick={() => void runBiometricLogin()}
+              onClick={() => {
+                markPrompted();
+                void runBiometricLogin();
+              }}
             >
               使用{biometricLabel(bioCap)}登录
             </Button>
@@ -196,6 +207,7 @@ export function LoginForm({ onLogin, initialError }: { onLogin: OnLogin; initial
                   className="w-full"
                   leftIcon={<Fingerprint size={16} />}
                   onClick={() => {
+                    markPrompted();
                     setBioDismissed(false);
                     setError("");
                     void runBiometricLogin();

@@ -5,7 +5,7 @@ use cn_core::{
     MigratePinInput, RecoverPinInput, SecurityLockChangedEvent, SecurityStatus,
     UpdateSecurityPolicyInput, EVENT_SECURITY_LOCK_CHANGED,
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use zeroize::Zeroizing;
 
 use super::native_login::{NativeLogin, NativeVerification};
@@ -19,6 +19,26 @@ use crate::state::AppCoreService;
 #[tauri::command]
 pub fn biometric_capability() -> BiometricCapability {
     biometric::capability()
+}
+
+/// 判断主窗口当前是否处于前台可见且聚焦状态，避免应用在后台、最小化或隐藏到菜单栏托盘时自动拉起系统生物认证框。
+#[tauri::command]
+pub fn biometric_window_active(app: AppHandle) -> bool {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        true
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let Some(window) = app.get_webview_window("main") else {
+            return false;
+        };
+        let visible = window.is_visible().unwrap_or(false);
+        let minimized = window.is_minimized().unwrap_or(false);
+        let focused = window.is_focused().unwrap_or(false);
+        visible && !minimized && focused
+    }
 }
 
 #[tauri::command]

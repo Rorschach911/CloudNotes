@@ -40,6 +40,7 @@ pub fn build_specta_builder() -> Builder<tauri::Wry> {
         remote_request,
         remote_update_login_key,
         biometric_capability,
+        biometric_window_active,
         biometric_remote_status,
         biometric_remote_enroll,
         biometric_remote_login,

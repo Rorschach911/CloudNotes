@@ -46,6 +46,77 @@ const NONE_CAP: BiometricCapability = { available: false, kind: "none", label: "
 
 let cachedCap: Promise<BiometricCapability> | null = null;
 
+// 全局窗口前后台追踪：用于精确区分“后台/空闲被动锁定”与“用户再次主动切回窗口”。
+let windowTrackerInstalled = false;
+let windowTrackedInactive = false;
+let lastReturnedToForegroundAt = 0;
+
+/** 判断当前前端文档是否处于前台可见且聚焦状态。 */
+export function isBiometricWindowActive(): boolean {
+  if (typeof document === "undefined") return false;
+  if (document.hidden || document.visibilityState === "hidden") return false;
+  return typeof document.hasFocus === "function" ? document.hasFocus() : true;
+}
+
+/** 安装全局窗口失焦/切回追踪器（幂等，仅注册一次）。 */
+export function installBiometricWindowTracker(): void {
+  if (windowTrackerInstalled) return;
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  windowTrackerInstalled = true;
+  windowTrackedInactive = !isBiometricWindowActive();
+
+  const onInactive = () => {
+    windowTrackedInactive = true;
+  };
+  const onPossibleActive = () => {
+    if (!isBiometricWindowActive()) {
+      windowTrackedInactive = true;
+      return;
+    }
+    if (windowTrackedInactive) {
+      windowTrackedInactive = false;
+      lastReturnedToForegroundAt = Date.now();
+    }
+  };
+
+  window.addEventListener("blur", onInactive);
+  window.addEventListener("focus", onPossibleActive);
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", onPossibleActive);
+  }
+}
+
+/** 返回全局追踪器当前是否认为窗口处于后台/未聚焦状态。 */
+export function isBiometricWindowTrackedInactive(): boolean {
+  installBiometricWindowTracker();
+  return windowTrackedInactive || !isBiometricWindowActive();
+}
+
+/** 判断窗口是否在最近 `withinMs` 毫秒内刚由后台/隐藏状态被用户切回前台。 */
+export function hasRecentlyReturnedToForeground(withinMs = 2500): boolean {
+  installBiometricWindowTracker();
+  return lastReturnedToForegroundAt > 0 && Date.now() - lastReturnedToForegroundAt <= withinMs;
+}
+
+/** 结合前端文档聚焦态与原生桌面窗口状态，确认主窗口真正处于前台激活状态。 */
+export async function isNativeWindowActive(): Promise<boolean> {
+  if (!isBiometricWindowActive()) return false;
+  if (!nativeShell()) return true;
+  try {
+    const active = await invoke<boolean>("biometric_window_active");
+    return Boolean(active) && isBiometricWindowActive();
+  } catch {
+    return isBiometricWindowActive();
+  }
+}
+
+/** 测试辅助：重置窗口活跃追踪状态。 */
+export function resetBiometricWindowTrackerForTests() {
+  windowTrackerInstalled = false;
+  windowTrackedInactive = false;
+  lastReturnedToForegroundAt = 0;
+}
+
 function prefKey(scope: string | null) {
   return PREF_PREFIX + (scope ?? "local");
 }

@@ -6,6 +6,7 @@ import { CloudNotesLogo } from "@/CloudNotesLogo";
 import { ChangePassword } from "@/features/account/PersonalAccount";
 import { WebAccountContext } from "@/features/account/shared";
 import { formatAppError, getSecurityStatus } from "@/lib/ipc";
+import { hasRecentlyReturnedToForeground, isBiometricWindowActive } from "@/lib/biometric";
 import { lastLogin, rememberLogin, updateRememberedAccount } from "@/lib/loginMemory";
 import { currentReplica, LOCAL_CACHE_LOCKED, lockOffline, needsLogin, useOffline } from "@/lib/offline";
 import {
@@ -24,6 +25,7 @@ const screen = "cn-auth-screen grid h-full place-items-center overflow-y-auto bg
 export function WebSession({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<WebSessionUser | null | undefined>(() => currentReplica() ? currentWebUser() : undefined);
   const [error, setError] = useState("");
+  const [sessionEnded, setSessionEnded] = useState(false);
 
   const open = (session: WebSessionUser | null) => {
     setWebSession(session);
@@ -35,6 +37,7 @@ export function WebSession({ children }: { children: React.ReactNode }) {
     let active = true;
     const reset = () => {
       active = false;
+      setSessionEnded(true);
       void lockOffline(false).catch(() => {});
       open(null);
       useSecurityStore.setState({ ...useSecurityStore.getInitialState(), isTauri: false });
@@ -76,7 +79,7 @@ export function WebSession({ children }: { children: React.ReactNode }) {
       </div>
     );
   }
-  if (!user) return <LoginForm onLogin={open} initialError={error} />;
+  if (!user) return <LoginForm onLogin={open} initialError={error} allowAutoPromptOnMount={!sessionEnded} />;
 
   const update = (changes: Partial<WebUser>) => {
     setUser((current) => current && current.id === user.id ? { ...current, ...changes } : current);
@@ -153,7 +156,7 @@ export function useWebLock() {
       }
       return false;
     };
-    const verify = async () => {
+    const verify = async (fromReturn = false) => {
       const previous = useSecurityStore.getState().status;
       const cache = currentReplica();
       if (!previous || expired() || (cache && (!cache.online || needsLogin(cache) || useOffline.getState().localUnlock))) return;
@@ -167,7 +170,13 @@ export function useWebLock() {
         // A remote lock may escalate to a deep lock. Never unlock a tab from a poll.
         if (status.lock_state !== "unlocked" && previous.lock_state !== status.lock_state) {
           void lockOffline().catch(() => {});
-          useSecurityStore.setState({ status, lastLockReason: "web_lock", onboardingActive: false });
+          // 区分后台轮询发现的锁定与用户切回前台时撞上的锁定，避免后台/空闲自动弹出生物认证
+          const returnedFromBackground = fromReturn && isBiometricWindowActive() && hasRecentlyReturnedToForeground();
+          useSecurityStore.setState({
+            status,
+            lastLockReason: returnedFromBackground ? "web_lock_return" : "web_lock",
+            onboardingActive: false,
+          });
         }
       } catch {
         const idle = previous.policy.auto_lock_idle_secs;
@@ -176,7 +185,10 @@ export function useWebLock() {
     };
     const onLock = (event: Event) => {
       lockLocally(event.type === VAULT_QUICK_LOCKED);
-      if (event.type !== LOCAL_CACHE_LOCKED) void verify();
+      if (event.type !== LOCAL_CACHE_LOCKED) void verify(false);
+    };
+    const onReturnVerify = () => {
+      void verify(isBiometricWindowActive());
     };
     const activity = (event: Event) => {
       const status = useSecurityStore.getState().status;
@@ -190,13 +202,13 @@ export function useWebLock() {
     };
     const events = ["pointerdown", "keydown", "input", "wheel", "touchmove"];
     for (const name of events) window.addEventListener(name, activity, { passive: true, capture: true });
-    const timer = window.setInterval(verify, 15_000);
+    const timer = window.setInterval(() => void verify(false), 15_000);
     window.addEventListener(LOCAL_CACHE_LOCKED, onLock);
     window.addEventListener(VAULT_LOCKED, onLock);
     window.addEventListener(VAULT_QUICK_LOCKED, onLock);
-    window.addEventListener("pageshow", verify);
-    window.addEventListener("focus", verify);
-    document.addEventListener("visibilitychange", verify);
+    window.addEventListener("pageshow", onReturnVerify);
+    window.addEventListener("focus", onReturnVerify);
+    document.addEventListener("visibilitychange", onReturnVerify);
     return () => {
       active = false;
       unsubscribe();
@@ -205,9 +217,9 @@ export function useWebLock() {
       window.removeEventListener(LOCAL_CACHE_LOCKED, onLock);
       window.removeEventListener(VAULT_LOCKED, onLock);
       window.removeEventListener(VAULT_QUICK_LOCKED, onLock);
-      window.removeEventListener("pageshow", verify);
-      window.removeEventListener("focus", verify);
-      document.removeEventListener("visibilitychange", verify);
+      window.removeEventListener("pageshow", onReturnVerify);
+      window.removeEventListener("focus", onReturnVerify);
+      document.removeEventListener("visibilitychange", onReturnVerify);
     };
   }, [web]);
 }

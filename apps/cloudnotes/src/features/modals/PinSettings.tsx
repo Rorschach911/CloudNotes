@@ -132,7 +132,7 @@ function BiometricPinCard({ local, enabled }: { local: boolean; enabled: boolean
           </div>
           {enabled && (
             <label className="flex cursor-pointer items-center justify-between rounded-lg border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] px-3 py-2">
-              <span>进入锁屏页时默认自动弹出{label}验证框</span>
+              <span>主动打开或回到锁屏窗口时自动弹出{label}验证框</span>
               <input type="checkbox" className="h-4 w-4 accent-[var(--cn-accent)]"
                 checked={prefs.autoPrompt}
                 onChange={(e) => setPrefs(saveBiometricPrefs({ autoPrompt: e.target.checked }, scope))} />
@@ -149,7 +149,7 @@ function BiometricPinCard({ local, enabled }: { local: boolean; enabled: boolean
               onChange={(e) => toggleRemotePin(e.target.checked)} />
           </label>
           <label className="flex cursor-pointer items-center justify-between rounded-lg border border-[var(--cn-border)] bg-[var(--cn-bg-surface)] px-3 py-2">
-            <span>进入登录页和锁屏页时默认自动弹出{label}验证框</span>
+            <span>主动打开登录或回到锁屏窗口时自动弹出{label}验证框</span>
             <input type="checkbox" className="h-4 w-4 accent-[var(--cn-accent)]" disabled={busy}
               checked={prefs.autoPrompt}
               onChange={(e) => setPrefs(saveBiometricPrefs({ autoPrompt: e.target.checked }, scope))} />
